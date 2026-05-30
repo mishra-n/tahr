@@ -1,0 +1,118 @@
+"""Free-parameter registry for the MCMC layer.
+
+The canonical enumeration of a pipeline's free parameters (in flat-vector order)
+lives in :func:`tahr._params.walk_param_specs`; each model component describes its
+own parameters there. This module wraps that with the name/index lookups used by
+the prior and ordering machinery.
+
+Parameter name conventions (flat order):
+  absorber_{i}_N_{ion}, absorber_{i}_v, absorber_{i}_T, absorber_{i}_T_group{k},
+  absorber_{i}_b_other, absorber_{i}_b_{ion},
+  continuum_{pi}_loc_raw{k}, continuum_{pi}_coef{k}
+kinds: "absorber" | "continuum_loc" | "continuum_coef".
+``uses_log=True`` for column densities (N) and temperatures (T).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import numpy as np
+
+from .._params import walk_param_specs
+from ..pipeline import AbsorptionPipeline
+
+__all__ = ["ParamEntry", "ParamRegistry", "build_registry", "_walk_param_entries"]
+
+
+def _walk_param_entries(pipeline: AbsorptionPipeline):
+    """Return ``(name, (lo, hi), uses_log, kind)`` per free parameter, flat order.
+
+    Back-compat shim over :func:`tahr._params.walk_param_specs` (the canonical
+    enumeration). Frozen params are skipped; bounds are the pipeline's LM hard bounds.
+    """
+    return [
+        (s.name, (s.lo, s.hi), s.uses_log, s.kind) for s in walk_param_specs(pipeline)
+    ]
+
+
+@dataclass(frozen=True)
+class ParamEntry:
+    name: str
+    lo: float           # physical lower bound (overridable via PriorSpec)
+    hi: float           # physical upper bound
+    uses_log: bool      # True -> sampling axis is log10(value) (N, T)
+    kind: str           # "absorber" | "continuum_loc" | "continuum_coef"
+    logical_kind: str   # coarse kind for PriorSpec.by_kind: N/v/T/b/coef/loc
+
+
+def _absorber_index(name: str) -> int | None:
+    if not name.startswith("absorber_"):
+        return None
+    try:
+        return int(name.split("_")[1])
+    except (IndexError, ValueError):
+        return None
+
+
+@dataclass(frozen=True)
+class ParamRegistry:
+    """Flat-order parameter metadata + name/index lookups.
+
+    ``entries`` is the FULL flat order (incl. continuum knot locations).
+    ``sampled`` are the indices actually sampled (continuum_loc excluded unless
+    ``sample_continuum_loc=True``). All public arrays/names are over the SAMPLED
+    subset, in sampled order.
+    """
+
+    entries: tuple[ParamEntry, ...]
+    sampled: tuple[int, ...]
+
+    @property
+    def names(self) -> tuple[str, ...]:
+        return tuple(self.entries[i].name for i in self.sampled)
+
+    @property
+    def n_sampled(self) -> int:
+        return len(self.sampled)
+
+    @property
+    def lo_phys(self) -> np.ndarray:
+        return np.array([self.entries[i].lo for i in self.sampled], float)
+
+    @property
+    def hi_phys(self) -> np.ndarray:
+        return np.array([self.entries[i].hi for i in self.sampled], float)
+
+    @property
+    def uses_log(self) -> np.ndarray:
+        return np.array([self.entries[i].uses_log for i in self.sampled], bool)
+
+    @property
+    def kinds(self) -> tuple[str, ...]:
+        return tuple(self.entries[i].logical_kind for i in self.sampled)
+
+    def sampled_index_of(self, name: str) -> int:
+        """Index into the SAMPLED vector for parameter ``name`` (KeyError if absent)."""
+        names = self.names
+        if name not in names:
+            raise KeyError(f"parameter {name!r} not found among sampled params {names}")
+        return names.index(name)
+
+    def absorber_index(self, name: str) -> int | None:
+        return _absorber_index(name)
+
+
+def build_registry(pipeline: AbsorptionPipeline, *, sample_continuum_loc: bool = False) -> ParamRegistry:
+    """Build a ParamRegistry from a pipeline. Continuum knot LOCATIONS are
+    excluded from sampling unless ``sample_continuum_loc=True`` (they use a
+    non-invertible monotone transform; sampling them is discouraged)."""
+    specs = walk_param_specs(pipeline)
+    entries = tuple(
+        ParamEntry(s.name, s.lo, s.hi, s.uses_log, s.kind, s.logical_kind) for s in specs
+    )
+    sampled = tuple(
+        i for i, e in enumerate(entries)
+        if e.kind != "continuum_loc" or sample_continuum_loc
+    )
+    return ParamRegistry(entries=entries, sampled=sampled)

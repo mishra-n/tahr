@@ -1,0 +1,145 @@
+"""Ordering constraints (velocity / column density / generic), fully smooth.
+
+Each constraint is enforced by a smooth, invertible **ordered transform** on the
+sampling axis (no ``-inf`` rejection): an unconstrained group maps bijectively to
+a strictly-increasing sequence within a shared ``[lo, hi]``, with a tractable
+triangular log-Jacobian. This keeps acceptance high AND gradients defined, so the
+same machinery serves emcee now and HMC later.
+
+A group shares ONE ``[lo, hi]`` (the transform couples its members). Velocity
+groups already share the v window; column groups should share an N range — if
+members' axis bounds differ we widen to the common envelope ``[min lo, max hi]``
+and record a note.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Literal, Sequence
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+
+from .parameters import ParamRegistry
+
+__all__ = [
+    "VelocityOrder", "ColumnOrder", "GenericOrder", "OrderedGroup",
+    "resolve_ordering",
+]
+
+Direction = Literal["increasing", "decreasing"]
+
+
+@dataclass(frozen=True)
+class VelocityOrder:
+    components: Sequence[int] | None = None     # None -> all absorbers with a free v
+    direction: Direction = "increasing"
+
+
+@dataclass(frozen=True)
+class ColumnOrder:
+    ion: str                                    # e.g. "HI"
+    components: Sequence[int] | None = None
+    direction: Direction = "increasing"
+
+
+@dataclass(frozen=True)
+class GenericOrder:
+    param_names: Sequence[str]                  # explicit, in desired (increasing) order
+    direction: Direction = "increasing"
+
+
+@dataclass(frozen=True)
+class OrderedGroup:
+    indices: tuple[int, ...]    # into sampled vector, in ascending-target order
+    lo: float                   # shared axis lower bound
+    hi: float                   # shared axis upper bound
+
+
+# --- the validated ordered transforms (operate on the AXIS) ---------------------
+
+def ordered_y_to_x_group(yg, lo, hi):
+    z = jax.scipy.special.expit(yg)
+
+    def step(prev, zj):
+        xj = prev + (hi - prev) * zj
+        return xj, xj
+
+    _, xs = jax.lax.scan(step, lo, z)
+    return xs
+
+
+def ordered_logjac_group(yg, lo, hi):
+    z = jax.scipy.special.expit(yg)
+
+    def step(prev, zj):
+        xj = prev + (hi - prev) * zj
+        return xj, jnp.log(hi - prev) + jnp.log(zj) + jnp.log1p(-zj)
+
+    _, ljs = jax.lax.scan(step, lo, z)
+    return jnp.sum(ljs)
+
+
+def ordered_x_to_y_group(xg, lo, hi):
+    prev = jnp.concatenate([jnp.asarray([lo], dtype=xg.dtype), xg[:-1]])
+    z = jnp.clip((xg - prev) / (hi - prev), 1e-9, 1 - 1e-9)
+    return jnp.log(z / (1 - z))
+
+
+def plain_logjac_idx(yg, lo, hi):
+    sig = jax.scipy.special.expit(yg)
+    return jnp.sum(jnp.log(hi - lo) + jnp.log(sig) + jnp.log1p(-sig))
+
+
+# --- resolution ----------------------------------------------------------------
+
+def _names_for_spec(spec, registry: ParamRegistry) -> list[str]:
+    names = registry.names
+    if isinstance(spec, GenericOrder):
+        return list(spec.param_names)
+    if isinstance(spec, VelocityOrder):
+        if spec.components is None:
+            return [n for n in names if n.endswith("_v")]
+        return [f"absorber_{c}_v" for c in spec.components]
+    if isinstance(spec, ColumnOrder):
+        suffix = f"_N_{spec.ion}"
+        if spec.components is None:
+            return [n for n in names if n.endswith(suffix)]
+        return [f"absorber_{c}{suffix}" for c in spec.components]
+    raise TypeError(f"unknown ordering spec {type(spec).__name__}")
+
+
+def resolve_ordering(specs, registry: ParamRegistry, lo_axis, hi_axis):
+    """Return (groups, notes). Members map to SAMPLED indices in constraint order;
+    a 'decreasing' spec reverses the order. Group bounds = common axis envelope."""
+    lo_axis = np.asarray(lo_axis, float)
+    hi_axis = np.asarray(hi_axis, float)
+    groups: list[OrderedGroup] = []
+    notes: list[str] = []
+    seen: set[int] = set()
+    for spec in (specs or []):
+        names = _names_for_spec(spec, registry)
+        try:
+            idx = [registry.sampled_index_of(nm) for nm in names]
+        except KeyError as e:
+            raise ValueError(f"ordering spec {spec!r}: {e}") from None
+        if len(idx) < 2:
+            notes.append(f"ordering {spec!r}: <2 sampled members -> ignored")
+            continue
+        direction = getattr(spec, "direction", "increasing")
+        if direction == "decreasing":
+            idx = idx[::-1]
+        overlap = set(idx) & seen
+        if overlap:
+            raise ValueError(f"ordering groups overlap on sampled index/indices {sorted(overlap)}")
+        seen.update(idx)
+        los = lo_axis[idx]; his = hi_axis[idx]
+        lo_g = float(np.min(los)); hi_g = float(np.max(his))
+        if not (np.allclose(los, lo_g) and np.allclose(his, hi_g)):
+            notes.append(
+                f"ordering {spec!r}: members have differing axis bounds; "
+                f"widened to common envelope [{lo_g:g}, {hi_g:g}]"
+            )
+        groups.append(OrderedGroup(indices=tuple(int(i) for i in idx), lo=lo_g, hi=hi_g))
+    return tuple(groups), notes

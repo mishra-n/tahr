@@ -1,0 +1,142 @@
+"""tahr: differentiable Voigt-profile fitting for UV quasar spectra."""
+
+from __future__ import annotations
+
+# CPU data-parallelism: set TAHR_CPU_DEVICES=N (before importing tahr) to expose N
+# host CPU devices, so the MCMC layer can shard walkers across cores via pmap. The
+# device count is an XLA flag that must be set before JAX initializes its backend, so
+# it is applied here ahead of `import jax`. No effect if unset or on GPU/TPU.
+import os as _os
+
+_n_cpu_devices = _os.environ.get("TAHR_CPU_DEVICES")
+if _n_cpu_devices:
+    _flags = _os.environ.get("XLA_FLAGS", "")
+    if "xla_force_host_platform_device_count" not in _flags:
+        _os.environ["XLA_FLAGS"] = (
+            f"{_flags} --xla_force_host_platform_device_count={int(_n_cpu_devices)}"
+        ).strip()
+
+# Float64 is mandatory — LM conditioning at rtol=1e-8 and the frequency-space
+# Voigt formulation both need it. See spec §3.1.
+import jax as _jax
+
+_jax.config.update("jax_enable_x64", True)
+
+from ._constants import (
+    C_AS,
+    C_KMS,
+    PREFACTOR_TAU_CM2_HZ,
+    SQRT_PI,
+    THERMAL_B_COEF,
+)
+from .absorber import VoigtAbsorber, build_absorber_components, build_voigt_absorber
+from .atomic import CATALOG, LineCatalog, LineRef
+from .bijectors import (
+    bounded,
+    bounded_inv,
+    log_bounded,
+    log_bounded_inv,
+    monotone_increasing,
+)
+from .broadening import (
+    Broadening,
+    FrozenBroadening,
+    GroupedThermalBroadening,
+    PerIonTotalBroadening,
+    ThermalBroadening,
+)
+from .continuum import (
+    ContinuumMosaic,
+    ContinuumPiece,
+    mosaic_from_windows,
+    piece_from_spectrum,
+)
+from .fit import FitResult, least_squares_fit, physical_summary
+from .io import save_fit_result, save_mcmc_result
+from .lsf import (
+    IdentityLSF,
+    InstrumentLSF,
+    build_gaussian_lsf,
+    build_instrument_lsf,
+    build_joint_lsf,
+    build_mike_lsf,
+    combine_instrument_lsfs,
+)
+from .mcmc import (
+    ColumnOrder,
+    GenericOrder,
+    MCMCResult,
+    ParamPrior,
+    PriorSpec,
+    VelocityOrder,
+    mcmc_fit,
+    physical_samples_summary,
+)
+from .pipeline import AbsorptionPipeline
+from .plotting import plot_corner, plot_ion_panels, plot_nuts_diagnostics
+
+plot_mcmc_diagnostics = plot_nuts_diagnostics  # going-forward name (alias)
+from .quicklook import quicklook
+from .spectrum import Spectrum, air_to_vacuum, fit_polynomial_continuum, vacuum_to_air
+from .windows import Exclude, LineWindow, LineWindowSet
+
+__all__ = [
+    "C_AS",
+    "C_KMS",
+    "PREFACTOR_TAU_CM2_HZ",
+    "SQRT_PI",
+    "THERMAL_B_COEF",
+    "CATALOG",
+    "LineCatalog",
+    "LineRef",
+    "bounded",
+    "bounded_inv",
+    "log_bounded",
+    "log_bounded_inv",
+    "monotone_increasing",
+    "Broadening",
+    "ThermalBroadening",
+    "GroupedThermalBroadening",
+    "PerIonTotalBroadening",
+    "FrozenBroadening",
+    "VoigtAbsorber",
+    "build_voigt_absorber",
+    "build_absorber_components",
+    "ContinuumPiece",
+    "ContinuumMosaic",
+    "piece_from_spectrum",
+    "mosaic_from_windows",
+    "Exclude",
+    "LineWindow",
+    "LineWindowSet",
+    "InstrumentLSF",
+    "IdentityLSF",
+    "build_instrument_lsf",
+    "build_gaussian_lsf",
+    "build_mike_lsf",
+    "combine_instrument_lsfs",
+    "build_joint_lsf",
+    "Spectrum",
+    "air_to_vacuum",
+    "vacuum_to_air",
+    "fit_polynomial_continuum",
+    "AbsorptionPipeline",
+    "least_squares_fit",
+    "FitResult",
+    "physical_summary",
+    "save_fit_result",
+    "save_mcmc_result",
+    "quicklook",
+    "plot_ion_panels",
+    "plot_corner",
+    "plot_nuts_diagnostics",
+    "plot_mcmc_diagnostics",
+    "mcmc_fit",
+    "MCMCResult",
+    "physical_samples_summary",
+    "PriorSpec",
+    "ParamPrior",
+    "VelocityOrder",
+    "ColumnOrder",
+    "GenericOrder",
+]

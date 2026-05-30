@@ -1,0 +1,19 @@
+# Heavy input data + generated artifacts (not source)
+/data/
+/archive/
+[private notes]
+[private notes]
+# Binary / generated media
+*.fits
+*.fits.gz
+*.png
+*.pdf
+*.npy
+*.npz
+# Python caches
+__pycache__/
+*.pyc
+*.egg-info/
+.ruff_cache/
+.pytest_cache/
+.ipynb_checkpoints/

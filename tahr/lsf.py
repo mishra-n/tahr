@@ -1,0 +1,930 @@
+"""Line-spread function (LSF) module.
+
+The LSF is a per-spectrum static convolution operator. Kernels are picked at
+construction time from per-instrument files shipped with the package; the forward
+pass simply applies each kernel to its assigned slice of the model flux array.
+
+The single user-facing entry point is :func:`build_instrument_lsf`. Use
+:class:`IdentityLSF` for a no-op (testing or when the spectrum is already at the
+intrinsic resolution).
+"""
+
+from __future__ import annotations
+
+import logging
+import warnings
+from importlib.resources import files
+from pathlib import Path
+from typing import Sequence
+
+import equinox as eqx
+import jax
+import jax.lax as lax
+import jax.numpy as jnp
+import numpy as np
+import scipy.interpolate
+
+from ._constants import C_KMS
+from .windows import LineWindowSet
+
+__all__ = [
+    "InstrumentLSF",
+    "IdentityLSF",
+    "build_instrument_lsf",
+    "build_gaussian_lsf",
+    "build_mike_lsf",
+    "combine_instrument_lsfs",
+    "build_joint_lsf",
+]
+
+_log = logging.getLogger(__name__)
+
+
+# ----------------------------------------------------------------------------
+# File loaders for the various instrument LSF formats. All return:
+#     (kernel_values: np.ndarray (n_pix,) normalized, pix_offsets: np.ndarray (n_pix,))
+# Resampling to integer pixel offsets is done by the consumer if needed.
+# ----------------------------------------------------------------------------
+
+
+def _load_cos_kernel(grating: str, central_aa: int, lp: int) -> tuple[np.ndarray, np.ndarray, list[int]]:
+    """Load a COS LSF file and return (structured table, pix_offsets, column_aas).
+
+    Returns
+    -------
+    table : structured ndarray
+        The raw .npy contents.
+    pix_offsets : ndarray
+        Integer pixel offsets from the file's ``pix`` column.
+    column_aas : list of int
+        The wavelength values represented by each non-pix column.
+    """
+    if lp == 1:
+        # LP1 files cover the full grating range in one file, with coarse 50 Å steps
+        fname = f"{grating}_lp1.npy"
+    else:
+        fname = f"fuv_{grating}_{central_aa}_lsf.npy"
+    path = files(f"tahr.data.lsf.cos.lp{lp}") / fname
+    with path.open("rb") as fh:
+        table = np.load(fh, allow_pickle=False)
+    pix_offsets = np.asarray(table["pix"], dtype=np.int64)
+    column_aas = [int(n) for n in table.dtype.names if n != "pix"]
+    return table, pix_offsets, column_aas
+
+
+def _cos_kernel_at(grating: str, central_aa: int, lp: int, lam_obs: float) -> tuple[np.ndarray, np.ndarray]:
+    """Return (kernel, pix_offsets) for COS at observed wavelength ``lam_obs``."""
+    table, pix_offsets, column_aas = _load_cos_kernel(grating, central_aa, lp)
+    # Pick the column whose wavelength is closest to lam_obs
+    nearest_aa = min(column_aas, key=lambda c: abs(c - lam_obs))
+    kernel = np.asarray(table[str(nearest_aa)], dtype=np.float64)
+    return kernel, pix_offsets
+
+
+def _list_cos_centrals(grating: str, lp: int) -> list[int]:
+    """List the central wavelengths covered by LP files for a grating."""
+    if lp == 1:
+        # LP1 has a single file with all columns covering the grating range
+        return []  # not used: just use the one file
+    pkg_dir = Path(files(f"tahr.data.lsf.cos.lp{lp}").joinpath(""))
+    centrals: list[int] = []
+    prefix = f"fuv_{grating}_"
+    for path in pkg_dir.glob(f"{prefix}*.npy"):
+        # filename like "fuv_G130M_1300_lsf.npy"
+        name = path.stem
+        token = name[len(prefix):].split("_")[0]
+        try:
+            centrals.append(int(token))
+        except ValueError:
+            continue
+    return sorted(centrals)
+
+
+def _pick_cos_central(grating: str, lp: int, lam_obs: float) -> int:
+    """Pick the LP file whose central wavelength is closest to ``lam_obs``."""
+    centrals = _list_cos_centrals(grating, lp)
+    if not centrals:
+        # LP1 — no per-central file; use 0 as a sentinel
+        return 0
+    return min(centrals, key=lambda c: abs(c - lam_obs))
+
+
+def _load_fuse_kernel() -> tuple[np.ndarray, np.ndarray]:
+    """Return (kernel_values, pix_offsets) for FUSE on an integer-pixel grid in [-39, 40]."""
+    path = files("tahr.data.lsf.fuse") / "FUSE_LSF.csv"
+    data = np.loadtxt(str(path), delimiter=",")
+    raw_pix = data[:, 0]
+    raw_vals = data[:, 1]
+    integer_pix = np.arange(-39, 41)
+    kernel = np.interp(integer_pix, raw_pix, raw_vals, left=0.0, right=0.0)
+    kernel = kernel / kernel.sum()
+    return kernel, integer_pix
+
+
+def _load_stis_kernel(grating: str, aperture: str) -> tuple[np.ndarray, np.ndarray]:
+    """Return (kernel_values, pix_offsets) for STIS on the file's native (fractional) pixel grid."""
+    if grating == "G230M":
+        path = files("tahr.data.lsf.stis") / "STIS_G230M_LSF.txt"
+        header_skip = 1
+        col_names_in_file = ["52x0.1", "52x0.2", "52x0.5", "52x2.0"]
+        col_aliases = ["0.1", "0.2", "0.5", "2.0"]
+    elif grating == "E230M":
+        path = files("tahr.data.lsf.stis") / "STIS_E230M_LSF.txt"
+        header_skip = 2
+        col_names_in_file = ["0.1x0.03", "0.2x0.06", "0.2x0.2", "6x0.2"]
+        col_aliases = col_names_in_file
+    else:
+        raise ValueError(f"unknown STIS grating {grating!r}")
+
+    if aperture in col_aliases:
+        col_idx = col_aliases.index(aperture) + 1  # +1 for pix column at 0
+    elif aperture in col_names_in_file:
+        col_idx = col_names_in_file.index(aperture) + 1
+    else:
+        raise ValueError(
+            f"aperture {aperture!r} not in {grating} apertures {col_aliases}"
+        )
+
+    data = np.loadtxt(str(path), skiprows=header_skip)
+    pix_offsets = data[:, 0]
+    kernel = data[:, col_idx]
+    return kernel, pix_offsets
+
+
+# ----------------------------------------------------------------------------
+# STIS pixel-scale reference (loaded once at import).
+# ----------------------------------------------------------------------------
+
+
+def _load_stis_pixel_scale_reference() -> tuple[np.ndarray, np.ndarray]:
+    """Load wavelength midpoints and d_lambda/d_pix from of8g59020_x1d.fits.
+
+    Returns
+    -------
+    wave_mid : sorted ndarray (n,) of wavelength midpoints in Å.
+    scale_lsf : ndarray (n,) of d_lambda/d_pix in Å/pix at those midpoints.
+    """
+    try:
+        from astropy.io import fits
+
+        path = files("tahr.data.lsf.stis") / "of8g59020_x1d.fits"
+        with fits.open(str(path)) as hdul:
+            wave_orders = np.asarray(hdul[1].data["WAVELENGTH"], dtype=np.float64)
+        # Compute per-order d_lambda/d_pix, gather midpoints
+        mids: list[np.ndarray] = []
+        scales: list[np.ndarray] = []
+        for order in wave_orders:
+            d = np.diff(order)
+            if len(d) > 0:
+                m = 0.5 * (order[1:] + order[:-1])
+                mids.append(m)
+                scales.append(d)
+        wave_mid = np.concatenate(mids)
+        scale_lsf = np.concatenate(scales)
+        idx = np.argsort(wave_mid)
+        return wave_mid[idx], scale_lsf[idx]
+    except Exception as exc:
+        warnings.warn(
+            f"could not load STIS pixel-scale reference ({exc!r}); "
+            f"falling back to ratio=1.0 (no pixel-scale stretching).",
+            stacklevel=2,
+        )
+        return np.array([100.0, 4000.0]), np.array([1.0, 1.0])
+
+
+_STIS_LSF_WAVE_MID, _STIS_LSF_SCALE = _load_stis_pixel_scale_reference()
+
+
+def _stis_pixel_scale_ratio_fn(
+    stis_wave_aa: np.ndarray,
+) -> scipy.interpolate.interp1d:
+    """Build a ratio(λ) = scale_obs(λ) / scale_lsf(λ) callable.
+
+    Parameters
+    ----------
+    stis_wave_aa : ndarray
+        STIS-only observed wavelengths in Å. **Must be the pure STIS spectrum's
+        wavelength array** — do not pass a merged COS+STIS grid, as the diff
+        across the COS/STIS gap is huge (~hundreds of Å) and contaminates the
+        ratio at chunks near the STIS start.
+
+    Returns
+    -------
+    A ``scipy.interpolate.interp1d`` callable mapping observed wavelength → ratio.
+    """
+    stis_wave_aa = np.asarray(stis_wave_aa, dtype=np.float64)
+    if stis_wave_aa.size < 2:
+        raise ValueError("stis_wave_aa needs at least 2 pixels to compute diffs")
+    scale_obs = np.diff(stis_wave_aa)
+    wave_mid_obs = 0.5 * (stis_wave_aa[1:] + stis_wave_aa[:-1])
+    scale_lsf_at_obs = np.interp(
+        wave_mid_obs,
+        _STIS_LSF_WAVE_MID,
+        _STIS_LSF_SCALE,
+        left=_STIS_LSF_SCALE[0],
+        right=_STIS_LSF_SCALE[-1],
+    )
+    ratio_values = scale_obs / scale_lsf_at_obs
+    return scipy.interpolate.interp1d(
+        wave_mid_obs,
+        ratio_values,
+        kind="linear",
+        bounds_error=False,
+        fill_value=(float(ratio_values[0]), float(ratio_values[-1])),
+    )
+
+
+# ----------------------------------------------------------------------------
+# LSF construction
+# ----------------------------------------------------------------------------
+
+
+def _resample_kernel(
+    kernel: np.ndarray, pix_offsets: np.ndarray, stretch: float = 1.0
+) -> np.ndarray:
+    """Resample a kernel onto integer pixel offsets, optionally stretched.
+
+    Parameters
+    ----------
+    kernel : (n,) ndarray
+        Kernel values at ``pix_offsets`` (in LSF-native pixels).
+    pix_offsets : (n,) ndarray
+        Original pixel-offset coordinates in LSF-native pixels (may be fractional).
+    stretch : float
+        Multiplicative widening of the kernel in observed-pixel units. The output
+        integer offsets span ``[-stretch * |pix_offsets|, +stretch * |pix_offsets|]``;
+        the kernel value at output pixel ``i`` is the original kernel at LSF-pixel
+        ``i / stretch``. For STIS, ``stretch = scale_lsf / scale_obs`` (i.e. the
+        number of observed pixels per LSF pixel — typically > 1 because observed
+        pixels are finer than the LSF reference pixels).
+
+    Returns
+    -------
+    kernel : (m,) ndarray
+        Re-sampled, sum-normalized kernel on integer observed-pixel offsets.
+    """
+    new_pix_low = int(np.floor(pix_offsets.min() * stretch))
+    new_pix_high = int(np.ceil(pix_offsets.max() * stretch))
+    integer_pix = np.arange(new_pix_low, new_pix_high + 1)
+    # Evaluate the LSF kernel at LSF-pixel coordinates = integer_pix / stretch.
+    lsf_coords = integer_pix / stretch
+    resampled = np.interp(lsf_coords, pix_offsets, kernel, left=0.0, right=0.0)
+    total = resampled.sum()
+    if total > 0:
+        resampled = resampled / total
+    return resampled.astype(np.float64)
+
+
+def _wave_to_pixel_indices(wave_aa: np.ndarray, lo_aa: float, hi_aa: float) -> tuple[int, int]:
+    """Return (start_index, stop_index_exclusive) for pixels with lo_aa <= wave_aa < hi_aa."""
+    start = int(np.searchsorted(wave_aa, lo_aa, side="left"))
+    stop = int(np.searchsorted(wave_aa, hi_aa, side="right"))
+    return start, stop
+
+
+class _ChunkSpec:
+    """A pixel chunk with its assigned kernel (construction-time helper)."""
+
+    __slots__ = ("start", "stop", "kernel")
+
+    def __init__(self, start: int, stop: int, kernel: np.ndarray) -> None:
+        self.start = start
+        self.stop = stop
+        self.kernel = kernel
+
+
+def _group_line_wavelengths(
+    line_obs_aa: list[float], grouping_delta_aa: float
+) -> list[list[float]]:
+    """Cluster sorted observed-frame line wavelengths into groups.
+
+    Consecutive wavelengths within ``2.5 × grouping_delta_aa`` of each other join
+    the same group; a larger gap starts a new group.
+    """
+    threshold = 2.5 * grouping_delta_aa
+    groups: list[list[float]] = [[line_obs_aa[0]]]
+    for lam in line_obs_aa[1:]:
+        if lam - groups[-1][-1] <= threshold:
+            groups[-1].append(lam)
+        else:
+            groups.append([lam])
+    return groups
+
+
+def _build_chunks(
+    spectrum_wave_aa: np.ndarray,
+    windows: LineWindowSet,
+    *,
+    grouping_delta_aa: float,
+    cos_lifetime_position: int,
+    stis_aperture_g230m: str,
+    stis_aperture_e230m: str,
+    instrument_breakpoints_aa: tuple[float, float],
+    catalog,
+    stis_observed_wave_aa: np.ndarray | None = None,
+) -> list[_ChunkSpec]:
+    """Decide which pixel ranges need which kernels."""
+    if len(windows) == 0:
+        return []
+
+    # Gather observed-frame line wavelengths (one per (tempname, z))
+    line_obs_aa: list[float] = []
+    for w in windows.windows:
+        lam0 = catalog.lookup(w.tempname).lam0_aa
+        line_obs_aa.append(lam0 * (1.0 + w.z))
+
+    line_obs_aa = sorted(set(line_obs_aa))
+    if not line_obs_aa:
+        return []
+
+    groups = _group_line_wavelengths(line_obs_aa, grouping_delta_aa)
+
+    # Per-group: central wavelength, pixel range, kernel.
+    fuse_max, cos_max = instrument_breakpoints_aa
+
+    chunks: list[_ChunkSpec] = []
+    needs_stis_ratio = any(g[0] >= cos_max for g in groups)
+    ratio_fn = None
+    if needs_stis_ratio:
+        if stis_observed_wave_aa is None:
+            # Fallback: subset spectrum_wave_aa to the STIS regime (above cos_max)
+            # and use those pixels' diffs. This drops the spurious COS-STIS gap
+            # but still depends on the user having STIS pixels in spectrum_wave_aa.
+            stis_only = np.asarray(spectrum_wave_aa, dtype=np.float64)
+            stis_only = stis_only[stis_only >= cos_max]
+            if stis_only.size < 2:
+                _log.warning(
+                    "STIS chunks requested but no STIS-regime pixels found in "
+                    "spectrum_wave_aa; pixel-scale ratio falls back to 1.0."
+                )
+            else:
+                ratio_fn = _stis_pixel_scale_ratio_fn(stis_only)
+        else:
+            ratio_fn = _stis_pixel_scale_ratio_fn(stis_observed_wave_aa)
+
+    for group in groups:
+        lo_central = group[0] - grouping_delta_aa
+        hi_central = group[-1] + grouping_delta_aa
+        central = 0.5 * (lo_central + hi_central)
+
+        # Pixel range covering this group, with 2x padding
+        start_aa = group[0] - 2.0 * grouping_delta_aa
+        stop_aa = group[-1] + 2.0 * grouping_delta_aa
+        start, stop = _wave_to_pixel_indices(spectrum_wave_aa, start_aa, stop_aa)
+        # Clamp
+        start = max(0, start)
+        stop = min(len(spectrum_wave_aa), stop)
+        if stop <= start:
+            continue
+
+        # Pick kernel by wavelength regime
+        if central < fuse_max:
+            kernel, pix_offsets = _load_fuse_kernel()
+            kernel_resampled = _resample_kernel(kernel, pix_offsets)
+        elif central < cos_max:
+            grating = "G130M" if central < 1480.0 else "G160M"
+            lp = cos_lifetime_position
+            if lp == 1:
+                table, pix_offsets, column_aas = _load_cos_kernel(grating, 0, 1)
+                nearest_aa = min(column_aas, key=lambda c: abs(c - central))
+                kernel = np.asarray(table[str(nearest_aa)], dtype=np.float64)
+            else:
+                cent_file = _pick_cos_central(grating, lp, central)
+                kernel, pix_offsets = _cos_kernel_at(grating, cent_file, lp, central)
+            kernel_resampled = _resample_kernel(kernel, pix_offsets)
+        else:
+            grating = "G230M" if central < 2800.0 else "E230M"
+            aperture = stis_aperture_g230m if grating == "G230M" else stis_aperture_e230m
+            kernel, pix_offsets = _load_stis_kernel(grating, aperture)
+            # ratio_fn returns scale_obs / scale_lsf at λ=central. For the resampler
+            # we want stretch = obs-pixels-per-LSF-pixel = scale_lsf / scale_obs = 1/ratio.
+            if ratio_fn is not None:
+                r = float(ratio_fn(central))
+                stretch = 1.0 / r if r > 0 else 1.0
+            else:
+                stretch = 1.0
+            kernel_resampled = _resample_kernel(kernel, pix_offsets, stretch=stretch)
+
+        chunks.append(_ChunkSpec(start, stop, kernel_resampled))
+
+    return chunks
+
+
+def _merge_overlapping_chunks(chunks: list[_ChunkSpec]) -> list[_ChunkSpec]:
+    """Merge chunks whose pixel ranges overlap. Overlapping chunks keep the kernel of
+    the first (lower-wavelength) one; this matches legacy behavior for the rare
+    multi-line-near-a-grating-boundary case.
+    """
+    if not chunks:
+        return []
+    chunks = sorted(chunks, key=lambda c: c.start)
+    merged: list[_ChunkSpec] = [chunks[0]]
+    for ch in chunks[1:]:
+        last = merged[-1]
+        if ch.start <= last.stop:
+            merged[-1] = _ChunkSpec(last.start, max(last.stop, ch.stop), last.kernel)
+        else:
+            merged.append(ch)
+    return merged
+
+
+class IdentityLSF(eqx.Module):
+    """A no-op LSF: returns flux unchanged."""
+
+    def __call__(self, flux: jax.Array) -> jax.Array:
+        return flux
+
+
+class InstrumentLSF(eqx.Module):
+    """A pre-computed multi-chunk LSF.
+
+    Each (kernel, start, stop) triple convolves the corresponding pixel slice with
+    its kernel. Pixels outside any chunk pass through unchanged.
+
+    All fields are static — the LSF has no trainable parameters. Storage is nested
+    tuples of plain Python numbers so equinox treats them as hashable aux data.
+
+    ``chunk_indices_flat`` is the concatenated union of pixel indices covered by all
+    chunks. It enables :meth:`AbsorptionPipeline._call_chunked` to evaluate τ and
+    the continuum only at pixels that contribute to the masked fit windows — every
+    other pixel can be safely defaulted to 1.0 since its model value is multiplied
+    by weight 0 in the residuals.
+    """
+
+    kernels: tuple = eqx.field(static=True)  # nested tuple shape (n_chunks, max_kernel_len)
+    kernel_lengths: tuple = eqx.field(static=True)
+    chunk_starts: tuple = eqx.field(static=True)
+    chunk_stops: tuple = eqx.field(static=True)
+    n_wave: int = eqx.field(static=True)
+    max_chunk_len: int = eqx.field(static=True)
+    chunk_indices_flat: tuple = eqx.field(static=True)
+    # Over-read tail fill for the convolution. "constant" (default) fills 1.0 — correct
+    # for ≈1-normalized flux, matching legacy astropy.convolve_fft(fill_value=1). "edge"
+    # replicates the last in-chunk pixel, so raw (un-normalized) flux stays at the right
+    # scale at chunk edges. Both only affect chunk-edge pixels (≈2×grouping_delta from
+    # any line), so the fit windows — and thus the loss — are unchanged either way.
+    pad_mode: str = eqx.field(static=True, default="constant")
+
+    def __call__(self, flux: jax.Array) -> jax.Array:
+        # Convert static fields back to jax arrays.
+        kernels = jnp.asarray(self.kernels)
+        chunk_starts = jnp.asarray(self.chunk_starts)
+        chunk_stops = jnp.asarray(self.chunk_stops)
+        n_chunks = kernels.shape[0]
+        if n_chunks == 0:
+            return flux
+        max_chunk_len = self.max_chunk_len
+        max_kernel_len = kernels.shape[1]
+        pad_edge = self.pad_mode == "edge"
+
+        def body(carry_flux, idx):
+            start = chunk_starts[idx]
+            stop = chunk_stops[idx]
+            # Static-size slice; mask out the over-read tail so the convolution at the
+            # chunk's right edge sees the continuum. "constant" -> 1.0 (legacy
+            # convolve_fft fill); "edge" -> the last in-chunk pixel value (scale-correct
+            # for raw flux).
+            chunk = lax.dynamic_slice(carry_flux, (start,), (max_chunk_len,))
+            chunk_len = stop - start
+            chunk_mask = jnp.arange(max_chunk_len) < chunk_len
+            fill = chunk[chunk_len - 1] if pad_edge else 1.0
+            chunk = jnp.where(chunk_mask, chunk, fill)
+
+            # The kernel is already symmetrically zero-padded so that
+            # ``jax.scipy.signal.convolve(..., mode="same")`` aligns the peak at the
+            # output center (no positional shift). Renormalize in case the rounded
+            # max_klen makes the kernel sum slightly off 1.
+            kernel = kernels[idx, :max_kernel_len]
+            ksum = jnp.sum(kernel)
+            kernel = jnp.where(ksum > 0, kernel / ksum, kernel)
+
+            convolved_full = jax.scipy.signal.convolve(chunk, kernel, mode="same")
+
+            # Restore the over-read tail (pixels past chunk_stop are written back
+            # untouched), then write the corrected chunk into the carry.
+            tail_orig = lax.dynamic_slice(flux, (start,), (max_chunk_len,))
+            corrected = jnp.where(chunk_mask, convolved_full, tail_orig)
+            updated = lax.dynamic_update_slice(carry_flux, corrected, (start,))
+            return updated, None
+
+        out, _ = lax.scan(body, flux, jnp.arange(n_chunks))
+        return out
+
+
+def _assemble_instrument_lsf(
+    chunks: list[_ChunkSpec], n_wave: int, *, pad_mode: str = "constant"
+) -> "InstrumentLSF | IdentityLSF":
+    """Pack a list of pixel chunks into an :class:`InstrumentLSF`.
+
+    Shared by every LSF builder (:func:`build_instrument_lsf`,
+    :func:`build_gaussian_lsf`) and by :func:`combine_instrument_lsfs`. Chunks
+    are sorted and overlap-merged first, then every kernel is padded to a
+    common length.
+
+    **CRITICAL**: kernels are padded SYMMETRICALLY so the peak stays at the
+    array centre. ``jax.scipy.signal.convolve(..., mode="same")`` treats the
+    kernel as centred at index ``max_klen // 2``; an asymmetric pad would shift
+    the convolved flux by ``(max_klen - L) // 2`` pixels — a real bug found in
+    the legacy comparison (see [private notes]).
+    """
+    chunks = _merge_overlapping_chunks(chunks)
+    if not chunks:
+        return IdentityLSF()
+
+    max_klen = max(len(ch.kernel) for ch in chunks)
+    # Round up to odd so the peak can sit exactly at the centre.
+    if max_klen % 2 == 0:
+        max_klen += 1
+    n = len(chunks)
+    kernels_padded = np.zeros((n, max_klen), dtype=np.float64)
+    klens = np.zeros(n, dtype=np.int64)
+    starts = np.zeros(n, dtype=np.int64)
+    stops = np.zeros(n, dtype=np.int64)
+    for i, ch in enumerate(chunks):
+        L = len(ch.kernel)
+        pad_left = (max_klen - L) // 2
+        kernels_padded[i, pad_left : pad_left + L] = ch.kernel
+        klens[i] = L
+        starts[i] = ch.start
+        stops[i] = ch.stop
+
+    max_chunk_len = int((stops - starts).max())
+    chunk_indices_flat = np.concatenate(
+        [np.arange(int(s), int(e)) for s, e in zip(starts, stops)]
+    )
+
+    return InstrumentLSF(
+        kernels=tuple(tuple(float(x) for x in row) for row in kernels_padded),
+        kernel_lengths=tuple(int(x) for x in klens),
+        chunk_starts=tuple(int(x) for x in starts),
+        chunk_stops=tuple(int(x) for x in stops),
+        n_wave=int(n_wave),
+        max_chunk_len=int(max_chunk_len),
+        chunk_indices_flat=tuple(int(x) for x in chunk_indices_flat),
+        pad_mode=str(pad_mode),
+    )
+
+
+def build_instrument_lsf(
+    spectrum_wave_aa: np.ndarray,
+    windows: LineWindowSet,
+    *,
+    grouping_delta_aa: float = 10.0,
+    cos_lifetime_position: int = 4,
+    stis_aperture_g230m: str = "0.5",
+    stis_aperture_e230m: str = "0.2x0.2",
+    instrument_breakpoints_aa: tuple[float, float] = (1100.0, 2000.0),
+    catalog=None,
+    stis_observed_wave_aa: np.ndarray | None = None,
+    pad_mode: str = "constant",
+) -> "InstrumentLSF | IdentityLSF":
+    """Build a per-pixel LSF from the spectrum's wavelength grid and the fit windows.
+
+    Parameters
+    ----------
+    spectrum_wave_aa : ndarray (n_wave,)
+        Observed wavelengths from the :class:`tahr.Spectrum` to be fit. Used for
+        chunk pixel-index calculation and (as a fallback) for the STIS pixel-scale
+        ratio when ``stis_observed_wave_aa`` is None.
+    windows : LineWindowSet
+        Determines which pixel ranges need LSF (and at which wavelengths).
+    grouping_delta_aa : float, default 10.0
+        Pixels within ``2.5 × grouping_delta_aa`` of each other are grouped into the
+        same convolution chunk.
+    cos_lifetime_position : int, default 4
+        Which COS lifetime position's kernels to use (1–4).
+    stis_aperture_g230m, stis_aperture_e230m : str
+        Aperture names for STIS gratings (used only if any STIS pixels are present).
+    instrument_breakpoints_aa : (float, float), default (1100., 2000.)
+        Wavelengths below the first → FUSE; between the two → COS; above the second →
+        STIS.
+    catalog : LineCatalog, optional
+        Catalog for tempname → rest wavelength lookup. Defaults to module ``CATALOG``.
+    stis_observed_wave_aa : ndarray, optional
+        STIS-only observed wavelengths in Å, used to compute the pixel-scale ratio
+        that stretches STIS LSF kernels onto the observed pixel grid. This is the
+        equivalent of the legacy ``STIS_DATA_FILE`` — the *pure* STIS observation,
+        not a merged COS+STIS grid (the COS/STIS gap in a merged grid produces a
+        spurious 100+ Å pixel-diff that corrupts the ratio).
+
+        If ``None`` (default) and any STIS chunks are needed, the routine subsets
+        ``spectrum_wave_aa`` to wavelengths above ``instrument_breakpoints_aa[1]``
+        as a fallback. Pass the pure STIS array explicitly for the cleanest result.
+    """
+    if catalog is None:
+        from .atomic import CATALOG as _C
+
+        catalog = _C
+
+    chunks = _build_chunks(
+        np.asarray(spectrum_wave_aa, dtype=np.float64),
+        windows,
+        grouping_delta_aa=grouping_delta_aa,
+        cos_lifetime_position=cos_lifetime_position,
+        stis_aperture_g230m=stis_aperture_g230m,
+        stis_aperture_e230m=stis_aperture_e230m,
+        instrument_breakpoints_aa=instrument_breakpoints_aa,
+        catalog=catalog,
+        stis_observed_wave_aa=stis_observed_wave_aa,
+    )
+    return _assemble_instrument_lsf(chunks, len(spectrum_wave_aa), pad_mode=pad_mode)
+
+
+# ----------------------------------------------------------------------------
+# Gaussian (velocity-constant) LSF — optical / cross-dispersed échelle (MIKE)
+# ----------------------------------------------------------------------------
+
+# FWHM → σ for a Gaussian: σ = FWHM / (2 √(2 ln 2)).
+_FWHM_TO_SIGMA = 1.0 / 2.354820045030949
+
+
+def _gaussian_kernel(sigma_pix: float) -> np.ndarray:
+    """Return an odd-length, sum-normalized Gaussian kernel on integer pixels.
+
+    ``sigma_pix`` is the Gaussian σ in spectrum-pixel units. The kernel spans
+    ±⌈5σ⌉ so the truncated tails carry < 1e-6 of the area.
+    """
+    half = max(1, int(np.ceil(5.0 * sigma_pix)))
+    x = np.arange(-half, half + 1, dtype=np.float64)
+    k = np.exp(-0.5 * (x / sigma_pix) ** 2)
+    return k / k.sum()
+
+
+def _build_gaussian_chunks(
+    spectrum_wave_aa: np.ndarray,
+    windows: LineWindowSet,
+    *,
+    fwhm_fn,
+    grouping_delta_aa: float,
+    catalog,
+) -> list[_ChunkSpec]:
+    """Group line centres and assign each group a Gaussian kernel.
+
+    The Gaussian is constant in velocity (a slit-limited instrumental profile);
+    its width in pixels is set per chunk from the *local* wavelength sampling,
+    so this is correct even on a merged grid whose optical pixel scale differs
+    from the UV one. ``fwhm_fn(central_wavelength_aa) -> FWHM in km/s`` supplies
+    the (possibly wavelength-dependent) instrumental FWHM per chunk.
+    """
+    if len(windows) == 0:
+        return []
+    line_obs_aa = sorted(
+        {catalog.lookup(w.tempname).lam0_aa * (1.0 + w.z) for w in windows.windows}
+    )
+    if not line_obs_aa:
+        return []
+
+    groups = _group_line_wavelengths(line_obs_aa, grouping_delta_aa)
+
+    chunks: list[_ChunkSpec] = []
+    for group in groups:
+        start_aa = group[0] - 2.0 * grouping_delta_aa
+        stop_aa = group[-1] + 2.0 * grouping_delta_aa
+        start, stop = _wave_to_pixel_indices(spectrum_wave_aa, start_aa, stop_aa)
+        start = max(0, start)
+        stop = min(len(spectrum_wave_aa), stop)
+        if stop - start < 2:
+            continue
+        central = 0.5 * (group[0] + group[-1])
+        seg = spectrum_wave_aa[start:stop]
+        # Local velocity sampling (km/s/pixel) from the median pixel spacing.
+        dv_pix_kms = C_KMS * float(np.median(np.diff(seg))) / central
+        if dv_pix_kms <= 0:
+            continue
+        sigma_kms = float(fwhm_fn(central)) * _FWHM_TO_SIGMA
+        sigma_pix = sigma_kms / dv_pix_kms
+        chunks.append(_ChunkSpec(start, stop, _gaussian_kernel(sigma_pix)))
+    return chunks
+
+
+def build_gaussian_lsf(
+    spectrum_wave_aa: np.ndarray,
+    windows: LineWindowSet,
+    *,
+    fwhm_kms,
+    grouping_delta_aa: float = 10.0,
+    catalog=None,
+    pad_mode: str = "constant",
+) -> "InstrumentLSF | IdentityLSF":
+    """Build a Gaussian instrument LSF for optical / échelle data (e.g. MIKE).
+
+    Unlike :func:`build_instrument_lsf`, which picks tabulated COS/FUSE/STIS
+    kernels by wavelength regime, this builds one Gaussian kernel per line
+    group. The Gaussian is constant in velocity — the slit-limited profile of a
+    cross-dispersed échelle spectrograph — with full width at half maximum
+    ``fwhm_kms``. For Magellan/MIKE the instrument README gives FWHM ≈ 12.0
+    km/s (red arm) and ≈ 9.8 km/s (blue arm).
+
+    The kernel width in pixels is derived per chunk from the local sampling of
+    ``spectrum_wave_aa``, so this is correct on a merged grid where the optical
+    pixel scale differs from the UV one.
+
+    Parameters
+    ----------
+    spectrum_wave_aa : ndarray (n_wave,)
+        Observed wavelengths of the (possibly merged) spectrum to be fit.
+    windows : LineWindowSet
+        Only the optical lines to convolve — typically the MIKE windows of a
+        joint fit, kept separate from the UV windows passed to
+        :func:`build_instrument_lsf`.
+    fwhm_kms : float or callable
+        Gaussian FWHM of the instrumental profile in km/s — either a constant,
+        or a callable ``central_wavelength_aa -> FWHM`` for a wavelength-
+        dependent profile (e.g. the per-arm MIKE values; see
+        :func:`build_mike_lsf`).
+    grouping_delta_aa : float, default 10.0
+        Line centres within ``2.5 ×`` this are convolved in one chunk.
+    catalog : LineCatalog, optional
+        tempname → rest wavelength lookup. Defaults to the module ``CATALOG``.
+
+    Returns
+    -------
+    InstrumentLSF or IdentityLSF
+        Built on the same ``n_wave`` as ``spectrum_wave_aa``; combine with a
+        COS/STIS LSF via :func:`combine_instrument_lsfs`.
+    """
+    if catalog is None:
+        from .atomic import CATALOG as _C
+
+        catalog = _C
+    if callable(fwhm_kms):
+        fwhm_fn = fwhm_kms
+    else:
+        _fwhm_const = float(fwhm_kms)
+
+        def fwhm_fn(_central_aa):
+            return _fwhm_const
+
+    wave = np.asarray(spectrum_wave_aa, dtype=np.float64)
+    chunks = _build_gaussian_chunks(
+        wave,
+        windows,
+        fwhm_fn=fwhm_fn,
+        grouping_delta_aa=grouping_delta_aa,
+        catalog=catalog,
+    )
+    return _assemble_instrument_lsf(chunks, len(wave), pad_mode=pad_mode)
+
+
+def _load_mike_lsf_table() -> list[tuple[str, float, float, float, float]]:
+    """Load the per-arm Magellan/MIKE Gaussian-LSF table shipped with tahr.
+
+    Returns a list of ``(arm, wave_min_aa, wave_max_aa, fwhm_kms, resolution)``
+    parsed from ``tahr/data/lsf/mike/mike_lsf.csv``.
+    """
+    path = files("tahr.data.lsf.mike") / "mike_lsf.csv"
+    rows: list[tuple[str, float, float, float, float]] = []
+    with path.open("r") as fh:
+        for raw in fh:
+            line = raw.strip()
+            if not line or line.startswith("#") or line.startswith("arm,"):
+                continue
+            arm, wlo, whi, fwhm, res = line.split(",")
+            rows.append((arm.strip(), float(wlo), float(whi), float(fwhm), float(res)))
+    if not rows:
+        raise ValueError("mike_lsf.csv contained no data rows")
+    return rows
+
+
+def build_mike_lsf(
+    spectrum_wave_aa: np.ndarray,
+    windows: LineWindowSet,
+    *,
+    grouping_delta_aa: float = 10.0,
+    catalog=None,
+    pad_mode: str = "constant",
+) -> "InstrumentLSF | IdentityLSF":
+    """Build a Magellan/MIKE LSF from the per-arm FWHM table shipped with tahr.
+
+    A convenience wrapper over :func:`build_gaussian_lsf`: the Gaussian FWHM is
+    looked up per line group from ``tahr/data/lsf/mike/mike_lsf.csv`` by
+    observed wavelength (MIKE blue ≈ 9.8 km/s, red ≈ 12.0 km/s — the
+    slit-limited values from the MIKE instrument README). One call therefore
+    handles a window set spanning both arms, with no instrument constants in
+    user code — the optical analogue of :func:`build_instrument_lsf` for
+    COS/FUSE/STIS. A line outside both arms' coverage falls back to the nearest
+    arm's FWHM.
+
+    See :func:`build_gaussian_lsf` for the kernel construction and parameters.
+    """
+    table = _load_mike_lsf_table()
+
+    def fwhm_fn(central_aa: float) -> float:
+        for _arm, wlo, whi, fwhm, _res in table:
+            if wlo <= central_aa <= whi:
+                return fwhm
+        nearest = min(
+            table,
+            key=lambda r: min(abs(central_aa - r[1]), abs(central_aa - r[2])),
+        )
+        return nearest[3]
+
+    return build_gaussian_lsf(
+        spectrum_wave_aa,
+        windows,
+        fwhm_kms=fwhm_fn,
+        grouping_delta_aa=grouping_delta_aa,
+        catalog=catalog,
+        pad_mode=pad_mode,
+    )
+
+
+def _chunkspecs_from_lsf(lsf: "InstrumentLSF") -> list[_ChunkSpec]:
+    """Recover the un-padded :class:`_ChunkSpec` list from an :class:`InstrumentLSF`.
+
+    Inverts the symmetric padding applied by :func:`_assemble_instrument_lsf`:
+    each kernel of true length ``L`` sits at ``[pad_left, pad_left + L)``.
+    """
+    kernels = np.asarray(lsf.kernels, dtype=np.float64)  # (n_chunks, max_klen)
+    max_klen = kernels.shape[1]
+    out: list[_ChunkSpec] = []
+    for i, L in enumerate(lsf.kernel_lengths):
+        pad_left = (max_klen - L) // 2
+        kernel = kernels[i, pad_left : pad_left + L].copy()
+        out.append(
+            _ChunkSpec(int(lsf.chunk_starts[i]), int(lsf.chunk_stops[i]), kernel)
+        )
+    return out
+
+
+def combine_instrument_lsfs(
+    *lsfs: "InstrumentLSF | IdentityLSF",
+    pad_mode: str | None = None,
+) -> "InstrumentLSF | IdentityLSF":
+    """Merge several LSFs built on the *same* spectrum grid into one.
+
+    A joint UV+optical fit builds its LSF in parts — e.g. COS kernels for the
+    UV lines via :func:`build_instrument_lsf` and a Gaussian via
+    :func:`build_gaussian_lsf` for the MIKE lines — each covering a disjoint
+    set of pixels of the same merged spectrum. This concatenates their chunks
+    into one :class:`InstrumentLSF` that applies all of them.
+
+    All :class:`InstrumentLSF` inputs must share the same ``n_wave``;
+    :class:`IdentityLSF` inputs are ignored (they convolve nothing).
+    """
+    real = [l for l in lsfs if isinstance(l, InstrumentLSF)]
+    if not real:
+        return IdentityLSF()
+    n_wave = real[0].n_wave
+    for l in real:
+        if l.n_wave != n_wave:
+            raise ValueError(
+                f"combine_instrument_lsfs: all LSFs must share n_wave; "
+                f"got {l.n_wave} and {n_wave}"
+            )
+    chunks: list[_ChunkSpec] = []
+    for l in real:
+        chunks.extend(_chunkspecs_from_lsf(l))
+    if pad_mode is None:
+        pad_mode = getattr(real[0], "pad_mode", "constant")
+    return _assemble_instrument_lsf(chunks, n_wave, pad_mode=pad_mode)
+
+
+def build_joint_lsf(
+    spectrum_wave_aa: np.ndarray,
+    *,
+    cos_windows: "LineWindowSet | None" = None,
+    mike_windows: "LineWindowSet | None" = None,
+    cos_kwargs: dict | None = None,
+    mike_kwargs: dict | None = None,
+    pad_mode: str = "constant",
+) -> "InstrumentLSF | IdentityLSF":
+    """Build a joint UV(COS)+optical(MIKE) LSF in one call.
+
+    Wraps :func:`build_instrument_lsf` (for ``cos_windows``) and :func:`build_mike_lsf`
+    (for ``mike_windows``) on the same spectrum grid and merges them with
+    :func:`combine_instrument_lsfs` — the boilerplate every joint COS+MIKE fit repeats.
+    Pass either group alone to get just that LSF.
+
+    Parameters
+    ----------
+    spectrum_wave_aa : ndarray (n_wave,)
+        Observed wavelengths of the (merged) spectrum to be fit.
+    cos_windows, mike_windows : LineWindowSet, optional
+        The UV and optical windows; each may be omitted.
+    cos_kwargs, mike_kwargs : dict, optional
+        Extra keyword args forwarded to :func:`build_instrument_lsf` and
+        :func:`build_mike_lsf` respectively (e.g. ``{"cos_lifetime_position": 1}``).
+    pad_mode : {"constant", "edge"}, default "constant"
+        Over-read tail fill (see :class:`InstrumentLSF`); use ``"edge"`` for raw,
+        un-normalized flux.
+    """
+    parts: list = []
+    if cos_windows is not None and len(cos_windows) > 0:
+        parts.append(
+            build_instrument_lsf(
+                spectrum_wave_aa, cos_windows, pad_mode=pad_mode, **(cos_kwargs or {})
+            )
+        )
+    if mike_windows is not None and len(mike_windows) > 0:
+        parts.append(
+            build_mike_lsf(
+                spectrum_wave_aa, mike_windows, pad_mode=pad_mode, **(mike_kwargs or {})
+            )
+        )
+    parts = [p for p in parts if isinstance(p, InstrumentLSF)]
+    if not parts:
+        return IdentityLSF()
+    if len(parts) == 1:
+        return parts[0]
+    return combine_instrument_lsfs(*parts, pad_mode=pad_mode)

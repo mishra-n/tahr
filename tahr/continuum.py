@@ -1,0 +1,568 @@
+"""Spline-based continuum model.
+
+A :class:`ContinuumMosaic` holds a tuple of :class:`ContinuumPiece` objects, one per
+absorber. Each piece is a natural cubic spline through fittable knot positions and
+values, centered on a rest wavelength and a velocity domain. The mosaic returns
+
+.. code-block:: text
+
+    continuum(λ) = 1 + Σ_i piece_i.deviation(λ)
+
+so non-overlapping pieces compose additively and pieces outside their domain
+contribute zero. There is no global Const1D shim like in the legacy code.
+
+The cubic spline is implemented directly in JAX via the natural-cubic-spline
+tridiagonal system (Numerical Recipes §3.3), solved with ``jnp.linalg.solve``.
+That implementation is grad-stable because the tridiagonal matrix is symmetric
+positive definite (every interior row is strictly diagonally dominant: diagonal
+``2(h_{i-1}+h_i)`` exceeds the off-diagonal sum ``h_{i-1}+h_i``) for any
+strictly-increasing knot positions — and :func:`tahr.bijectors.monotone_increasing`
+guarantees that the LM optimizer always sees distinct knots.
+
+The legacy package used a cubic spline via Astropy. We deliberately avoid
+``interpax.CubicSpline`` because its construction uses ``lineax.linear_solve``
+whose backward pass produces NaN under LM at some intermediate iterates.
+"""
+
+from __future__ import annotations
+
+import logging
+import warnings
+from typing import Mapping, Sequence
+
+import equinox as eqx
+import jax
+import jax.numpy as jnp
+import numpy as np
+
+from ._constants import C_KMS
+from ._params import ParamSpec
+from .bijectors import bounded, bounded_inv, monotone_increasing
+
+
+def _cubic_spline_eval(
+    x_query: jax.Array,
+    x_knots: jax.Array,
+    y_knots: jax.Array,
+    bc_type: str = "natural",
+) -> jax.Array:
+    """Evaluate a cubic spline at ``x_query`` with selectable boundary condition.
+
+    The spline is parameterized by the second derivatives ``M[i]`` at the knots,
+    which satisfy a symmetric positive-definite tridiagonal system whose
+    interior rows are the standard
+
+    .. code-block:: text
+
+        h_{i-1} M_{i-1} + 2(h_{i-1} + h_i) M_i + h_i M_{i+1}
+            = 6 ( (y_{i+1}-y_i)/h_i - (y_i-y_{i-1})/h_{i-1} ).
+
+    The boundary rows differ:
+
+    * ``bc_type="natural"`` (default): ``M_0 = M_{n-1} = 0`` imposed; the linear
+      system is ``(n - 2) × (n - 2)`` in ``M[1..n-2]``.
+    * ``bc_type="clamped"``: zero first derivative at both endpoints. The system
+      is the full ``n × n`` tridiagonal with boundary rows
+
+      .. code-block:: text
+
+          2 h_0 M_0 + h_0 M_1            = 6 (y_1 - y_0) / h_0
+          h_{n-2} M_{n-2} + 2 h_{n-2} M_{n-1} = -6 (y_{n-1} - y_{n-2}) / h_{n-2}
+
+      This matches ``scipy.interpolate.CubicSpline(..., bc_type='clamped')`` and
+      the legacy ``make_interp_spline(..., bc_type='clamped')`` (the legacy
+      Astropy continuum's choice).
+
+    The value in segment ``[x_i, x_{i+1}]`` with ``t = (x - x_i) / h_i`` is the
+    de Boor form
+
+    .. code-block:: text
+
+        s(x) = (1-t) y_i + t y_{i+1}
+             + ((1-t)^3 - (1-t)) M_i h_i^2 / 6
+             + (t^3      - t)    M_{i+1} h_i^2 / 6
+
+    All operations (including the tridiagonal solve via :func:`jnp.linalg.solve`)
+    are jit and grad safe.
+
+    Parameters
+    ----------
+    x_query : jax.Array shape ``(m,)``
+        Query points. Caller is responsible for clipping into the knot range if
+        out-of-range extrapolation should be avoided.
+    x_knots : jax.Array shape ``(n,)``
+        Strictly increasing knot positions, ``n >= 2``.
+    y_knots : jax.Array shape ``(n,)``
+        Knot values.
+    bc_type : str
+        ``"natural"`` or ``"clamped"``. Static — same value should be used for
+        every call, otherwise JIT recompiles.
+
+    Returns
+    -------
+    jax.Array shape ``(m,)``
+        Spline values at the query points.
+    """
+    n = x_knots.shape[0]
+    if n < 2:
+        raise ValueError("cubic spline requires at least 2 knots")
+    if bc_type not in ("natural", "clamped"):
+        raise ValueError(f"bc_type must be 'natural' or 'clamped', got {bc_type!r}")
+
+    h = jnp.diff(x_knots)  # (n-1,)
+
+    if n == 2:
+        # Two-knot natural spline is just linear (M_0 = M_1 = 0).
+        # Two-knot clamped spline with zero slope at BOTH endpoints is impossible to
+        # satisfy along with interpolating both knot values unless y_0 == y_1; we
+        # just fall back to linear here (the user shouldn't be using clamped with 2 knots).
+        M = jnp.zeros(2, dtype=y_knots.dtype)
+    elif bc_type == "natural":
+        n_int = n - 2
+        d_diag = 2.0 * (h[:-1] + h[1:])  # (n_int,)
+        A = jnp.diag(d_diag)
+        if n_int >= 2:
+            off = h[1:-1]
+            sub_idx = jnp.arange(n_int - 1)
+            A = A.at[sub_idx + 1, sub_idx].set(off)
+            A = A.at[sub_idx, sub_idx + 1].set(off)
+        rhs = 6.0 * (
+            (y_knots[2:] - y_knots[1:-1]) / h[1:]
+            - (y_knots[1:-1] - y_knots[:-2]) / h[:-1]
+        )
+        M_inner = jnp.linalg.solve(A, rhs)
+        M = jnp.concatenate(
+            [jnp.zeros(1, dtype=M_inner.dtype), M_inner, jnp.zeros(1, dtype=M_inner.dtype)]
+        )
+    else:  # bc_type == "clamped"
+        # Full n x n tridiagonal system in M[0..n-1] with zero-slope BC at both ends.
+        d_diag = jnp.concatenate(
+            [
+                jnp.array([2.0 * h[0]], dtype=h.dtype),
+                2.0 * (h[:-1] + h[1:]),
+                jnp.array([2.0 * h[-1]], dtype=h.dtype),
+            ]
+        )
+        A = jnp.diag(d_diag)
+        # Off-diagonals: super-diag is [h[0], h[1], ..., h[n-2]], length n-1
+        # Sub-diag: same values [h[0], h[1], ..., h[n-2]]
+        sup_idx = jnp.arange(n - 1)
+        A = A.at[sup_idx, sup_idx + 1].set(h)
+        A = A.at[sup_idx + 1, sup_idx].set(h)
+        # RHS: first row = 6 (y_1 - y_0)/h_0; interior = standard; last = -6 (y_{n-1} - y_{n-2})/h_{n-2}
+        rhs = jnp.concatenate(
+            [
+                jnp.array([6.0 * (y_knots[1] - y_knots[0]) / h[0]], dtype=y_knots.dtype),
+                6.0
+                * (
+                    (y_knots[2:] - y_knots[1:-1]) / h[1:]
+                    - (y_knots[1:-1] - y_knots[:-2]) / h[:-1]
+                ),
+                jnp.array(
+                    [-6.0 * (y_knots[-1] - y_knots[-2]) / h[-1]], dtype=y_knots.dtype
+                ),
+            ]
+        )
+        M = jnp.linalg.solve(A, rhs)
+
+    idx = jnp.clip(jnp.searchsorted(x_knots, x_query, side="right") - 1, 0, n - 2)
+    x_lo = x_knots[idx]
+    x_hi = x_knots[idx + 1]
+    y_lo = y_knots[idx]
+    y_hi = y_knots[idx + 1]
+    M_lo = M[idx]
+    M_hi = M[idx + 1]
+    h_seg = x_hi - x_lo
+    h2_over_6 = h_seg * h_seg / 6.0
+
+    t = (x_query - x_lo) / h_seg
+    one_minus_t = 1.0 - t
+
+    cubic_lo = (one_minus_t**3 - one_minus_t) * M_lo * h2_over_6
+    cubic_hi = (t**3 - t) * M_hi * h2_over_6
+    return one_minus_t * y_lo + t * y_hi + cubic_lo + cubic_hi
+
+
+def _natural_cubic_spline_eval(
+    x_query: jax.Array, x_knots: jax.Array, y_knots: jax.Array
+) -> jax.Array:
+    """Thin wrapper for backward compat — calls :func:`_cubic_spline_eval` with
+    ``bc_type="natural"``."""
+    return _cubic_spline_eval(x_query, x_knots, y_knots, bc_type="natural")
+
+__all__ = [
+    "ContinuumPiece",
+    "ContinuumMosaic",
+    "piece_from_spectrum",
+    "mosaic_from_windows",
+]
+
+_log = logging.getLogger(__name__)
+
+
+class ContinuumPiece(eqx.Module):
+    """Spline-based continuum piece over a velocity-domain window.
+
+    The piece's observed-frame wavelength domain is computed from
+    ``rest_wavelength_aa``, ``z``, and ``velocity_domain_kms``. Inside the domain the
+    spline value is returned (minus 1, so it's a deviation); outside the domain
+    the deviation is zero.
+
+    Knot positions are parameterized as a monotone-increasing map of
+    ``knot_loc_raw`` (with edge-anchoring optional) and knot values via
+    :func:`bounded`. The default coefficient range is ``(0.85, 1.15)`` — wide enough
+    to absorb continuum drift but tight enough to keep the fit stable.
+
+    The ``bc_type`` static field selects the cubic-spline boundary condition:
+    ``"natural"`` (zero second derivative at edges) or ``"clamped"`` (zero first
+    derivative at edges, matching the legacy Astropy continuum's default).
+    """
+
+    rest_wavelength_aa: float = eqx.field(static=True)
+    z: float = eqx.field(static=True)
+    velocity_domain_kms: tuple = eqx.field(static=True)
+    n_interior_knots: int = eqx.field(static=True)
+    degree: int = eqx.field(static=True)
+    coef_bounds: tuple = eqx.field(static=True)
+    anchor_edges: bool = eqx.field(static=True)
+
+    knot_loc_raw: jax.Array
+    knot_coef_raw: jax.Array
+
+    bc_type: str = eqx.field(static=True, default="natural")
+
+    def _domain_aa(self) -> tuple[float, float]:
+        lam_c = self.rest_wavelength_aa * (1.0 + self.z)
+        lo = lam_c * (1.0 + self.velocity_domain_kms[0] / C_KMS)
+        hi = lam_c * (1.0 + self.velocity_domain_kms[1] / C_KMS)
+        return lo, hi
+
+    def __call__(self, wavelengths_aa: jax.Array) -> jax.Array:
+        """Return the continuum deviation: ``spline(λ) - 1`` inside the domain, 0 outside.
+
+        Implementation note: wavelengths are clipped to ``[knot_locs[0], knot_locs[-1]]``
+        before evaluating the spline so out-of-window queries don't drive extrapolation;
+        the ``in_window`` mask then zeros out the deviation contribution outside the
+        piece's actual observed-frame domain. Both ``jnp.clip`` and the cubic spline
+        are grad-safe.
+        """
+        lo, hi = self._domain_aa()
+        knot_locs = monotone_increasing(
+            self.knot_loc_raw, lo, hi, anchor_edges=self.anchor_edges
+        )
+        knot_vals = bounded(self.knot_coef_raw, self.coef_bounds[0], self.coef_bounds[1])
+        safe_wave = jnp.clip(wavelengths_aa, knot_locs[0], knot_locs[-1])
+        vals = _cubic_spline_eval(safe_wave, knot_locs, knot_vals, bc_type=self.bc_type)
+        in_window = (wavelengths_aa >= lo) & (wavelengths_aa <= hi)
+        return jnp.where(in_window, vals - 1.0, 0.0)
+
+    def param_specs(self, *, prefix, select_piece):
+        """Free-parameter descriptors for this piece: all knot locations, then all
+        knot coefficients. See :mod:`tahr._params`. (Continuum params are not
+        freezable, so ``freeze_key`` is None.)"""
+        specs = []
+        for k in range(len(self.knot_loc_raw)):
+            specs.append(ParamSpec(
+                f"{prefix}_loc_raw{k}", float(self.knot_loc_raw[k]), 0.0, 1.0,
+                uses_log=False, kind="continuum_loc", logical_kind="loc",
+                freeze_key=None, select=lambda p: select_piece(p).knot_loc_raw))
+        for k in range(len(self.knot_coef_raw)):
+            specs.append(ParamSpec(
+                f"{prefix}_coef{k}", float(self.knot_coef_raw[k]),
+                float(self.coef_bounds[0]), float(self.coef_bounds[1]),
+                uses_log=False, kind="continuum_coef", logical_kind="coef",
+                freeze_key=None, select=lambda p: select_piece(p).knot_coef_raw))
+        return specs
+
+
+class ContinuumMosaic(eqx.Module):
+    """A collection of :class:`ContinuumPiece` objects whose deviations sum additively."""
+
+    pieces: tuple
+
+    def __check_init__(self) -> None:
+        _check_piece_overlap(self.pieces)
+
+    def __call__(self, wavelengths_aa: jax.Array) -> jax.Array:
+        out = jnp.ones_like(wavelengths_aa)
+        for piece in self.pieces:
+            out = out + piece(wavelengths_aa)
+        return out
+
+    def param_specs(self, *, select_mosaic):
+        """Concatenate each piece's param specs in piece order. See :mod:`tahr._params`."""
+        specs = []
+        for pi, piece in enumerate(self.pieces):
+            specs += piece.param_specs(
+                prefix=f"continuum_{pi}",
+                select_piece=lambda p, j=pi: select_mosaic(p).pieces[j])
+        return specs
+
+
+def _check_piece_overlap(pieces: Sequence[ContinuumPiece]) -> None:
+    """Warn (don't raise) if any two pieces' observed-frame domains overlap."""
+    domains = [p._domain_aa() for p in pieces]
+    n = len(domains)
+    for i in range(n):
+        for j in range(i + 1, n):
+            lo_i, hi_i = domains[i]
+            lo_j, hi_j = domains[j]
+            if hi_i > lo_j and hi_j > lo_i:
+                warnings.warn(
+                    f"ContinuumPiece {i} and {j} overlap in observed wavelength "
+                    f"({lo_i:.2f}-{hi_i:.2f} Å vs {lo_j:.2f}-{hi_j:.2f} Å). "
+                    f"Their deviations will sum.",
+                    stacklevel=3,
+                )
+
+
+def piece_from_spectrum(
+    spectrum,
+    *,
+    rest_wavelength_aa: float,
+    z: float,
+    velocity_domain_kms: tuple[float, float],
+    n_interior_knots: int,
+    coef_bounds: tuple[float, float] = (0.85, 1.15),
+    anchor_edges: bool = True,
+    degree: int = 3,
+    init: str = "local_upper",
+    init_window_kms: float = 100.0,
+    init_fallback: float = 0.999,
+    init_upper_percentile: float = 90.0,
+    bc_type: str = "natural",
+) -> ContinuumPiece:
+    """Build a :class:`ContinuumPiece` whose knot values are initialized from local
+    flux medians around each knot's nominal wavelength.
+
+    The spline is a natural cubic. Because every knot of a cubic spline influences
+    the entire curve, a single bad knot init can drag the whole spline to the bound
+    under LM. For real data with strong absorption near a knot,
+    ``init="local_median"`` may be contaminated by line cores; ``init="unity"`` is
+    a safer default in that case.
+
+    Parameters
+    ----------
+    spectrum : :class:`tahr.Spectrum`
+        Used only to read flux for init; not stored.
+    rest_wavelength_aa, z : float
+        Defines the piece's observed-frame center via ``λ_c = rest * (1 + z)``.
+    velocity_domain_kms : (float, float)
+        ``(v_min, v_max)`` in km/s around ``λ_c``. ``v_min < 0 < v_max`` typically.
+        For cubic splines, the domain should be roughly matched to the fit mask —
+        a spline whose domain extends much beyond the data-constrained region is
+        under-determined and the knot values can drift to the bounds.
+    n_interior_knots : int
+        Number of fitted knot positions inside the domain. ``knot_loc_raw`` has
+        length ``n_interior_knots + 1`` (one gap per interior knot, see
+        :func:`tahr.bijectors.monotone_increasing`).
+    coef_bounds : (float, float), default (0.85, 1.15)
+        Bounds on knot continuum values (multiplicative; 1.0 = no deviation).
+    anchor_edges : bool, default True
+        If True, the spline domain endpoints are added at ``λ_lo`` and ``λ_hi`` with
+        their own fittable values; the total spline knot vector has length
+        ``n_interior_knots + 2``.
+    init : str
+        ``"local_upper"`` (default) initializes each knot value from the
+        ``init_upper_percentile``-th percentile of flux in a local window — i.e. the
+        upper-envelope of flux, biased toward continuum even when most window
+        pixels are absorbed. ``"local_median"`` uses the in-window median and
+        ``"local_mean"`` the in-window mean (both work for lightly-absorbed spectra
+        but bias low when a knot sits near a strong line). ``"unity"`` initializes all
+        knots to 1.0. For raw (un-normalized) flux, the local-* options seed the knots
+        at the actual flux level — see :func:`mosaic_from_windows` with ``scale="local"``.
+    init_window_kms : float
+        Half-width of the local-init window in velocity.
+    init_fallback : float
+        Value used when no spectrum pixels fall inside the local window. Default
+        slightly below 1 so the fit has signal to grab.
+    init_upper_percentile : float
+        For ``init="local_upper"``: percentile of in-window flux used as the knot
+        init. 90 is a good default — robust to absorption covering up to ~half the
+        window pixels.
+    """
+    lam_c = rest_wavelength_aa * (1.0 + z)
+    v_min, v_max = velocity_domain_kms
+    lo = lam_c * (1.0 + v_min / C_KMS)
+    hi = lam_c * (1.0 + v_max / C_KMS)
+
+    # Nominal knot positions: uniform in velocity space within the domain.
+    if anchor_edges:
+        # n_interior_knots interior + 2 anchors = total n_interior_knots + 2 knot values
+        n_total = n_interior_knots + 2
+        v_nominal = np.linspace(v_min, v_max, n_total)
+    else:
+        # n_interior_knots interior, no anchors
+        n_total = n_interior_knots
+        v_nominal = np.linspace(v_min, v_max, n_total + 2)[1:-1]
+    lam_nominal = lam_c * (1.0 + v_nominal / C_KMS)
+
+    # knot_loc_raw length matches the number of interior knots exactly — see
+    # bijectors.monotone_increasing.
+    knot_loc_raw = np.zeros(n_interior_knots, dtype=np.float64)
+
+    # Knot value init.
+    if init == "unity":
+        coef_init = np.ones(n_total, dtype=np.float64)
+    elif init in ("local_upper", "local_median", "local_mean"):
+        coef_init = np.full(n_total, init_fallback, dtype=np.float64)
+        for i, lam in enumerate(lam_nominal):
+            window = init_window_kms / C_KMS * lam
+            in_window = (spectrum.wave_aa >= lam - window) & (spectrum.wave_aa <= lam + window)
+            if in_window.any():
+                if init == "local_upper":
+                    val = float(np.percentile(spectrum.flux[in_window], init_upper_percentile))
+                elif init == "local_median":
+                    val = float(np.median(spectrum.flux[in_window]))
+                else:  # local_mean
+                    val = float(np.mean(spectrum.flux[in_window]))
+                val = max(coef_bounds[0] + 1e-6, min(coef_bounds[1] - 1e-6, val))
+                coef_init[i] = val
+    else:
+        raise ValueError(f"unknown init {init!r}")
+
+    coef_lo = np.full(n_total, coef_bounds[0], dtype=np.float64)
+    coef_hi = np.full(n_total, coef_bounds[1], dtype=np.float64)
+    knot_coef_raw = bounded_inv(coef_init, coef_lo, coef_hi)
+
+    return ContinuumPiece(
+        rest_wavelength_aa=float(rest_wavelength_aa),
+        z=float(z),
+        velocity_domain_kms=(float(v_min), float(v_max)),
+        n_interior_knots=int(n_interior_knots),
+        degree=int(degree),
+        coef_bounds=(float(coef_bounds[0]), float(coef_bounds[1])),
+        anchor_edges=bool(anchor_edges),
+        knot_loc_raw=jnp.asarray(knot_loc_raw),
+        knot_coef_raw=jnp.asarray(knot_coef_raw),
+        bc_type=str(bc_type),
+    )
+
+
+def mosaic_from_windows(
+    spectrum,
+    windows,
+    *,
+    n_interior_knots: int | Mapping[str, int] = 3,
+    scale: str = "unity",
+    coef_rel_bounds: tuple[float, float] = (0.7, 1.3),
+    init: str = "local_upper",
+    velocity_domain_kms: tuple[float, float] | None = None,
+    domain_pad_kms: float = 150.0,
+    bc_type: str = "natural",
+    anchor_edges: bool = True,
+    catalog=None,
+) -> ContinuumMosaic:
+    """Build a :class:`ContinuumMosaic` with one spline piece per line cluster in
+    ``windows`` — the easy way to fit the continuum jointly with the lines.
+
+    Each :class:`~tahr.LineWindow` contributes its observed-frame velocity envelope;
+    lines whose (padded) envelopes overlap are merged into a single piece so close
+    doublets share one continuum (no double-counting). ``n_interior_knots`` is the
+    number of nodes; ``bc_type`` (``"natural"``/``"clamped"``) the spline boundary
+    condition.
+
+    Parameters
+    ----------
+    spectrum : :class:`tahr.Spectrum`
+        Read only to seed knot values from local flux.
+    windows : :class:`tahr.LineWindowSet`
+        The lines that should carry a fitted continuum. For a joint fit where only some
+        data is un-normalized, pass *only* those windows (e.g. just the MIKE windows);
+        the rest of the spectrum keeps the mosaic baseline of 1.0.
+    n_interior_knots : int or {tempname: int}, default 3
+        Number of fitted interior knots per piece. A dict sets it per line (the max
+        over a merged cluster is used).
+    scale : {"unity", "local"}, default "unity"
+        ``"unity"`` — knots near 1.0 with ``coef_bounds = coef_rel_bounds`` literally;
+        for already-normalized data. ``"local"`` — for **raw, un-normalized** data: each
+        piece's local flux level ``f_ref`` (the 90th percentile in its domain) sets
+        ``coef_bounds = (coef_rel_bounds[0]·f_ref, coef_rel_bounds[1]·f_ref)`` and seeds
+        the knots at the local flux, so the in-window continuum reaches the absolute
+        flux level (the spline's ``−1``/mosaic ``+1`` cancel in-window).
+    coef_rel_bounds : (float, float), default (0.7, 1.3)
+        Multiplicative tolerance about the level (``scale="local"``) or the literal knot
+        bounds about 1.0 (``scale="unity"``).
+    init : str, default "local_upper"
+        Knot seeding strategy, passed to :func:`piece_from_spectrum`
+        (``"local_upper"``/``"local_median"``/``"local_mean"``/``"unity"``).
+    velocity_domain_kms : (float, float), optional
+        Override the per-piece velocity domain. Default: each window's velocity envelope
+        widened by ``domain_pad_kms`` on each side.
+    domain_pad_kms : float, default 150.0
+        Padding added beyond each window so the continuum stays at the correct scale
+        across every window pixel's LSF convolution reach (a piece returns 1.0 outside
+        its domain). For raw data the padded wings are absorption-free continuum, so the
+        extra knots stay well-anchored.
+    bc_type, anchor_edges, catalog
+        As in :func:`piece_from_spectrum`.
+    """
+    if scale not in ("unity", "local"):
+        raise ValueError(f"scale must be 'unity' or 'local', got {scale!r}")
+    if catalog is None:
+        from .atomic import CATALOG as catalog
+
+    # Per-window observed-frame domain [obs_lo, obs_hi].
+    items: list[tuple[float, float, object]] = []
+    for w in windows.windows:
+        lam_obs = float(catalog.lookup(w.tempname).lam0_aa) * (1.0 + w.z)
+        if velocity_domain_kms is not None:
+            vlo, vhi = float(velocity_domain_kms[0]), float(velocity_domain_kms[1])
+        else:
+            vlo = min(r[0] for r in w.velocity_ranges_kms) - domain_pad_kms
+            vhi = max(r[1] for r in w.velocity_ranges_kms) + domain_pad_kms
+        items.append((lam_obs * (1.0 + vlo / C_KMS), lam_obs * (1.0 + vhi / C_KMS), w))
+    if not items:
+        return ContinuumMosaic(pieces=())
+    items.sort(key=lambda it: it[0])
+
+    # Merge overlapping observed-frame domains into clusters → one piece each.
+    clusters: list[dict] = []
+    for obs_lo, obs_hi, w in items:
+        if clusters and obs_lo <= clusters[-1]["hi"]:
+            clusters[-1]["lo"] = min(clusters[-1]["lo"], obs_lo)
+            clusters[-1]["hi"] = max(clusters[-1]["hi"], obs_hi)
+            clusters[-1]["ws"].append(w)
+        else:
+            clusters.append({"lo": obs_lo, "hi": obs_hi, "ws": [w]})
+
+    pieces = []
+    for cl in clusters:
+        lo_aa, hi_aa = cl["lo"], cl["hi"]
+        z = cl["ws"][0].z
+        lam_c = 0.5 * (lo_aa + hi_aa)
+        rest = lam_c / (1.0 + z)
+        vmin = (lo_aa / lam_c - 1.0) * C_KMS
+        vmax = (hi_aa / lam_c - 1.0) * C_KMS
+
+        if isinstance(n_interior_knots, Mapping):
+            k = max(int(n_interior_knots[w.tempname]) for w in cl["ws"])
+        else:
+            k = int(n_interior_knots)
+
+        if scale == "local":
+            m = (spectrum.wave_aa >= lo_aa) & (spectrum.wave_aa <= hi_aa)
+            f_ref = float(np.percentile(spectrum.flux[m], 90.0)) if np.any(m) else 1.0
+            cb = (coef_rel_bounds[0] * f_ref, coef_rel_bounds[1] * f_ref)
+            fb = f_ref
+        else:
+            cb = (float(coef_rel_bounds[0]), float(coef_rel_bounds[1]))
+            fb = 0.999
+
+        pieces.append(
+            piece_from_spectrum(
+                spectrum,
+                rest_wavelength_aa=rest,
+                z=z,
+                velocity_domain_kms=(vmin, vmax),
+                n_interior_knots=k,
+                coef_bounds=cb,
+                anchor_edges=anchor_edges,
+                init=init,
+                init_fallback=fb,
+                bc_type=bc_type,
+            )
+        )
+
+    return ContinuumMosaic(pieces=tuple(pieces))
+

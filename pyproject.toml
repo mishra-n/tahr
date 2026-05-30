@@ -1,0 +1,82 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tahr"
+version = "0.1.0"
+description = "Differentiable Voigt-profile absorption-line fitting for UV quasar spectra"
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "Apache-2.0"}
+authors = [{name = "tahr authors"}]
+dependencies = [
+    "jax>=0.4.30",
+    "jaxlib",
+    "equinox>=0.11",
+    "optimistix>=0.0.9",
+    "interpax>=0.3",
+    "chex",
+    "exojax>=1.0",
+    "numpy>=1.24",
+    "scipy",
+    "pandas",
+    "astropy>=7.0",
+    "specutils>=2.0",
+    "mendeleev",
+    "roman",
+    "matplotlib",
+]
+
+[project.optional-dependencies]
+mcmc = [
+    "emcee>=3.1",
+    "arviz",
+    "corner",
+]
+dev = [
+    "pytest>=7",
+    "pytest-cov",
+    "ruff",
+    "black",
+    "isort",
+    "emcee>=3.1",
+    "arviz",
+    "corner",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["tahr*"]
+
+[tool.setuptools.package-data]
+"tahr" = [
+    "data/*.npy",
+    "data/lines.csv",
+    "data/lsf/cos/lp1/*.npy",
+    "data/lsf/cos/lp2/*.npy",
+    "data/lsf/cos/lp3/*.npy",
+    "data/lsf/cos/lp4/*.npy",
+    "data/lsf/fuse/*.csv",
+    "data/lsf/stis/*.txt",
+    "data/lsf/stis/*.fits",
+    "data/lsf/mike/*.csv",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tahr/tests"]
+filterwarnings = [
+    "ignore::DeprecationWarning",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.black]
+line-length = 100
+target-version = ["py310"]
+
+[tool.isort]
+profile = "black"
+line_length = 100
