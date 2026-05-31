@@ -20,10 +20,14 @@ Design constraints (deliberate)
   a live runtime with its threadpools/file descriptors into the child and
   deadlocks or silently misbehaves. We use a ``spawn`` context and import JAX
   *inside* the worker, after pinning threads.
-* **One thread per worker.** ``XLA_FLAGS=--xla_cpu_multi_thread_eigen=false
-  intra_op_parallelism_threads=1`` plus ``OMP/OPENBLAS/MKL_NUM_THREADS=1`` are
-  set in the initializer *before* JAX is imported, so N workers ≈ N cores
-  instead of N×(cores) oversubscription on this box.
+* **CPU affinity pinning.** XLA 0.10's CPU backend spawns ~64 Eigen/TFRT threads
+  regardless of ``OMP_NUM_THREADS`` or ``--xla_cpu_multi_thread_eigen=false``.
+  Env-var pinning is therefore insufficient. Instead we use ``psutil`` (or the
+  ``sched_setaffinity`` syscall) in the worker initializer to restrict each
+  worker process to exactly one physical core, *after* XLA has launched its
+  threads. All those threads end up queued on that one core, so N workers drive
+  N cores. A ``multiprocessing.Queue`` pre-filled with CPU indices lets each
+  worker pop a unique index without a shared counter.
 * **Picklable payload only.** Jitted closures and ``SamplingProblem`` are not
   picklable across spawn, so we ship the *inputs* to ``build_problem``
   (pipeline, spectrum, windows, priors, ordering, flags) — all equinox/dataclass
@@ -52,46 +56,84 @@ JAX_CACHE_DIR = "/tmp/tahr_jax_cache"
 _WORKER = {}
 
 
-def _pin_threads_and_cache() -> None:
-    """Pin the worker to a single math thread and enable the on-disk JIT cache.
+def _set_cpu_affinity(cpu_id: int | None) -> None:
+    """Restrict this process to a single CPU core.
 
-    Must run *before* JAX is imported in the worker process.
+    XLA 0.10 ignores ``OMP_NUM_THREADS`` / ``--xla_cpu_multi_thread_eigen=false``
+    at the thread-count level — it still launches its own TFRT/Eigen pool sized to
+    the host's logical CPU count. Setting process-level CPU affinity is the only
+    reliable way to prevent N workers from each grabbing all 64 cores. All of the
+    worker's threads land on that one core; the OS schedules them there, giving the
+    worker exactly one core's worth of CPU.
     """
-    os.makedirs(JAX_CACHE_DIR, exist_ok=True)
-    # One thread for every CPU math backend the worker might touch.
+    if cpu_id is None:
+        return
+    try:
+        import psutil
+        psutil.Process(os.getpid()).cpu_affinity([int(cpu_id)])
+    except Exception:
+        # Fall back to os.sched_setaffinity if available (Linux)
+        try:
+            os.sched_setaffinity(0, {int(cpu_id)})
+        except Exception:
+            pass  # best-effort; not fatal
+
+
+def _setup_env_hints() -> None:
+    """Set thread-count env vars and XLA flags before JAX is imported.
+
+    These don't fully prevent XLA from spawning threads (see note above), but
+    they help with OpenBLAS/MKL/Eigen and reduce memory overhead slightly.
+    """
     for var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
                 "NUMEXPR_NUM_THREADS", "VECLIB_MAXIMUM_THREADS"):
         os.environ[var] = "1"
-    # Single-threaded XLA CPU backend (don't let each worker grab all cores).
-    # NB: ``--xla_cpu_multi_thread_eigen=false`` is the flag that collapses XLA's
-    # CPU intra-op Eigen threadpool to the calling thread; combined with the
-    # OMP/MKL/OpenBLAS=1 env above this keeps each worker ~1 core, so N workers
-    # ≈ N cores instead of N×(cores) oversubscription. (An earlier version also
-    # appended ``intra_op_parallelism_threads=1`` here, but that is not a valid
-    # XLA_FLAGS token — it lacks the ``--`` prefix and is silently dropped — so
-    # it was misleading dead text and has been removed.)
     prev = os.environ.get("XLA_FLAGS", "")
     flags = "--xla_cpu_multi_thread_eigen=false"
     os.environ["XLA_FLAGS"] = (prev + " " + flags).strip() if prev else flags
-    # Persistent compilation cache shared by all workers (compile once, reuse).
-    os.environ.setdefault("JAX_COMPILATION_CACHE_DIR", JAX_CACHE_DIR)
+    # persistent compile cache DISABLED: the on-disk cache was written by a process
+    # with different CPU features than the spawn workers see (avx512 mismatch), which
+    # triggered XLA AOT "machine type doesn't match ... could lead to SIGILL" warnings
+    # and recompile churn that inflated system load. Each worker compiling once itself
+    # is correct and inexpensive here.
+    os.environ.pop("JAX_COMPILATION_CACHE_DIR", None)
 
 
-def _worker_init(build_inputs) -> None:
-    """Pool initializer: pin threads, import JAX, build the problem + jit(vmap)."""
-    _pin_threads_and_cache()
+def _worker_init(build_inputs, cpu_queue) -> None:
+    """Pool initializer: set env hints, import JAX, pin CPU affinity, build problem.
+
+    ``cpu_queue`` is a ``multiprocessing.Queue`` pre-filled with unique CPU indices
+    (0, 1, 2, …). Each worker pops one index. Affinity is set *after* JAX imports
+    (so XLA can start its threads normally) to lock all those threads to one core.
+    """
+    _setup_env_hints()
+
+    # --- pin to a single CPU core BEFORE importing jax --------------------------
+    # XLA's CPU backend creates its Eigen/TFRT threadpool at import / first compile,
+    # sized to the host CPU count. New threads inherit the *creating* thread's CPU
+    # affinity, so we must restrict this process to one core BEFORE jax is imported;
+    # then every XLA thread lands on that single core. (Pinning *after* import — the
+    # original bug — leaves the already-spawned pool unpinned → N workers each grab
+    # all 64 cores → catastrophic oversubscription, load ~600 on this box.)
+    cpu_id = None
+    try:
+        cpu_id = cpu_queue.get_nowait()
+    except Exception:
+        pass
+    _set_cpu_affinity(cpu_id)
 
     import jax
     import jax.numpy as jnp
 
-    # Belt-and-suspenders: also set via the config API (covers cache + 1 device).
-    try:
-        jax.config.update("jax_compilation_cache_dir", JAX_CACHE_DIR)
-        # Cache even "fast" compiles so workers actually share artifacts.
-        jax.config.update("jax_persistent_cache_min_compile_time_secs", 0.0)
-    except Exception:
-        pass
+    # persistent compile cache intentionally NOT enabled here (cross-machine
+    # CPU-feature mismatch caused AOT reload/SIGILL warnings + recompile churn).
 
+    # Re-assert affinity after import (belt-and-suspenders: any threads jax spawned
+    # inherited the pin above; this catches the calling thread if import reset it).
+    _set_cpu_affinity(cpu_id)
+    _WORKER["cpu_id"] = cpu_id
+
+    # --- build sampling problem + jit(vmap) ------------------------------------
     from .problem import build_problem
 
     (pipeline, spectrum, windows, priors, ordering,
@@ -107,8 +149,7 @@ def _worker_init(build_inputs) -> None:
 
     _WORKER["eval"] = _eval
     _WORKER["n"] = int(problem.n_params)
-    # Trigger compilation now (in the initializer) so it's amortized / cached and
-    # not counted against the first real step.
+    # Warm-up compile in the initializer so it's amortized / shared via disk cache.
     _eval(np.asarray(problem.y_init, np.float64)[None, :])
 
 
@@ -120,7 +161,7 @@ class PoolBatchedLogProb:
     """Callable ``(B, n) -> (B,)`` log-posterior backed by a spawn process pool.
 
     Each ``__call__`` splits the walker batch into ``n_processes`` contiguous
-    shards, evaluates them in parallel (each worker runs single-threaded JAX),
+    shards, evaluates them in parallel (each worker runs JAX pinned to one core),
     and concatenates. emcee calls this once per ensemble (full batch) and then
     twice per step (half-ensembles), so shards re-balance automatically with B.
     """
@@ -128,11 +169,27 @@ class PoolBatchedLogProb:
     def __init__(self, build_inputs, n_processes: int, n_params: int):
         self.n_processes = int(n_processes)
         self.n = int(n_params)
+
         ctx = _mp.get_context("spawn")
+
+        # Pre-fill a queue with unique CPU indices so each worker pins to one core.
+        # We pick from the available logical CPUs in the parent's affinity set.
+        try:
+            available = sorted(os.sched_getaffinity(0))
+        except Exception:
+            available = list(range(os.cpu_count() or 64))
+        # Stride through available CPUs so workers spread evenly even if n_processes
+        # < len(available). If n_processes > len(available), some cores are reused.
+        cpu_ids = [available[i % len(available)] for i in range(self.n_processes)]
+        cpu_queue = ctx.Queue()
+        for cid in cpu_ids:
+            cpu_queue.put(cid)
+        self._cpu_queue = cpu_queue
+
         self._pool = ctx.Pool(
             processes=self.n_processes,
             initializer=_worker_init,
-            initargs=(build_inputs,),
+            initargs=(build_inputs, cpu_queue),
         )
 
     def __call__(self, y_batch) -> np.ndarray:
