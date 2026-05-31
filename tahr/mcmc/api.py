@@ -22,7 +22,8 @@ def mcmc_fit(pipeline, spectrum, windows, *,
              init_from_pipeline=True, init_jitter=0.3, moves="de",
              sample_continuum_loc=False,
              main_absorber_indices=(0,),
-             filter_fn=None, progress=True, store_log_prob=False) -> MCMCResult:
+             filter_fn=None, progress=True, store_log_prob=False,
+             n_processes=None) -> MCMCResult:
     """Sample the posterior of a tahr pipeline with emcee.
 
     Bounds default to the model's hard bounds (inherited from the fitted pipeline);
@@ -36,9 +37,21 @@ def mcmc_fit(pipeline, spectrum, windows, *,
     ~1.5x faster (min-ESS/sec) than the affine-invariant stretch move on the
     smooth y-space; pass ``"stretch"`` (or ``None``) to recover emcee's default
     StretchMove for reproducing older runs, or a raw emcee moves object/list.
+
+    ``n_processes`` (experimental, default ``None`` = single-device path) routes
+    the per-step batched log-posterior through a ``spawn`` process pool of
+    single-threaded JAX workers (``tahr.mcmc._pool``) for per-core
+    data-parallelism. ``None`` or ``1`` keeps the original
+    ``jit(vmap(log_posterior))`` single-device backend unchanged.
     """
     problem = build_problem(pipeline, spectrum, windows, priors=priors, ordering=ordering,
                             sample_continuum_loc=sample_continuum_loc, filter_fn=filter_fn)
+    pool_inputs = None
+    if n_processes and int(n_processes) > 1:
+        from ._pool import make_build_inputs
+        pool_inputs = make_build_inputs(
+            pipeline, spectrum, windows, priors=priors, ordering=ordering,
+            sample_continuum_loc=sample_continuum_loc, filter_fn=filter_fn)
     n = problem.n_params
     names = problem.param_names
     nw = int(n_walkers) if n_walkers else default_n_walkers(n)
@@ -48,7 +61,8 @@ def mcmc_fit(pipeline, spectrum, windows, *,
     out = SAMPLER_REGISTRY[sampler]().run(
         problem, n_walkers=nw, n_steps=n_steps, burn=burn, seed=seed,
         init_jitter=init_jitter, init_from_pipeline=init_from_pipeline,
-        moves=moves, progress=progress, store_log_prob=store_log_prob)
+        moves=moves, progress=progress, store_log_prob=store_log_prob,
+        n_processes=n_processes, pool_inputs=pool_inputs)
 
     # chain_y (nw, n_post, n) -> axis-space samples (apply ordered y->x)
     nwk, npost, _ = out.chain_y.shape
