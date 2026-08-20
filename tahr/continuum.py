@@ -259,11 +259,22 @@ class ContinuumPiece(eqx.Module):
     def param_specs(self, *, prefix, select_piece):
         """Free-parameter descriptors for this piece: all knot locations, then all
         knot coefficients. See :mod:`tahr._params`. (Continuum params are not
-        freezable, so ``freeze_key`` is None.)"""
+        freezable, so ``freeze_key`` is None.)
+
+        Location entries are described on the PHYSICAL wavelength axis: each
+        spec's value is the knot's CURRENT position (Å) and its bounds are the
+        piece domain. The MCMC layer samples the piece's locations jointly as
+        an ordered group on that axis and converts to ``knot_loc_raw`` via
+        :func:`tahr.bijectors.monotone_increasing_inv`; the LM fit is unchanged
+        (it optimizes the raw leaf directly).
+        """
         specs = []
+        dom_lo, dom_hi = self._domain_aa()
+        positions = monotone_increasing(self.knot_loc_raw, dom_lo, dom_hi,
+                                        anchor_edges=False)
         for k in range(len(self.knot_loc_raw)):
             specs.append(ParamSpec(
-                f"{prefix}_loc_raw{k}", float(self.knot_loc_raw[k]), 0.0, 1.0,
+                f"{prefix}_loc{k}", float(positions[k]), float(dom_lo), float(dom_hi),
                 uses_log=False, kind="continuum_loc", logical_kind="loc",
                 freeze_key=None, select=lambda p: select_piece(p).knot_loc_raw))
         for k in range(len(self.knot_coef_raw)):

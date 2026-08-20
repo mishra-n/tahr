@@ -16,6 +16,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from ..bijectors import monotone_increasing, monotone_increasing_inv
 from ..fit import _apply_absorber_freezes, _flatten_trainable, _unflatten_trainable
 from ..lsf import IdentityLSF, InstrumentLSF
 from ..pipeline import AbsorptionPipeline
@@ -23,8 +24,8 @@ from .axis import (
     axis_to_raw, log_jacobian_y_to_x, physical_bounds_to_axis, raw_to_axis, x_to_y, y_to_x,
 )
 from .ordering import (
-    ordered_logjac_group, ordered_x_to_y_group, ordered_y_to_x_group, plain_logjac_idx,
-    resolve_ordering,
+    OrderedGroup, ordered_logjac_group, ordered_x_to_y_group, ordered_y_to_x_group,
+    plain_logjac_idx, resolve_ordering,
 )
 from .parameters import ParamRegistry, build_registry
 from .priors import PriorSpec
@@ -57,7 +58,7 @@ class SamplingProblem:
 
 
 def build_problem(pipeline, spectrum, windows, *, priors=None, ordering=None,
-                  sample_continuum_loc=False, filter_fn=None,
+                  sample_continuum_loc=True, filter_fn=None,
                   marginalize_continuum=False, continuum_prior=None) -> SamplingProblem:
     if marginalize_continuum and pipeline.continuum is None:
         raise ValueError("marginalize_continuum=True requires a pipeline with a continuum")
@@ -75,6 +76,39 @@ def build_problem(pipeline, spectrum, windows, *, priors=None, ordering=None,
     lo_axis, hi_axis = physical_bounds_to_axis(resolved.lo_phys, resolved.hi_phys, axis_log)
 
     ordered_groups, notes = resolve_ordering(ordering, registry, lo_axis, hi_axis)
+
+    # --- continuum knot locations: sampled on the PHYSICAL axis, one ordered
+    # group per piece (see tahr.mcmc.parameters docstring). The joint softplus-
+    # cumsum map to knot_loc_raw is inverted per evaluation; the ordered
+    # transform supplies the exact Jacobian, so no extra prior terms appear. ---
+    _loc_grp: list[tuple] = []      # (sampled idx, entry idx, dom_lo, dom_hi)
+    if registry.loc_groups:
+        sampled_pos = {int(e): k for k, e in enumerate(registry.sampled)}
+        user_covered: set[int] = set()
+        for g in ordered_groups:
+            user_covered.update(int(i) for i in g.indices)
+        extra_groups = []
+        for lg in registry.loc_groups:
+            s_idx = [sampled_pos.get(int(i)) for i in lg.entry_indices]
+            if any(si is None for si in s_idx):
+                continue                                   # locations not sampled
+            overlap = set(s_idx) & user_covered
+            if overlap:
+                raise ValueError(
+                    "continuum knot locations are auto-ordered per piece; remove "
+                    f"them from user ordering groups (sampled indices {sorted(overlap)})")
+            lo_g = float(np.min(lo_axis[list(s_idx)]))
+            hi_g = float(np.max(hi_axis[list(s_idx)]))
+            extra_groups.append(OrderedGroup(
+                indices=tuple(int(i) for i in s_idx), lo=lo_g, hi=hi_g))
+            _loc_grp.append((tuple(int(i) for i in s_idx),
+                             tuple(int(i) for i in lg.entry_indices),
+                             float(lg.lo), float(lg.hi)))
+        if extra_groups:
+            ordered_groups = tuple(ordered_groups) + tuple(extra_groups)
+            notes = list(notes) + [
+                f"continuum: {len(extra_groups)} piece location group(s) "
+                "auto-ordered on the physical wavelength axis"]
 
     # --- trainable/static partition + full raw init vector ---
     if filter_fn is None:
@@ -122,8 +156,33 @@ def build_problem(pipeline, spectrum, windows, *, priors=None, ordering=None,
     trainable_template = trainable
     _grp = [(jnp.asarray(g.indices), float(g.lo), float(g.hi)) for g in ordered_groups]
 
+    _loc_grp_j = [(jnp.asarray(s, dtype=int), dlo, dhi)
+                  for (s, _e, dlo, dhi) in _loc_grp]
+
+    def _sep_positions(p, lo_d, hi_d):
+        # Extreme ordered-transform proposals can collapse adjacent knots; the
+        # cubic-spline basis then explodes (~1/h² second derivatives) and the
+        # marginal Cholesky loses positive-definiteness to rounding (NaN).
+        # Enforce a minimum gap of 1e-3 x domain: continuum nodes closer than
+        # 0.1% of their piece are physically meaningless, the basis stays
+        # well-conditioned, and all sane states are untouched (the projection
+        # only reshapes a corner the sampler rejects anyway).
+        d = 1e-3 * (hi_d - lo_d)
+        n = p.shape[0]
+        i = jnp.arange(n, dtype=p.dtype)
+        p0 = jnp.clip(p, lo_d + d, hi_d - d)
+        p1 = jax.lax.cummax(p0 - i * d) + i * d          # gaps >= d
+        return jnp.minimum(p1, hi_d - d * (n - i))       # capped, gaps preserved
+
     def _build_model(x_sampled):
         sampled_raws = axis_to_raw(x_sampled, pipe_lo_j, pipe_hi_j, axis_log_j)
+        # loc entries: the elementwise map is wrong for the joint monotone
+        # parameterization — overwrite with the exact closed-form inverse
+        # (positions live on the piece DOMAIN regardless of prior narrowing)
+        for s_idx_j, dlo, dhi in _loc_grp_j:
+            pos = _sep_positions(x_sampled[s_idx_j], dlo, dhi)
+            sampled_raws = sampled_raws.at[s_idx_j].set(
+                monotone_increasing_inv(pos, dlo, dhi))
         raws_full = init_full_j.at[sampled_idx_j].set(sampled_raws)
         return eqx.combine(_unflatten_trainable(raws_full, trainable_template), static)
 
@@ -234,6 +293,10 @@ def build_problem(pipeline, spectrum, windows, *, priors=None, ordering=None,
 
     # --- init from the pipeline (axis space), feasible w.r.t. ordering ---
     x_init = raw_to_axis(init_full[sampled_idx], pipe_lo, pipe_hi, axis_log)
+    for (s_idx, e_idx, dlo, dhi) in _loc_grp:
+        # loc axis = physical positions via the joint forward map
+        x_init[list(s_idx)] = np.asarray(monotone_increasing(
+            jnp.asarray(init_full[list(e_idx)]), dlo, dhi))
     eps = 1e-3
     x_init = np.clip(x_init, lo_axis + eps * (hi_axis - lo_axis), hi_axis - eps * (hi_axis - lo_axis))
     for g in ordered_groups:

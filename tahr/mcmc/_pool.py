@@ -224,7 +224,7 @@ class PoolBatchedLogProb:
 
 
 def make_build_inputs(pipeline, spectrum, windows, *, priors=None, ordering=None,
-                      sample_continuum_loc=False, filter_fn=None,
+                      sample_continuum_loc=True, filter_fn=None,
                       marginalize_continuum=False, continuum_prior=None):
     """Bundle the (picklable) ``build_problem`` arguments for the worker init."""
     return (pipeline, spectrum, windows, priors, ordering,

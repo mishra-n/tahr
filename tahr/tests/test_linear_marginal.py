@@ -212,10 +212,19 @@ def test_marginalized_matches_joint_sampling():
     # freeze the single-ion T: it is non-identifiable (b_NT-T ridge), and two
     # finite chains cannot agree on a prior-dominated ridge direction — that
     # would test mixing, not the marginalization identity.
+    #
+    # Locations are FROZEN here (sample_continuum_loc=False): with sampled
+    # locations the JOINT control chain faces a c↔location funnel and its
+    # marginals (including correlated θ dims like N) are measurably biased on
+    # any practical budget — even initialized at the marginal equilibrium it
+    # drains. Chain agreement is therefore only a valid instrument in the
+    # frozen-location regime; the marginal's LOCATION dependence is verified at
+    # the density level by test_marginal_loc_density_exact (importance-sampled
+    # c-integral), which is stronger than any chain comparison.
     _, init, spectrum, windows = _make_problem_ingredients(seed=11, n_px=600,
                                                            freeze=("T",))
     cp = ContinuumPrior(sigma_frac=0.08)
-    prob = build_problem(init, spectrum, windows,
+    prob = build_problem(init, spectrum, windows, sample_continuum_loc=False,
                          marginalize_continuum=True, continuum_prior=cp)
     marg = prob.extras["marginal"]
     n_th = prob.n_params
@@ -246,7 +255,9 @@ def test_marginalized_matches_joint_sampling():
 
     lp_joint_batch = jax.jit(jax.vmap(lp_joint))
 
-    n_steps, burn, nw, seed = 1500, 500, 32, 3
+    # the joint control mixes slower (c↔loc funnel) — give both chains a budget
+    # at which its θ-marginals are stable
+    n_steps, burn, nw, seed = 2500, 900, 32, 3
 
     out_m = EmceeSampler().run(prob, n_walkers=nw, n_steps=n_steps, burn=burn,
                                seed=seed, moves="de", progress=False)
@@ -273,6 +284,70 @@ def test_marginalized_matches_joint_sampling():
             dq = abs(np.quantile(xs_m[:, i], q) - np.quantile(xs_j[:, i], q))
             assert dq <= 0.1 * std + 1e-12, (
                 f"{name}: quantile {q} shifted {dq:.3g} > 0.1σ ({0.1 * std:.3g})")
+
+
+def test_marginal_loc_density_exact():
+    """Direct density-level check of the marginal's LOCATION dependence.
+
+    At two states differing in knot location (deep tail vs core), the
+    closed-form marginal log-likelihood must match a brute-force
+    importance-sampled c-integral — a stronger verification than any chain
+    comparison, and immune to the joint sampler's funnel mixing."""
+    _, init, spectrum, windows = _make_problem_ingredients(seed=11, n_px=600,
+                                                           freeze=("T",))
+    prob = build_problem(init, spectrum, windows, marginalize_continuum=True,
+                         continuum_prior=ContinuumPrior(sigma_frac=0.08))
+    marg = prob.extras["marginal"]
+    parts = marg["masked_parts_from_x"]
+    mu = np.asarray(marg["mu"])
+    sigc = np.asarray(marg["sigma_c"])
+    sel = np.flatnonzero(windows.to_pixel_mask(spectrum.wave_aa))
+    d_S = np.asarray(spectrum.flux[sel])
+    s_S = np.asarray(spectrum.sigma[sel])
+    W = 1.0 / s_S**2
+    i0 = list(prob.param_names).index("continuum_0_loc0")
+    dom_lo, dom_hi = prob.lo_axis[i0], prob.hi_axis[i0]
+
+    x_base = np.asarray(prob.x_init, float)
+
+    def marginal_and_mc(loc0):
+        from tahr.linear_marginal import marginal_loglike
+        x = x_base.copy()
+        x[i0] = loc0
+        x[i0:i0 + 3] = np.sort(x[i0:i0 + 3])          # keep the group ordered
+        m0, M = parts(jnp.asarray(x))
+        m0 = np.asarray(m0)
+        M = np.asarray(M)
+        ll, chat, L = marginal_loglike(jnp.asarray(d_S - m0), jnp.asarray(M),
+                                       jnp.asarray(W), jnp.asarray(mu),
+                                       jnp.asarray(sigc))
+        chat = np.asarray(chat)
+        Linv = np.linalg.inv(np.asarray(L))
+        Lq = np.linalg.cholesky(2.0 * (Linv.T @ Linv))
+        rng = np.random.default_rng(1)
+        cs = chat[None, :] + rng.standard_normal((60_000, mu.size)) @ Lq.T
+        resid = d_S[None, :] - m0[None, :] - cs @ M.T
+        ll_j = (-0.5 * np.einsum("ij,j,ij->i", resid, W, resid)
+                + 0.5 * np.sum(np.log(W)) - 0.5 * len(sel) * np.log(2 * np.pi))
+        lpc = np.sum(-0.5 * ((cs - mu[None, :]) / sigc[None, :])**2
+                     - np.log(sigc)[None, :] - 0.5 * np.log(2 * np.pi), axis=1)
+        dq = cs - chat[None, :]
+        sol = np.linalg.solve(Lq, dq.T).T
+        logq = (-0.5 * np.sum(sol**2, axis=1) - np.sum(np.log(np.diag(Lq)))
+                - 0.5 * mu.size * np.log(2 * np.pi))
+        logw = ll_j + lpc - logq
+        m = logw.max()
+        return float(ll), m + np.log(np.mean(np.exp(logw - m)))
+
+    lo_tail = dom_lo + 0.05 * (dom_hi - dom_lo)
+    core = float(x_base[i0])
+    cl_t, mc_t = marginal_and_mc(lo_tail)
+    cl_c, mc_c = marginal_and_mc(core)
+    # per-point IS bias/noise cancels in the difference; require the
+    # location-DEPENDENCE to match tightly
+    assert abs((cl_t - cl_c) - (mc_t - mc_c)) < 0.05, (
+        f"marginal loc-dependence mismatch: closed Δ={cl_t - cl_c:.4f} "
+        f"vs MC Δ={mc_t - mc_c:.4f}")
 
 
 # ---------------------------------------------------------------------------

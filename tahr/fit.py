@@ -612,16 +612,25 @@ def physical_summary(fit_result: FitResult) -> dict[str, dict]:
         )
 
     n_safe = min(n_params, len(specs))
+    _loc_jac_cache: dict[str, np.ndarray] = {}
     for idx in range(n_safe):
         spec = specs[idx]
         var_raw = max(float(cov[idx, idx]), 0.0)
         sigma_raw = float(np.sqrt(var_raw))
         if spec.logical_kind == "loc":
-            # Continuum loc-raw entries don't follow the bounded() bijector — they're
-            # internal to monotone_increasing — so the value and σ are reported raw
-            # (informational only).
+            # Location specs carry the PHYSICAL knot position (Å) with the piece
+            # domain as bounds. σ maps the raw-leaf covariance through the
+            # diagonal of the joint monotone-map Jacobian (per-knot 1-D
+            # approximation — cross-knot terms dropped like everywhere else).
             physical_value = float(spec.raw)
-            sigma_phys = sigma_raw
+            prefix = spec.name.rsplit("_loc", 1)[0]
+            if prefix not in _loc_jac_cache:
+                raw_vec = jnp.asarray(spec.select(fit_result.pipeline))
+                from .bijectors import monotone_increasing
+                J = jax.jacfwd(lambda r: monotone_increasing(r, spec.lo, spec.hi))(raw_vec)
+                _loc_jac_cache[prefix] = np.abs(np.diag(np.asarray(J)))
+            k = int(spec.name.rsplit("_loc", 1)[1])
+            sigma_phys = float(_loc_jac_cache[prefix][k]) * sigma_raw
         else:
             jacobian = _bijector_jacobian_for_param(spec.uses_log, spec.raw, spec.lo, spec.hi)
             bij = log_bounded if spec.uses_log else bounded
