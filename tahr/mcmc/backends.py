@@ -198,44 +198,52 @@ def freeze_model_spec(problem, pipeline, spectrum, windows, *, verify=True):
         max_chunk_len = 0
         pad_mode = "constant"
 
-    # --- continuum -----------------------------------------------------------
+    # --- continuum (general: marginalized or sampled coefficients; locations
+    # sampled — as ordered-group PHYSICAL positions in x — or frozen) ----------
     marg = problem.extras.get("marginal")
-    if pipeline.continuum is not None and marg is None:
-        raise NotImplementedError(
-            "fastlike: a non-marginalized continuum is not supported — pass "
-            "marginalize_continuum=True (recommended) or use backend='jax'")
     cont_spec = None
-    if marg is not None:
-        if any(e.kind == "continuum_loc" for i, e in enumerate(problem.registry.entries)
-               if i in set(problem.registry.sampled)):
-            raise NotImplementedError(
-                "fastlike: sampled knot locations (sample_continuum_loc=True) "
-                "are not supported — locations are frozen during pool sampling")
-        from ..linear_marginal import continuum_affine_parts
-        c0_eval, B_eval = continuum_affine_parts(pipeline.continuum, jnp.asarray(wave_eval))
-        c0_eval = np.asarray(c0_eval)
-        B_eval = np.asarray(B_eval)
-        if use_chunked:
-            lsf_base_full = np.asarray(pipeline.lsf(jnp.zeros(n_wave)))
-            col_chunks = []
-            for k in range(B_eval.shape[1]):
-                supp = np.flatnonzero(B_eval[:, k] != 0.0)
-                if supp.size == 0:
-                    col_chunks.append(np.zeros(0, np.int64))
-                    continue
-                gmin = int(eval_idx[supp].min())
-                gmax = int(eval_idx[supp].max())
-                cs = np.flatnonzero((chunk_starts <= gmax) & (chunk_stops > gmin))
-                col_chunks.append(cs.astype(np.int64))
-        else:
-            lsf_base_full = None
-            col_chunks = [np.zeros(0, np.int64)] * B_eval.shape[1]
-        cont_spec = MarginalContinuumSpec(
-            c0_eval=c0_eval, B_eval=B_eval,
-            mu=np.asarray(marg["mu"], np.float64),
-            sigma_c=np.asarray(marg["sigma_c"], np.float64),
-            lsf_base_full=lsf_base_full, col_chunks=tuple(col_chunks),
-            coef_names=tuple(marg["coef_names"]))
+    if pipeline.continuum is not None:
+        from ..bijectors import monotone_increasing
+        from ..fastlike.spec import ContinuumSpec, PieceSpec
+
+        pieces = []
+        c0_eval = np.ones(wave_eval.shape[0])
+        for pi, piece in enumerate(pipeline.continuum.pieces):
+            dom_lo, dom_hi = (float(v) for v in piece._domain_aa())
+            positions = np.asarray(monotone_increasing(
+                piece.knot_loc_raw, dom_lo, dom_hi, anchor_edges=False))
+            loc_src = tuple(src(f"continuum_{pi}_loc{k}", positions[k])
+                            for k in range(len(piece.knot_loc_raw)))
+            if marg is None:
+                coef_vals = np.asarray(bounded(
+                    piece.knot_coef_raw, float(piece.coef_bounds[0]),
+                    float(piece.coef_bounds[1])))
+                coef_src = tuple(src(f"continuum_{pi}_coef{k}", coef_vals[k])
+                                 for k in range(len(piece.knot_coef_raw)))
+            else:
+                coef_src = None
+            in_dom = (wave_eval >= dom_lo) & (wave_eval <= dom_hi)
+            c0_eval -= in_dom.astype(float)
+            if use_chunked:
+                p_lo = int(np.searchsorted(wave, dom_lo, side="left"))
+                p_hi = int(np.searchsorted(wave, dom_hi, side="right"))
+                cids = np.flatnonzero(
+                    (chunk_starts < p_hi) & (chunk_stops > p_lo)).astype(np.int64)
+            else:
+                cids = np.zeros(0, np.int64)
+            pieces.append(PieceSpec(
+                dom_lo=dom_lo, dom_hi=dom_hi, bc_type=str(piece.bc_type),
+                anchor_edges=bool(piece.anchor_edges), loc_src=loc_src,
+                coef_src=coef_src, eval_sel=np.flatnonzero(in_dom),
+                chunk_ids=cids))
+        lsf_base_full = (np.asarray(pipeline.lsf(jnp.zeros(n_wave)))
+                         if use_chunked else None)
+        cont_spec = ContinuumSpec(
+            pieces=tuple(pieces), marginal=marg is not None, c0_eval=c0_eval,
+            mu=(np.asarray(marg["mu"], np.float64) if marg else None),
+            sigma_c=(np.asarray(marg["sigma_c"], np.float64) if marg else None),
+            lsf_base_full=lsf_base_full,
+            coef_names=tuple(marg["coef_names"]) if marg else ())
 
     from ..fastlike.spec import FrozenModelSpec as _FMS
     spec = _FMS(

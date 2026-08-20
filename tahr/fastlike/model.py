@@ -35,11 +35,65 @@ _LN10 = float(np.log(10.0))
 _HALF_LN_2PI = 0.5 * float(np.log(2.0 * np.pi))
 
 
+def _sep_positions_np(p, lo, hi):
+    """Mirror of the JAX side's minimum-gap projection (1e-3 x domain) that
+    guards the collapsed-knot corner. Identity for all sane states."""
+    d = 1e-3 * (hi - lo)
+    n = p.shape[0]
+    i = np.arange(n, dtype=p.dtype)
+    p0 = np.clip(p, lo + d, hi - d)
+    p1 = np.maximum.accumulate(p0 - i * d) + i * d
+    return np.minimum(p1, hi - d * (n - i))
+
+
+def _np_cubic_spline_eval(x_query, x_knots, y_knots, bc_type):
+    """NumPy mirror of tahr.continuum._cubic_spline_eval (natural/clamped)."""
+    n = x_knots.shape[0]
+    h = np.diff(x_knots)
+    if n == 2:
+        M = np.zeros(2)
+    elif bc_type == "natural":
+        n_int = n - 2
+        A = np.diag(2.0 * (h[:-1] + h[1:]))
+        if n_int >= 2:
+            off = h[1:-1]
+            idx = np.arange(n_int - 1)
+            A[idx + 1, idx] = off
+            A[idx, idx + 1] = off
+        rhs = 6.0 * ((y_knots[2:] - y_knots[1:-1]) / h[1:]
+                     - (y_knots[1:-1] - y_knots[:-2]) / h[:-1])
+        M = np.concatenate([[0.0], np.linalg.solve(A, rhs), [0.0]])
+    else:                                            # clamped
+        A = np.diag(np.concatenate([[2.0 * h[0]], 2.0 * (h[:-1] + h[1:]),
+                                    [2.0 * h[-1]]]))
+        idx = np.arange(n - 1)
+        A[idx, idx + 1] = h
+        A[idx + 1, idx] = h
+        rhs = np.concatenate([
+            [6.0 * (y_knots[1] - y_knots[0]) / h[0]],
+            6.0 * ((y_knots[2:] - y_knots[1:-1]) / h[1:]
+                   - (y_knots[1:-1] - y_knots[:-2]) / h[:-1]),
+            [-6.0 * (y_knots[-1] - y_knots[-2]) / h[-1]],
+        ])
+        M = np.linalg.solve(A, rhs)
+
+    idx = np.clip(np.searchsorted(x_knots, x_query, side="right") - 1, 0, n - 2)
+    x_lo, x_hi = x_knots[idx], x_knots[idx + 1]
+    h_seg = x_hi - x_lo
+    t = (x_query - x_lo) / h_seg
+    omt = 1.0 - t
+    h2_6 = h_seg * h_seg / 6.0
+    return (omt * y_knots[idx] + t * y_knots[idx + 1]
+            + (omt**3 - omt) * M[idx] * h2_6
+            + (t**3 - t) * M[idx + 1] * h2_6)
+
+
 class NumpyLogPosterior:
     """Callable ``(n,) -> float`` and ``(B, n) -> (B,)`` log-posterior."""
 
     def __init__(self, spec: FrozenModelSpec):
         self.s = spec
+        self._basis_cache: dict = {}     # per-piece basis when locations frozen
         # normalize kernels once (JAX renormalizes per call; sums are static)
         if spec.kernels is not None:
             ks = np.asarray(spec.kernels, np.float64).copy()
@@ -137,6 +191,51 @@ class NumpyLogPosterior:
                     * ab.fosc[None, :] / (SQRT_PI * sigma_D[None, :]) * H).sum(axis=1)
         return np.exp(-tau)
 
+    # --------------------------------------------------------------- continuum
+    def _piece_knots(self, piece, x):
+        interior = np.array([self._param(src, x) for src in piece.loc_src])
+        interior = _sep_positions_np(interior, piece.dom_lo, piece.dom_hi)
+        if piece.anchor_edges:
+            return np.concatenate([[piece.dom_lo], interior, [piece.dom_hi]])
+        return interior
+
+    def _piece_basis(self, pi, piece, x):
+        static = all(kind == "const" for kind, _ in piece.loc_src)
+        if static and pi in self._basis_cache:
+            return self._basis_cache[pi]
+        knots = self._piece_knots(piece, x)
+        wave_p = self.s.wave_eval[piece.eval_sel]
+        safe = np.clip(wave_p, knots[0], knots[-1])
+        n_k = knots.shape[0]
+        B = np.empty((wave_p.shape[0], n_k))
+        for k in range(n_k):
+            e_k = np.zeros(n_k)
+            e_k[k] = 1.0
+            B[:, k] = _np_cubic_spline_eval(safe, knots, e_k, piece.bc_type)
+        if static:
+            self._basis_cache[pi] = B
+        return B
+
+    def _continuum_parts(self, x):
+        """(c0_eval, B (n_eval, n_c), per-column piece index) at the current x."""
+        cont = self.s.continuum
+        n_eval = self.s.wave_eval.shape[0]
+        blocks, col_piece = [], []
+        for pi, piece in enumerate(cont.pieces):
+            Bp = self._piece_basis(pi, piece, x)
+            full = np.zeros((n_eval, Bp.shape[1]))
+            full[piece.eval_sel, :] = Bp
+            blocks.append(full)
+            col_piece += [pi] * Bp.shape[1]
+        B = (np.concatenate(blocks, axis=1) if blocks
+             else np.zeros((n_eval, 0)))
+        return cont.c0_eval, B, col_piece
+
+    def _coef_values(self, x):
+        cont = self.s.continuum
+        return np.array([self._param(src, x)
+                         for piece in cont.pieces for src in piece.coef_src])
+
     # --------------------------------------------------------------------- LSF
     def _lsf_apply(self, flux_full, chunk_ids=None):
         """Mirror InstrumentLSF.__call__: clamped fixed-size slices, pad-mode
@@ -182,43 +281,49 @@ class NumpyLogPosterior:
         e = self._absorption(x)                       # at eval pixels
         cont = s.continuum
 
-        if s.mode == "identity":
-            if cont is None:
-                model_sel = e
-                ll = self._gauss_ll(model_sel)
-            else:
-                m0 = e * cont.c0_eval
-                M = e[:, None] * cont.B_eval
-                ll = self._marginal_ll(m0, M)
-        else:
-            if cont is None:
-                full = np.ones(s.n_wave)
-                full[s.eval_idx] = e
-                m0_full = self._lsf_apply(full)
-                ll = self._gauss_ll(m0_full[s.sel_full])
-            else:
-                full = np.ones(s.n_wave)
-                full[s.eval_idx] = e * cont.c0_eval
-                m0_full = self._lsf_apply(full)
-                base = cont.lsf_base_full
-                n_c = cont.B_eval.shape[1]
-                M_sel = np.empty((s.sel_full.shape[0], n_c))
-                for k in range(n_c):
-                    zfull = np.zeros(s.n_wave)
-                    zfull[s.eval_idx] = e * cont.B_eval[:, k]
-                    colfull = base.copy()
-                    # LSF(z) equals LSF(0)=base outside this column's chunks
-                    # (input is zero there), so convolve only its own chunks.
-                    conv = self._lsf_apply(zfull, chunk_ids=cont.col_chunks[k])
-                    for cc in cont.col_chunks[k]:
-                        s0 = int(s.chunk_starts[cc])
-                        start = min(max(s0, 0), s.n_wave - s.max_chunk_len)
-                        stop = start + s.max_chunk_len
-                        colfull[start:stop] = conv[start:stop]
-                    M_sel[:, k] = (colfull - base)[s.sel_full]
-                ll = self._marginal_ll(m0_full[s.sel_full], M_sel)
+        if cont is None:
+            if s.mode == "identity":
+                return self._gauss_ll(e)
+            full = np.ones(s.n_wave)
+            full[s.eval_idx] = e
+            return self._gauss_ll(self._lsf_apply(full)[s.sel_full])
 
-        return ll
+        c0, B, col_piece = self._continuum_parts(x)
+
+        if not cont.marginal:
+            # sampled coefficients: plain Gaussian likelihood at the full model
+            cvals = self._coef_values(x)
+            cont_eval = c0 + B @ cvals
+            if s.mode == "identity":
+                return self._gauss_ll(e * cont_eval)
+            full = np.ones(s.n_wave)
+            full[s.eval_idx] = e * cont_eval
+            return self._gauss_ll(self._lsf_apply(full)[s.sel_full])
+
+        if s.mode == "identity":
+            return self._marginal_ll(e * c0, e[:, None] * B)
+
+        full = np.ones(s.n_wave)
+        full[s.eval_idx] = e * c0
+        m0_full = self._lsf_apply(full)
+        base = cont.lsf_base_full
+        n_c = B.shape[1]
+        M_sel = np.empty((s.sel_full.shape[0], n_c))
+        for k in range(n_c):
+            chunk_ids = cont.pieces[col_piece[k]].chunk_ids
+            zfull = np.zeros(s.n_wave)
+            zfull[s.eval_idx] = e * B[:, k]
+            colfull = base.copy()
+            # LSF(z) equals LSF(0)=base outside this column's piece chunks
+            # (its domain bounds the input support), so convolve only those.
+            conv = self._lsf_apply(zfull, chunk_ids=chunk_ids)
+            for cc in chunk_ids:
+                s0 = int(s.chunk_starts[cc])
+                start = min(max(s0, 0), s.n_wave - s.max_chunk_len)
+                stop = start + s.max_chunk_len
+                colfull[start:stop] = conv[start:stop]
+            M_sel[:, k] = (colfull - base)[s.sel_full]
+        return self._marginal_ll(m0_full[s.sel_full], M_sel)
 
     def _gauss_ll(self, model_sel):
         s = self.s

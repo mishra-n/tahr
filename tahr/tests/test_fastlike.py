@@ -111,13 +111,32 @@ def _parity_case(name):
         pipe = AbsorptionPipeline(absorbers=(a0, a1), continuum=None, lsf=lsf)
         spec = _spectrum_for(pipe, wave, 3)
         prob = build_problem(pipe, spec, windows)
+    elif name == "chunked_sampledcont":
+        # non-marginalized continuum: sampled coefficients AND sampled locations
+        lsf = build_gaussian_lsf(wave, windows, fwhm_kms=12.0)
+        cont = ContinuumMosaic(pieces=(_piece(wave, (1.03, 0.98, 1.02, 1.0, 0.99)),))
+        pipe = AbsorptionPipeline(absorbers=(_abs("turb_frac", v=-10.0),),
+                                  continuum=cont, lsf=lsf)
+        spec = _spectrum_for(pipe, wave, 4)
+        prob = build_problem(pipe, spec, windows)          # marginalize=False
+    elif name == "identity_marg_locs":
+        cont = ContinuumMosaic(pieces=(_piece(wave, (1.02, 0.97, 1.04, 0.99, 1.01)),))
+        pipe = AbsorptionPipeline(absorbers=(_abs("thermal", v=-5.0),),
+                                  continuum=cont, lsf=IdentityLSF())
+        spec = _spectrum_for(pipe, wave, 5)
+        prob = build_problem(pipe, spec, windows, marginalize_continuum=True,
+                             continuum_prior=ContinuumPrior(sigma_frac=0.08))
     else:
         raise ValueError(name)
     return prob, pipe, spec, windows
 
 
+# the chunked_marg / identity_marg cases sample knot LOCATIONS by default
+# (physical-axis ordered groups); chunked_sampledcont additionally samples the
+# coefficients — together these cover every continuum mode of the twin.
 CASES = ["identity_thermal_colorder", "chunked_marg_constant",
-         "chunked_marg_edge", "chunked_mixed_kinds"]
+         "chunked_marg_edge", "chunked_mixed_kinds", "chunked_sampledcont",
+         "identity_marg_locs"]
 
 
 @pytest.mark.parametrize("case", CASES)

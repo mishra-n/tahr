@@ -13,7 +13,8 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-__all__ = ["FrozenModelSpec", "AbsorberSpec", "MarginalContinuumSpec"]
+__all__ = ["FrozenModelSpec", "AbsorberSpec", "ContinuumSpec", "PieceSpec",
+           "MarginalContinuumSpec"]
 
 
 # A parameter source: ("x", i) reads sampled-axis entry i (physical = 10**x[i]
@@ -36,14 +37,47 @@ class AbsorberSpec:
 
 
 @dataclass(frozen=True)
-class MarginalContinuumSpec:
-    c0_eval: np.ndarray          # (n_eval,) continuum baseline at eval pixels
-    B_eval: np.ndarray           # (n_eval, n_c) basis at eval pixels
-    mu: np.ndarray               # (n_c,) Gaussian prior mean
-    sigma_c: np.ndarray          # (n_c,)
+class PieceSpec:
+    """One continuum piece: static domain + sources for its free parameters.
+
+    ``loc_src`` (per interior knot) and ``coef_src`` (per knot value) are
+    Sources — sampled entries read the x-vector (locations arrive as PHYSICAL
+    positions from their ordered group; coefficient axis values ARE the
+    coefficients), frozen ones are constants. ``coef_src`` is None when the
+    coefficients are marginalized. ``eval_sel`` indexes the eval-pixel arrays
+    where this piece's (static) domain applies.
+    """
+
+    dom_lo: float
+    dom_hi: float
+    bc_type: str
+    anchor_edges: bool
+    loc_src: tuple
+    coef_src: tuple | None
+    eval_sel: np.ndarray
+    chunk_ids: np.ndarray        # chunks intersecting the domain (chunked mode)
+
+
+@dataclass(frozen=True)
+class ContinuumSpec:
+    """General continuum: marginalized or sampled coefficients, locations
+    sampled or frozen — every combination the JAX side supports."""
+
+    pieces: tuple                # PieceSpec, ...
+    marginal: bool
+    c0_eval: np.ndarray          # (n_eval,) 1 − Σ domain indicators (static)
+    mu: np.ndarray | None        # (n_c,) Gaussian prior mean (marginal only)
+    sigma_c: np.ndarray | None
     lsf_base_full: np.ndarray | None   # LSF(0) on the full grid (chunked mode)
-    col_chunks: tuple            # per column: np.ndarray of chunk ids to convolve
-    coef_names: tuple
+    coef_names: tuple = ()
+
+    @property
+    def locations_static(self) -> bool:
+        return all(kind == "const" for p in self.pieces for kind, _ in p.loc_src)
+
+
+# Back-compat alias (pre-generalization name)
+MarginalContinuumSpec = ContinuumSpec
 
 
 @dataclass(frozen=True)
@@ -75,7 +109,7 @@ class FrozenModelSpec:
 
     # --- model ---
     absorbers: tuple             # AbsorberSpec, ...
-    continuum: MarginalContinuumSpec | None
+    continuum: ContinuumSpec | None
 
     meta: dict = field(default_factory=dict)
 
