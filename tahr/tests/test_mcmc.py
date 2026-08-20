@@ -203,6 +203,75 @@ def test_column_ordering_enforced():
     assert np.all(lN0 < lN1)
 
 
+def _one_absorber_identified(seed=19):
+    """Single LyA absorber with T frozen: every sampled param is data-identified
+    (the free single-ion T is a non-identifiable ridge — wrong for controller
+    tests, which need a problem that genuinely converges)."""
+    rng = np.random.default_rng(seed)
+    wave = np.linspace(1210, 1220, 800)
+
+    def mk(logN, v, b):
+        return build_voigt_absorber(
+            line_tempnames=["LyA"], z=0.,
+            broadening_spec={"kind": "thermal", "T_initial": 1.5e4, "b_other_initial": b},
+            N_initial={"HI": 10.0 ** logN}, v_initial=v, bounds=_HI_BOUNDS,
+            freeze=("T",))
+
+    truth = AbsorptionPipeline(absorbers=(mk(np.log10(3e14), -15., 10.),),
+                               continuum=None, lsf=IdentityLSF())
+    sigma = np.full_like(wave, 0.02)
+    flux = np.asarray(truth(jnp.asarray(wave))) + rng.normal(0.0, sigma)
+    spectrum = Spectrum.from_arrays(wave, flux, sigma)
+    init = AbsorptionPipeline(absorbers=(mk(14.0, -10., 12.),), continuum=None,
+                              lsf=IdentityLSF())
+    windows = LineWindowSet.uniform(tempnames=["LyA"], z=0.0, vmin=-400., vmax=400.)
+    return init, spectrum, windows
+
+
+def test_controller_early_stops_on_easy_problem():
+    from tahr import ConvergenceConfig
+
+    pipeline, spectrum, windows = _one_absorber_identified()
+    res = least_squares_fit(pipeline, spectrum, windows, max_steps=200)
+    cfg = ConvergenceConfig(window=300, rhat_target=1.02, ess_target=200.0,
+                            tau_factor=40.0, max_steps=20000)
+    mc = mcmc_fit(res.pipeline, spectrum, windows, n_walkers=24, n_steps="auto",
+                  convergence=cfg, seed=0, progress=False)
+    ctrl = mc.diagnostics["controller"]
+    assert ctrl["converged"] is True
+    assert ctrl["true_steps"] < cfg.max_steps          # stopped well under budget
+    assert mc.n_steps == ctrl["true_steps"]
+    assert mc.burn == ctrl["burn_stored"] * ctrl["thin"]
+    assert len(ctrl["history"]) >= cfg.min_windows
+    assert mc.diagnostics["max_rhat"] <= 1.1
+
+
+def test_controller_reports_honest_nonconvergence():
+    from tahr import ConvergenceConfig
+
+    pipeline, spectrum, windows = _one_absorber_identified()
+    cfg = ConvergenceConfig(window=100, rhat_target=1.0005, ess_target=1e6,
+                            max_steps=300)
+    mc = mcmc_fit(pipeline, spectrum, windows, n_walkers=16, n_steps="auto",
+                  convergence=cfg, seed=0, progress=False)
+    ctrl = mc.diagnostics["controller"]
+    assert ctrl["converged"] is False                  # honest at budget
+    assert ctrl["true_steps"] == cfg.max_steps
+
+
+def test_controller_auto_thin_math():
+    from tahr.mcmc.controller import ConvergenceConfig, _auto_thin
+
+    # generous budget -> no thinning
+    assert _auto_thin(ConvergenceConfig(), n_walkers=46, n_params=22) == 1
+    # 400 walkers x 200 params x 50k steps ~ 19 GB raw -> must thin under 4 GB
+    thin = _auto_thin(ConvergenceConfig(memory_budget_gb=4.0), 400, 200)
+    stored = 50_000 / thin
+    assert thin > 1 and 3.0 * 400 * 201 * 8 * stored <= 4.0e9 * 1.01
+    # explicit thin respected
+    assert _auto_thin(ConvergenceConfig(thin_by=7), 46, 22) == 7
+
+
 def test_prior_bounds_override():
     pipeline, spectrum, windows = _one_absorber()
     res = least_squares_fit(pipeline, spectrum, windows, max_steps=200)

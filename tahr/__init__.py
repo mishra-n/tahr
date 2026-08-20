@@ -68,6 +68,7 @@ from .lsf import (
 )
 from .mcmc import (
     ColumnOrder,
+    ConvergenceConfig,
     GenericOrder,
     MCMCResult,
     ParamPrior,
@@ -141,6 +142,7 @@ __all__ = [
     "plot_mcmc_diagnostics",
     "mcmc_fit",
     "MCMCResult",
+    "ConvergenceConfig",
     "physical_samples_summary",
     "PriorSpec",
     "ParamPrior",

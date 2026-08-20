@@ -34,7 +34,7 @@ def _auto_velocity_ordering(pipeline):
 def mcmc_fit(pipeline, spectrum, windows, *,
              priors=None, ordering="auto",
              sampler="emcee",
-             n_walkers=None, n_steps=2000, burn=500, seed=0,
+             n_walkers=None, n_steps=2000, burn=500, seed=0, convergence=None,
              init_from_pipeline=True, init_jitter=0.3, moves="de",
              sample_continuum_loc=False,
              marginalize_continuum=False, continuum_prior=None, continuum_draws=200,
@@ -66,6 +66,14 @@ def mcmc_fit(pipeline, spectrum, windows, *,
     single-threaded JAX workers (``tahr.mcmc._pool``) for per-core
     data-parallelism. ``None`` or ``1`` keeps the original
     ``jit(vmap(log_posterior))`` single-device backend unchanged.
+
+    ``n_steps="auto"`` replaces the fixed step count with the windowed
+    convergence controller (``tahr.mcmc.controller``): sample in windows, stop
+    when max R̂ ≤ target AND min ESS ≥ target AND the chain exceeds
+    ``tau_factor``·τ, or at the ``max_steps`` budget with an honest
+    ``converged=False`` in ``diagnostics["controller"]``. ``burn`` is then
+    auto-set to 2·τ (the passed value is ignored); tune via
+    ``convergence=ConvergenceConfig(...)``.
 
     ``marginalize_continuum=True`` (opt-in) integrates the continuum knot
     COEFFICIENTS out of the posterior exactly under a Gaussian prior
@@ -101,7 +109,9 @@ def mcmc_fit(pipeline, spectrum, windows, *,
         problem, n_walkers=nw, n_steps=n_steps, burn=burn, seed=seed,
         init_jitter=init_jitter, init_from_pipeline=init_from_pipeline,
         moves=moves, progress=progress, store_log_prob=store_log_prob,
-        n_processes=n_processes, pool_inputs=pool_inputs)
+        n_processes=n_processes, pool_inputs=pool_inputs, convergence=convergence)
+    n_steps_eff = out.n_steps_run if out.n_steps_run is not None else int(n_steps)
+    burn_eff = out.burn_used if out.burn_used is not None else int(burn)
 
     # chain_y (nw, n_post, n) -> axis-space samples (apply ordered y->x)
     nwk, npost, _ = out.chain_y.shape
@@ -119,8 +129,10 @@ def mcmc_fit(pipeline, spectrum, windows, *,
     samples_raw_named = {names[i]: samples_raw[..., i] for i in range(n)}
 
     diagnostics = compute_diagnostics(
-        samples_physical, accept_prob=out.accept_fraction, num_warmup=burn,
+        samples_physical, accept_prob=out.accept_fraction, num_warmup=burn_eff,
         prior_spec=problem.prior_spec, ordering_notes=problem.ordering_notes)
+    if out.controller is not None:
+        diagnostics["controller"] = out.controller
 
     # Marginalized continuum: exact conditional-posterior draws c | data, θ over a
     # thinned subset of the chain (each draw costs one forward evaluation).
@@ -152,7 +164,7 @@ def mcmc_fit(pipeline, spectrum, windows, *,
         free_param_uses_log=tuple(bool(b) for b in problem.axis_log),
         diagnostics=diagnostics, init_pipeline=pipeline,
         main_absorber_indices=tuple(int(i) for i in main_absorber_indices),
-        sampler_name=out.name, n_walkers=nw, n_steps=n_steps, burn=burn,
+        sampler_name=out.name, n_walkers=nw, n_steps=n_steps_eff, burn=burn_eff,
         n_eval=out.n_eval, wall_s=out.wall_s, ordered_groups=problem.ordered_groups,
         log_prob=out.log_prob,
         continuum_samples=continuum_samples,

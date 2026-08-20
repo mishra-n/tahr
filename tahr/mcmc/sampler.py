@@ -92,6 +92,10 @@ class SamplerOutput:
     log_prob: np.ndarray | None  # (n_walkers, n_post) if stored
     wall_s: float
     name: str
+    # n_steps="auto" (windowed controller) extras — None on the fixed-steps path
+    n_steps_run: int | None = None    # true sampler steps actually taken
+    burn_used: int | None = None      # true-step burn actually discarded
+    controller: dict | None = None    # per-window history + convergence verdict
 
 
 class EmceeSampler:
@@ -99,7 +103,8 @@ class EmceeSampler:
 
     def run(self, problem, *, n_walkers, n_steps, burn, seed, init_jitter=0.3,
             init_from_pipeline=True, moves="de", progress=False,
-            store_log_prob=False, n_processes=None, pool_inputs=None) -> SamplerOutput:
+            store_log_prob=False, n_processes=None, pool_inputs=None,
+            convergence=None) -> SamplerOutput:
         import emcee
 
         n = problem.n_params
@@ -124,6 +129,35 @@ class EmceeSampler:
             sampler = emcee.EnsembleSampler(n_walkers, n, log_prob, vectorize=True,
                                             moves=_resolve_moves(moves))
             t0 = time.perf_counter()
+            if n_steps == "auto":
+                from .controller import ConvergenceConfig, run_windowed
+                from .diagnostics import compute_diagnostics
+                cfg = convergence or ConvergenceConfig()
+
+                def _diag(samples_named):
+                    return compute_diagnostics(
+                        samples_named,
+                        accept_prob=float(np.mean(sampler.acceptance_fraction)),
+                        num_warmup=0, prior_spec=problem.prior_spec,
+                        ordering_notes=problem.ordering_notes)
+
+                chain_post, burn_stored, report = run_windowed(
+                    sampler, p0, cfg, param_names=problem.param_names,
+                    compute_diagnostics_fn=_diag, progress=progress)
+                wall = time.perf_counter() - t0
+                thin = report["thin"]
+                chain_y = np.transpose(chain_post, (1, 0, 2))       # (nw, n_post, n)
+                lp = None
+                if store_log_prob:
+                    lp = np.transpose(sampler.get_log_prob(discard=burn_stored), (1, 0))
+                return SamplerOutput(
+                    chain_y=chain_y,
+                    accept_fraction=float(np.mean(sampler.acceptance_fraction)),
+                    n_eval=int(n_walkers * report["true_steps"]), log_prob=lp,
+                    wall_s=wall, name=self.name,
+                    n_steps_run=int(report["true_steps"]),
+                    burn_used=int(burn_stored * thin), controller=report)
+
             sampler.run_mcmc(p0, n_steps, progress=progress)
             wall = time.perf_counter() - t0
         finally:
@@ -137,7 +171,8 @@ class EmceeSampler:
             lp = np.transpose(sampler.get_log_prob(), (1, 0))[:, burn:]
         return SamplerOutput(
             chain_y=chain_y, accept_fraction=float(np.mean(sampler.acceptance_fraction)),
-            n_eval=int(n_walkers * n_steps), log_prob=lp, wall_s=wall, name=self.name)
+            n_eval=int(n_walkers * n_steps), log_prob=lp, wall_s=wall, name=self.name,
+            n_steps_run=int(n_steps), burn_used=int(burn))
 
 
 SAMPLER_REGISTRY = {"emcee": EmceeSampler}
