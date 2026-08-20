@@ -43,6 +43,10 @@ def _init_worker(spec_or_none):
     if spec_or_none is not None:                      # spawn path
         _G["f"] = NumpyLogPosterior(spec_or_none)
     # fork path: _G["f"] arrived by copy-on-write from the parent
+    # warm the (possibly numba-jitted) Voigt kernel; cache=True makes this a
+    # disk-cache load after the first process ever compiled it
+    from .voigt import voigt_H
+    voigt_H(np.array([1e-3]), np.zeros((2, 1)))
 
 
 def _eval_shard(y_shard):

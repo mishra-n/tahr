@@ -141,6 +141,26 @@ def test_logpost_parity(case):
         np.testing.assert_allclose(x_np, x_jx, rtol=0, atol=1e-10)
 
 
+def test_voigt_backends_agree():
+    """numba Algorithm-916 (when available) vs exact wofz over the used domain.
+
+    The ≤2e-6 relative bound is the asymptotic branch's designed accuracy —
+    the JAX model shares that error exactly (same series, same |z|²=112 rule),
+    so with the numba backend twin↔JAX parity actually TIGHTENS."""
+    from tahr.fastlike.voigt import _voigt_numba, _voigt_wofz, voigt_backend
+
+    assert voigt_backend() in ("numba", "wofz")
+    if _voigt_numba is None:
+        pytest.skip("numba unavailable")
+    rng = np.random.default_rng(3)
+    a = np.array([1e-6, 1e-4, 1e-3, 1e-2, 0.1, 0.5, 2.0])
+    u = np.concatenate([np.linspace(-40, 40, 1201), rng.uniform(9.5, 11.5, 300)])
+    U = np.repeat(u[:, None], a.shape[0], axis=1)
+    got = _voigt_numba(a, U)
+    ref = _voigt_wofz(a, U)
+    np.testing.assert_allclose(got, ref, rtol=2e-6, atol=1e-280)
+
+
 def test_constants_match_tahr():
     from tahr import _constants as jc
     from tahr.fastlike import _constants as nc
