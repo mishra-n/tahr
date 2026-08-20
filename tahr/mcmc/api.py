@@ -33,7 +33,7 @@ def _auto_velocity_ordering(pipeline):
 
 def mcmc_fit(pipeline, spectrum, windows, *,
              priors=None, ordering="auto",
-             sampler="emcee",
+             sampler="emcee", backend="auto",
              n_walkers=None, n_steps=2000, burn=500, seed=0, convergence=None,
              init_from_pipeline=True, init_jitter=0.3, moves="de",
              sample_continuum_loc=False,
@@ -61,11 +61,23 @@ def mcmc_fit(pipeline, spectrum, windows, *,
     smooth y-space; pass ``"stretch"`` (or ``None``) to recover emcee's default
     StretchMove for reproducing older runs, or a raw emcee moves object/list.
 
-    ``n_processes`` (experimental, default ``None`` = single-device path) routes
-    the per-step batched log-posterior through a ``spawn`` process pool of
-    single-threaded JAX workers (``tahr.mcmc._pool``) for per-core
-    data-parallelism. ``None`` or ``1`` keeps the original
-    ``jit(vmap(log_posterior))`` single-device backend unchanged.
+    ``backend`` selects how the per-step batched log-posterior is evaluated:
+
+    - ``"jax"`` — single-process ``jit(vmap(...))`` (walkers effectively
+      serialized on CPU; the old default).
+    - ``"pool"`` — a fork pool of single-threaded NumPy twin workers
+      (``tahr.fastlike``), the measured route to using all cores (~10-25x
+      steps/s at production ensembles). ``n_processes`` sets the pool size
+      (default: all cores). Raises for model shapes the twin doesn't cover
+      (GroupedThermalBroadening, non-marginalized continuum, sampled knot
+      locations).
+    - ``"auto"`` (default) — ``"pool"`` when the ensemble is large enough to
+      amortize IPC (``n_walkers >= 96``) and the model is twin-compatible,
+      else ``"jax"`` (with a warning naming the reason when it falls back).
+
+    The legacy experimental ``n_processes``-with-``backend="jax"`` spawn pool
+    of JAX workers still exists but is measured SLOWER than single-process
+    (see [private notes]); prefer ``"pool"``.
 
     ``n_steps="auto"`` replaces the fixed step count with the windowed
     convergence controller (``tahr.mcmc.controller``): sample in windows, stop
@@ -105,11 +117,29 @@ def mcmc_fit(pipeline, spectrum, windows, *,
     if sampler not in SAMPLER_REGISTRY:
         raise ValueError(f"unknown sampler {sampler!r}; available: {list(SAMPLER_REGISTRY)}")
 
+    if backend not in ("auto", "jax", "pool"):
+        raise ValueError(f"backend must be 'auto', 'jax' or 'pool'; got {backend!r}")
+    backend_obj = None
+    backend_used = "jax"
+    if backend == "pool" or (backend == "auto" and nw >= 96):
+        try:
+            from .backends import make_pool_backend
+            backend_obj = make_pool_backend(problem, pipeline, spectrum, windows,
+                                            n_processes=n_processes)
+            backend_used = (f"fastlike-pool({backend_obj.start_method},"
+                            f"{backend_obj.n_processes})")
+        except NotImplementedError as exc:
+            if backend == "pool":
+                raise
+            import warnings as _warnings
+            _warnings.warn(f"backend='auto': falling back to jax — {exc}")
+
     out = SAMPLER_REGISTRY[sampler]().run(
         problem, n_walkers=nw, n_steps=n_steps, burn=burn, seed=seed,
         init_jitter=init_jitter, init_from_pipeline=init_from_pipeline,
         moves=moves, progress=progress, store_log_prob=store_log_prob,
-        n_processes=n_processes, pool_inputs=pool_inputs, convergence=convergence)
+        n_processes=n_processes, pool_inputs=pool_inputs, convergence=convergence,
+        log_prob_backend=backend_obj)
     n_steps_eff = out.n_steps_run if out.n_steps_run is not None else int(n_steps)
     burn_eff = out.burn_used if out.burn_used is not None else int(burn)
 
@@ -133,6 +163,7 @@ def mcmc_fit(pipeline, spectrum, windows, *,
         prior_spec=problem.prior_spec, ordering_notes=problem.ordering_notes)
     if out.controller is not None:
         diagnostics["controller"] = out.controller
+    diagnostics["backend"] = backend_used
 
     # Marginalized continuum: exact conditional-posterior draws c | data, θ over a
     # thinned subset of the chain (each draw costs one forward evaluation).

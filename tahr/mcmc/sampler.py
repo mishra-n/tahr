@@ -104,13 +104,18 @@ class EmceeSampler:
     def run(self, problem, *, n_walkers, n_steps, burn, seed, init_jitter=0.3,
             init_from_pipeline=True, moves="de", progress=False,
             store_log_prob=False, n_processes=None, pool_inputs=None,
-            convergence=None) -> SamplerOutput:
+            convergence=None, log_prob_backend=None) -> SamplerOutput:
         import emcee
 
         n = problem.n_params
-        log_prob = _make_batched_log_prob(
-            problem.log_posterior_from_y, n,
-            n_processes=n_processes, pool_inputs=pool_inputs)
+        if log_prob_backend is not None:
+            # pre-built backend (e.g. the fastlike fork pool); run() owns its
+            # lifetime and closes it in the finally below
+            log_prob = log_prob_backend
+        else:
+            log_prob = _make_batched_log_prob(
+                problem.log_posterior_from_y, n,
+                n_processes=n_processes, pool_inputs=pool_inputs)
 
         try:
             rng = np.random.default_rng(seed)
