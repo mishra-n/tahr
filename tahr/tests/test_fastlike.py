@@ -161,6 +161,20 @@ def test_voigt_backends_agree():
     np.testing.assert_allclose(got, ref, rtol=2e-6, atol=1e-280)
 
 
+def test_loglike_x_parity():
+    """twin.loglike_x (the nested-sampler entry) vs the JAX log-likelihood —
+    same tolerance/attribution as the log-posterior parity."""
+    prob, pipe, spec, windows = _parity_case("chunked_marg_constant")
+    fspec = freeze_model_spec(prob, pipe, spec, windows, verify=False)
+    twin = NumpyLogPosterior(fspec)
+    rng = np.random.default_rng(21)
+    ys = prob.y_init[None, :] + 0.3 * rng.standard_normal((8, prob.n_params))
+    xs = np.asarray(jax.vmap(prob.y_to_x_full)(jnp.asarray(ys)))
+    ll_np = twin.loglike_x(xs)
+    ll_jx = np.asarray(jax.vmap(prob.log_likelihood_from_x)(jnp.asarray(xs)))
+    np.testing.assert_allclose(ll_np, ll_jx, rtol=0, atol=0.5)
+
+
 def test_constants_match_tahr():
     from tahr import _constants as jc
     from tahr.fastlike import _constants as nc

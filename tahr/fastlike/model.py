@@ -165,8 +165,20 @@ class NumpyLogPosterior:
 
     # -------------------------------------------------------------- likelihood
     def _one(self, y):
-        s = self.s
         x, logjac = self._y_to_x_and_logjac(y)
+        return self.loglike_from_x(x) + logjac + self._prior_correction(x)
+
+    def loglike_x(self, x):
+        """Batched log-LIKELIHOOD on the sampling axis (no Jacobian, no prior
+        correction) — what nested samplers consume with a box prior + ordering
+        via order statistics. ``(n,) -> float`` or ``(B, n) -> (B,)``."""
+        x = np.asarray(x, np.float64)
+        if x.ndim == 1:
+            return self.loglike_from_x(x)
+        return np.array([self.loglike_from_x(row) for row in x], np.float64)
+
+    def loglike_from_x(self, x):
+        s = self.s
         e = self._absorption(x)                       # at eval pixels
         cont = s.continuum
 
@@ -206,7 +218,7 @@ class NumpyLogPosterior:
                     M_sel[:, k] = (colfull - base)[s.sel_full]
                 ll = self._marginal_ll(m0_full[s.sel_full], M_sel)
 
-        return ll + logjac + self._prior_correction(x)
+        return ll
 
     def _gauss_ll(self, model_sel):
         s = self.s
