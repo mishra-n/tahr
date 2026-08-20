@@ -8,6 +8,7 @@ import numpy as np
 
 from .axis import axis_to_raw
 from .diagnostics import compute_diagnostics
+from .ordering import VelocityOrder
 from .problem import build_problem
 from .result import MCMCResult
 from .sampler import SAMPLER_REGISTRY, default_n_walkers
@@ -15,8 +16,23 @@ from .sampler import SAMPLER_REGISTRY, default_n_walkers
 __all__ = ["mcmc_fit"]
 
 
+def _auto_velocity_ordering(pipeline):
+    """Default ordering: one VelocityOrder per group of >=2 absorbers that share
+    the same (z, v_lo, v_hi) and have a free v — i.e. the components produced by
+    ``build_absorber_components``. Breaks the label-switching symmetry (measured:
+    much better R-hat at zero throughput cost) without coupling physically
+    unrelated absorbers (different z or a bespoke v window stay unordered)."""
+    by_envelope: dict[tuple, list[int]] = {}
+    for i, a in enumerate(pipeline.absorbers):
+        if "v" in a.frozen_params:
+            continue
+        by_envelope.setdefault((a.z, a.v_lo, a.v_hi), []).append(i)
+    groups = [VelocityOrder(tuple(idx)) for idx in by_envelope.values() if len(idx) >= 2]
+    return groups or None
+
+
 def mcmc_fit(pipeline, spectrum, windows, *,
-             priors=None, ordering=None,
+             priors=None, ordering="auto",
              sampler="emcee",
              n_walkers=None, n_steps=2000, burn=500, seed=0,
              init_from_pipeline=True, init_jitter=0.3, moves="de",
@@ -32,6 +48,12 @@ def mcmc_fit(pipeline, spectrum, windows, *,
     fully smooth (sigmoid box + ordered transform; no -inf), so acceptance stays
     high and the scheme is gradient-ready for future samplers.
 
+    ``ordering="auto"`` (the default) applies a ``VelocityOrder`` to every group
+    of >=2 free-``v`` absorbers sharing the same ``(z, v_lo, v_hi)`` — the
+    label-switching fix for multi-component fits. Pass ``ordering=None`` (or
+    ``()``) to sample unordered (reproduces pre-auto runs), or an explicit list
+    to replace the automatic choice entirely.
+
     ``moves`` selects the emcee proposal: ``"de"`` (default) is a
     differential-evolution blend that mixes these curved, correlated posteriors
     ~1.5x faster (min-ESS/sec) than the affine-invariant stretch move on the
@@ -44,6 +66,10 @@ def mcmc_fit(pipeline, spectrum, windows, *,
     data-parallelism. ``None`` or ``1`` keeps the original
     ``jit(vmap(log_posterior))`` single-device backend unchanged.
     """
+    if isinstance(ordering, str):
+        if ordering != "auto":
+            raise ValueError(f"ordering must be 'auto', None, or a list of specs; got {ordering!r}")
+        ordering = _auto_velocity_ordering(pipeline)
     problem = build_problem(pipeline, spectrum, windows, priors=priors, ordering=ordering,
                             sample_continuum_loc=sample_continuum_loc, filter_fn=filter_fn)
     pool_inputs = None

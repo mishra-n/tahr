@@ -153,6 +153,47 @@ def test_velocity_ordering_specific_subset():
     assert np.all(v0 < v2)
 
 
+def test_auto_ordering_default_orders_components():
+    # ordering defaults to "auto": two same-(z, v-bounds) free-v absorbers get a
+    # VelocityOrder without the caller asking for one.
+    pipeline, spectrum, windows = _two_absorbers(-30., 30., 14.3, 14.0)
+    mc = mcmc_fit(pipeline, spectrum, windows,
+                  n_walkers=24, n_steps=300, burn=80, seed=0, progress=False)
+    assert len(mc.ordered_groups) == 1
+    v0 = mc.samples_physical["absorber_0_v"].reshape(-1)
+    v1 = mc.samples_physical["absorber_1_v"].reshape(-1)
+    assert np.all(v0 < v1)
+
+
+def test_auto_ordering_escape_hatch_none():
+    pipeline, spectrum, windows = _two_absorbers(-30., 30., 14.3, 14.0)
+    mc = mcmc_fit(pipeline, spectrum, windows, ordering=None,
+                  n_walkers=16, n_steps=120, burn=40, seed=0, progress=False)
+    assert mc.ordered_groups == ()
+
+
+def test_auto_velocity_ordering_grouping_rules():
+    from tahr import IdentityLSF as _ILSF
+    from tahr.mcmc.api import _auto_velocity_ordering
+
+    a0, a1 = _mk(0., 14.0, -30., 2e4, 12.), _mk(0., 14.0, 30., 2e4, 12.)
+    p = AbsorptionPipeline(absorbers=(a0, a1), continuum=None, lsf=_ILSF())
+    assert _auto_velocity_ordering(p) == [VelocityOrder((0, 1))]
+
+    # different z -> physically unrelated -> not grouped
+    p2 = AbsorptionPipeline(absorbers=(a0, _mk(0.001, 14.0, 30., 2e4, 12.)),
+                            continuum=None, lsf=_ILSF())
+    assert _auto_velocity_ordering(p2) is None
+
+    # frozen v is excluded
+    frozen = build_voigt_absorber(
+        line_tempnames=["LyA"], z=0.,
+        broadening_spec={"kind": "thermal", "T_initial": 2e4, "b_other_initial": 12.},
+        N_initial={"HI": 1e14}, bounds=_HI_BOUNDS, freeze=("v",))
+    p3 = AbsorptionPipeline(absorbers=(a0, frozen), continuum=None, lsf=_ILSF())
+    assert _auto_velocity_ordering(p3) is None
+
+
 def test_column_ordering_enforced():
     pipeline, spectrum, windows = _two_absorbers(-8., 8., 14.0, 14.4)
     mc = mcmc_fit(pipeline, spectrum, windows, ordering=[ColumnOrder("HI", [0, 1])],

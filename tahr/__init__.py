@@ -44,6 +44,9 @@ from .broadening import (
     GroupedThermalBroadening,
     PerIonTotalBroadening,
     ThermalBroadening,
+    TurbFractionBroadening,
+    turbfrac_to_b_turb,
+    turbfrac_to_T,
 )
 from .continuum import (
     ContinuumMosaic,
@@ -97,8 +100,11 @@ __all__ = [
     "Broadening",
     "ThermalBroadening",
     "GroupedThermalBroadening",
+    "TurbFractionBroadening",
     "PerIonTotalBroadening",
     "FrozenBroadening",
+    "turbfrac_to_T",
+    "turbfrac_to_b_turb",
     "VoigtAbsorber",
     "build_voigt_absorber",
     "build_absorber_components",

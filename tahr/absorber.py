@@ -20,7 +20,7 @@ import numpy as np
 from astropy import units as u
 from exojax.special.faddeeva import rewofz, rewofzs2
 
-from ._constants import C_AS, C_KMS, PREFACTOR_TAU_CM2_HZ, SQRT_PI
+from ._constants import C_AS, C_KMS, PREFACTOR_TAU_CM2_HZ, SQRT_PI, THERMAL_B_COEF
 from ._params import ParamSpec
 from ._units import _strip_units
 from .atomic import CATALOG, LineCatalog
@@ -31,6 +31,7 @@ from .broadening import (
     GroupedThermalBroadening,
     PerIonTotalBroadening,
     ThermalBroadening,
+    TurbFractionBroadening,
 )
 
 __all__ = ["VoigtAbsorber", "build_voigt_absorber", "build_absorber_components"]
@@ -212,6 +213,7 @@ def _coerce_broadening(
     spec: Mapping | Broadening,
     distinct_ions: Sequence[str],
     bounds: Mapping[str, tuple] | None,
+    line_mass_amu: Sequence[float] | None = None,
 ) -> Broadening:
     """Build a Broadening module from a dict spec (or pass through a pre-built one)."""
     if isinstance(spec, Broadening):
@@ -275,6 +277,38 @@ def _coerce_broadening(
             ion_to_group_idx=tuple(int(x) for x in ion_to_group),
         )
 
+    if kind == "turb_frac":
+        # (b_ref, f_turb): total b of the reference (default: lightest) ion mass +
+        # turbulent variance fraction. Geometry-friendly twin of "thermal" — see
+        # TurbFractionBroadening. Init accepts either {b_ref_initial, f_turb_initial}
+        # or the legacy {T_initial, b_other_initial} (converted exactly).
+        b_lo, b_hi = _resolve_bound(bounds, "b_ref", _DEFAULT_B_BOUNDS, u.km / u.s)
+        ref_mass = spec.get("ref_mass_amu")
+        if ref_mass is None:
+            if not line_mass_amu:
+                raise ValueError(
+                    "'turb_frac' needs 'ref_mass_amu' when line masses are unavailable")
+            ref_mass = min(line_mass_amu)
+        ref_mass = float(ref_mass)
+        if "b_ref_initial" in spec or "f_turb_initial" in spec:
+            b_ref_init = float(spec.get("b_ref_initial", 15.0))
+            f_init = float(spec.get("f_turb_initial", 0.8))
+        elif "T_initial" in spec or "b_other_initial" in spec:
+            T_init = float(spec.get("T_initial", 1e4))
+            b_other = float(spec.get("b_other_initial", 10.0))
+            b_th2 = THERMAL_B_COEF * THERMAL_B_COEF * T_init / ref_mass
+            b_ref_init = (b_other * b_other + b_th2) ** 0.5
+            f_init = b_other * b_other / (b_other * b_other + b_th2)
+        else:
+            b_ref_init, f_init = 15.0, 0.8
+        return TurbFractionBroadening(
+            b_ref_raw=bounded_inv(b_ref_init, b_lo, b_hi),
+            b_ref_lo=b_lo,
+            b_ref_hi=b_hi,
+            f_turb_raw=bounded_inv(f_init, 0.0, 1.0),
+            ref_mass_amu=ref_mass,
+        )
+
     if kind == "per_ion_total":
         b_init_dict = spec.get("b_initial")
         if b_init_dict is None:
@@ -333,9 +367,10 @@ def build_voigt_absorber(
         Velocity offset init in km/s.
     bounds : dict, optional
         Per-parameter bounds. Keys: ``"N_<ion>"``, ``"v"``, ``"b_other"``, ``"T"``,
-        ``"T_<group>"``, ``"b_<ion>"``. Values are ``(lo, hi)`` tuples in the unit
-        from the spec table (cm⁻², km/s, K). Astropy Quantities are accepted and
-        stripped.
+        ``"T_<group>"``, ``"b_<ion>"``, ``"b_ref"`` (turb_frac). Values are
+        ``(lo, hi)`` tuples in the unit from the spec table (cm⁻², km/s, K).
+        Astropy Quantities are accepted and stripped. (``f_turb`` is hard-bounded
+        to (0, 1); restrict it further per-run via ``PriorSpec`` bounds.)
     catalog : LineCatalog, default CATALOG
         Atomic line catalog.
     freeze : sequence of str, optional
@@ -393,7 +428,8 @@ def build_voigt_absorber(
     v_init = _strip_units(v_initial, u.km / u.s)
 
     # Broadening.
-    broadening = _coerce_broadening(broadening_spec, distinct_ions, bounds)
+    broadening = _coerce_broadening(broadening_spec, distinct_ions, bounds,
+                                    line_mass_amu=mass)
 
     # Validate freeze names early so typos surface here, not inside the fit.
     freeze_set = frozenset(freeze)

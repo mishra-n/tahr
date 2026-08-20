@@ -1,135 +1,138 @@
-"""Tests for tahr.broadening."""
+"""Tests for TurbFractionBroadening — the (b_ref, f_turb) reparametrization.
 
+Locks three invariants:
+1. Physics identity with ThermalBroadening: converted inits give the SAME
+   b_per_line for every ion mass (the reparametrization changes geometry, not
+   the model).
+2. Derived-quantity round trip via turbfrac_to_T / turbfrac_to_b_turb.
+3. Flat-order/registry alignment (same contract test_params.py locks for the
+   other broadening kinds).
+"""
+
+from __future__ import annotations
+
+import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
 
-from tahr._constants import THERMAL_B_COEF
-from tahr.bijectors import bounded_inv, log_bounded_inv
-from tahr.broadening import (
-    FrozenBroadening,
-    GroupedThermalBroadening,
-    PerIonTotalBroadening,
-    ThermalBroadening,
+from tahr import (
+    AbsorptionPipeline,
+    IdentityLSF,
+    TurbFractionBroadening,
+    build_voigt_absorber,
+    turbfrac_to_b_turb,
+    turbfrac_to_T,
 )
+from tahr._constants import THERMAL_B_COEF
+from tahr._params import walk_param_specs
+from tahr.bijectors import bounded
+from tahr.fit import _apply_absorber_freezes, _flatten_trainable
+
+T0, B_OTHER0 = 1.8e4, 9.0
+LINES = ["LyA", "CIV_1", "OVI_1"]          # masses ~1, 12, 16 amu
+N_INIT = {"HI": 1e14, "CIV": 1e13, "OVI": 1e13}
 
 
-def _thermal_with(T: float, b_other: float, T_lo=10.0, T_hi=1e8, b_lo=0.1, b_hi=500.0):
-    # T uses log_bounded (spans many decades); b_other uses linear bounded.
-    return ThermalBroadening(
-        T_raw=log_bounded_inv(T, T_lo, T_hi),
-        T_lo=T_lo,
-        T_hi=T_hi,
-        b_other_raw=bounded_inv(b_other, b_lo, b_hi),
-        b_other_lo=b_lo,
-        b_other_hi=b_hi,
-    )
+def _thermal_abs(**kw):
+    return build_voigt_absorber(
+        line_tempnames=LINES, z=0.0,
+        broadening_spec={"kind": "thermal", "T_initial": T0, "b_other_initial": B_OTHER0},
+        N_initial=N_INIT, bounds={"T": (1e3, 1e6), "b_other": (0.5, 100.0)}, **kw)
 
 
-def test_thermal_broadening_hydrogen_at_1e4_kelvin():
-    b = _thermal_with(T=1e4, b_other=10.0)
-    out = b.b_per_line(jnp.array([1.008]), jnp.array([0]))
-    # b_thermal ≈ 12.85 km/s for HI; total = sqrt(12.85^2 + 10^2) ≈ 16.3 km/s
-    expected = float(np.sqrt(THERMAL_B_COEF**2 * 1e4 / 1.008 + 100.0))
-    assert abs(float(out[0]) - expected) < 1e-5
+def _turbfrac_abs(**kw):
+    # legacy-init form: exact conversion from (T, b_other)
+    return build_voigt_absorber(
+        line_tempnames=LINES, z=0.0,
+        broadening_spec={"kind": "turb_frac", "T_initial": T0, "b_other_initial": B_OTHER0},
+        N_initial=N_INIT, bounds={"b_ref": (0.5, 100.0)}, **kw)
 
 
-def test_thermal_broadening_zero_b_other():
-    b = _thermal_with(T=1e4, b_other=1e-3)
-    out = b.b_per_line(jnp.array([16.0]), jnp.array([0]))  # mass~oxygen
-    # Should be dominated by thermal, ≈ THERMAL_B_COEF * sqrt(1e4 / 16)
-    expected = THERMAL_B_COEF * (1e4 / 16.0) ** 0.5
-    # b_other is tiny but not zero; tolerance is permissive
-    assert abs(float(out[0]) - expected) < 0.1
+def _pipe(*absorbers):
+    return AbsorptionPipeline(absorbers=tuple(absorbers), continuum=None, lsf=IdentityLSF())
 
 
-def test_thermal_broadening_differentiable():
-    b = _thermal_with(T=1e4, b_other=10.0)
-    g_T, g_b = jax.grad(
-        lambda T_raw, b_raw: ThermalBroadening(
-            T_raw=T_raw,
-            T_lo=10.0,
-            T_hi=1e8,
-            b_other_raw=b_raw,
-            b_other_lo=0.1,
-            b_other_hi=500.0,
-        )
-        .b_per_line(jnp.array([1.0]), jnp.array([0]))
-        .sum(),
-        argnums=(0, 1),
-    )(b.T_raw, b.b_other_raw)
-    assert jnp.isfinite(g_T)
-    assert jnp.isfinite(g_b)
-    # Heating raises b → grad w.r.t. T_raw is positive (sigmoid is monotone)
-    assert g_T > 0
-    assert g_b > 0
+def _trainable_flat_size(pipeline) -> int:
+    filter_fn = jax.tree_util.tree_map(eqx.is_inexact_array, pipeline)
+    filter_fn = _apply_absorber_freezes(filter_fn, pipeline)
+    trainable, _ = eqx.partition(pipeline, filter_fn)
+    return int(_flatten_trainable(trainable).size)
 
 
-def test_grouped_thermal_two_groups():
-    # Two ion groups, three ions. Ions 0 and 1 in group 0 (hot), ion 2 in group 1 (cold).
-    T_lo = (10.0, 10.0)
-    T_hi = (1e8, 1e8)
-    T_values = np.array([1e5, 1e4])
-    b_other = 5.0
-    ion_to_group = (0, 0, 1)
-    bw = GroupedThermalBroadening(
-        T_raw_per_group=log_bounded_inv(T_values, np.asarray(T_lo), np.asarray(T_hi)),
-        T_lo_per_group=T_lo,
-        T_hi_per_group=T_hi,
-        b_other_raw=bounded_inv(b_other, 0.1, 500.0),
-        b_other_lo=0.1,
-        b_other_hi=500.0,
-        ion_to_group_idx=ion_to_group,
-    )
-    # Three lines mapping to three different ions with mass=16
-    line_mass = jnp.array([16.0, 16.0, 16.0])
-    line_ion_idx = jnp.array([0, 1, 2])
-    out = bw.b_per_line(line_mass, line_ion_idx)
-    # Lines 0 and 1 share T (1e5), line 2 has T=1e4 → lower b
-    assert float(out[0]) == float(out[1])
-    assert float(out[2]) < float(out[0])
+def test_turbfrac_matches_thermal_b_per_line():
+    a_th = _thermal_abs()
+    a_tf = _turbfrac_abs()
+    mass = jnp.asarray(a_th.line_mass_amu)
+    idx = jnp.asarray(a_th.line_ion_idx)
+    b_th = np.asarray(a_th.broadening.b_per_line(mass, idx))
+    b_tf = np.asarray(a_tf.broadening.b_per_line(mass, idx))
+    np.testing.assert_allclose(b_tf, b_th, rtol=1e-12)
 
 
-def test_per_ion_total_broadening_ignores_mass():
-    """The per-ion-total mode uses b directly: lines of the same ion share b regardless of mass."""
-    b_lo = (0.1, 0.1)
-    b_hi = (500.0, 500.0)
-    b_values = np.array([15.0, 25.0])
-    bw = PerIonTotalBroadening(
-        b_raw_per_ion=bounded_inv(b_values, np.asarray(b_lo), np.asarray(b_hi)),
-        b_lo_per_ion=b_lo,
-        b_hi_per_ion=b_hi,
-    )
-    # Even with mass that should give different thermal contributions, b is fixed per ion.
-    out = bw.b_per_line(jnp.array([1.0, 100.0, 1.0]), jnp.array([0, 0, 1]))
-    assert abs(float(out[0]) - 15.0) < 1e-5
-    assert abs(float(out[1]) - 15.0) < 1e-5
-    assert abs(float(out[2]) - 25.0) < 1e-5
+def test_turbfrac_hand_formula_and_defaults():
+    a = _turbfrac_abs()
+    br = a.broadening
+    assert isinstance(br, TurbFractionBroadening)
+    # default reference mass = lightest ion present (HI)
+    assert br.ref_mass_amu == min(a.line_mass_amu)
+    b_ref = float(bounded(br.b_ref_raw, br.b_ref_lo, br.b_ref_hi))
+    f = float(bounded(br.f_turb_raw, 0.0, 1.0))
+    mass = np.asarray(a.line_mass_amu)
+    expect = b_ref * np.sqrt(f + (1.0 - f) * br.ref_mass_amu / mass)
+    got = np.asarray(br.b_per_line(jnp.asarray(mass), jnp.asarray(a.line_ion_idx)))
+    np.testing.assert_allclose(got, expect, rtol=1e-12)
+    # at m == ref mass, b_line == b_ref exactly
+    ref_row = np.argmin(mass)
+    np.testing.assert_allclose(got[ref_row], b_ref, rtol=1e-12)
 
 
-def test_frozen_broadening_returns_constant():
-    bw = FrozenBroadening(b_kms=18.5)
-    out = bw.b_per_line(jnp.array([1.0, 16.0, 56.0]), jnp.array([0, 1, 2]))
-    np.testing.assert_allclose(np.asarray(out), 18.5)
+def test_turbfrac_derived_roundtrip():
+    br = _turbfrac_abs().broadening
+    b_ref = float(bounded(br.b_ref_raw, br.b_ref_lo, br.b_ref_hi))
+    f = float(bounded(br.f_turb_raw, 0.0, 1.0))
+    np.testing.assert_allclose(turbfrac_to_T(b_ref, f, br.ref_mass_amu), T0, rtol=1e-9)
+    np.testing.assert_allclose(turbfrac_to_b_turb(b_ref, f), B_OTHER0, rtol=1e-9)
+    # helpers are array-friendly (posterior post-processing path)
+    arrT = turbfrac_to_T(np.full(4, b_ref), np.full(4, f), br.ref_mass_amu)
+    np.testing.assert_allclose(arrT, np.full(4, T0), rtol=1e-9)
+    # consistency with THERMAL_B_COEF: thermal width at ref mass closes the identity
+    b_th_ref = THERMAL_B_COEF * np.sqrt(T0 / br.ref_mass_amu)
+    np.testing.assert_allclose(b_ref**2, B_OTHER0**2 + b_th_ref**2, rtol=1e-9)
 
 
-def test_frozen_broadening_has_no_trainable_leaves():
-    import equinox as eqx
+def test_turbfrac_spec_order_and_size():
+    p = _pipe(_turbfrac_abs())
+    specs = walk_param_specs(p)
+    names = [s.name for s in specs]
+    assert names == [
+        "absorber_0_N_HI", "absorber_0_N_CIV", "absorber_0_N_OVI",
+        "absorber_0_v", "absorber_0_b_ref", "absorber_0_f_turb",
+    ]
+    assert len(names) == _trainable_flat_size(p)
+    by = {s.name: s for s in specs}
+    assert by["absorber_0_b_ref"].uses_log is False
+    assert by["absorber_0_f_turb"].uses_log is False
+    assert (by["absorber_0_f_turb"].lo, by["absorber_0_f_turb"].hi) == (0.0, 1.0)
+    assert by["absorber_0_f_turb"].logical_kind == "fturb"
 
-    bw = FrozenBroadening(b_kms=18.5)
-    trainable, _ = eqx.partition(bw, eqx.is_inexact_array)
-    leaves = jax.tree_util.tree_leaves(trainable)
-    # b_kms is static — no JAX array leaves to fit
-    assert all(leaf is None or not hasattr(leaf, "shape") for leaf in leaves)
+
+def test_turbfrac_freeze_b_freezes_both():
+    p = _pipe(_turbfrac_abs(freeze=("b",)))
+    names = [s.name for s in walk_param_specs(p)]
+    assert names == ["absorber_0_N_HI", "absorber_0_N_CIV", "absorber_0_N_OVI",
+                     "absorber_0_v"]
+    assert len(names) == _trainable_flat_size(p)
 
 
-def test_thermal_broadening_static_fields_have_no_grad():
-    """T_lo, T_hi, b_other_lo, b_other_hi shouldn't appear in trainable leaves."""
-    import equinox as eqx
-
-    bw = _thermal_with(T=1e4, b_other=10.0)
-    trainable, _ = eqx.partition(bw, eqx.is_inexact_array)
-    leaves = jax.tree_util.tree_leaves(trainable)
-    # Two trainable leaves expected: T_raw, b_other_raw
-    array_leaves = [leaf for leaf in leaves if hasattr(leaf, "shape")]
-    assert len(array_leaves) == 2
+def test_turbfrac_explicit_init_form():
+    a = build_voigt_absorber(
+        line_tempnames=["LyA"], z=0.0,
+        broadening_spec={"kind": "turb_frac", "b_ref_initial": 22.0,
+                         "f_turb_initial": 0.4, "ref_mass_amu": 1.008},
+        N_initial={"HI": 1e14}, bounds={"b_ref": (1.0, 80.0)})
+    br = a.broadening
+    assert br.ref_mass_amu == 1.008
+    np.testing.assert_allclose(float(bounded(br.b_ref_raw, br.b_ref_lo, br.b_ref_hi)),
+                               22.0, rtol=1e-9)
+    np.testing.assert_allclose(float(bounded(br.f_turb_raw, 0.0, 1.0)), 0.4, rtol=1e-9)

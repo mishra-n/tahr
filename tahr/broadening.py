@@ -1,9 +1,11 @@
 """Broadening models: total Doppler ``b`` per line, from thermal + non-thermal pieces.
 
-Four implementations covering the legacy package's modes:
+Five implementations (the first four cover the legacy package's modes):
 
 - :class:`ThermalBroadening` — shared ``T`` and ``b_other`` (the default mode).
 - :class:`GroupedThermalBroadening` — one ``T`` per named ion group, shared ``b_other``.
+- :class:`TurbFractionBroadening` — same physics as ``ThermalBroadening`` but sampled
+  as ``(b_ref, f_turb)``; the geometry-friendly parametrization for MCMC.
 - :class:`PerIonTotalBroadening` — one total ``b`` per ion, no thermal decomposition.
 - :class:`FrozenBroadening` — a single Python float, fully untrainable.
 
@@ -28,9 +30,26 @@ __all__ = [
     "Broadening",
     "ThermalBroadening",
     "GroupedThermalBroadening",
+    "TurbFractionBroadening",
     "PerIonTotalBroadening",
     "FrozenBroadening",
+    "turbfrac_to_T",
+    "turbfrac_to_b_turb",
 ]
+
+
+def turbfrac_to_T(b_ref, f_turb, ref_mass_amu):
+    """Gas temperature (K) implied by ``(b_ref, f_turb)`` at ``ref_mass_amu``.
+
+    Inverse of the :class:`TurbFractionBroadening` parametrization; works on floats
+    and numpy/JAX arrays (posterior post-processing).
+    """
+    return (1.0 - f_turb) * b_ref * b_ref * ref_mass_amu / (THERMAL_B_COEF * THERMAL_B_COEF)
+
+
+def turbfrac_to_b_turb(b_ref, f_turb):
+    """Non-thermal (turbulent) Doppler ``b`` (km/s) implied by ``(b_ref, f_turb)``."""
+    return b_ref * f_turb**0.5
 
 
 class Broadening(eqx.Module):
@@ -92,6 +111,65 @@ class ThermalBroadening(Broadening):
                 float(self.b_other_lo), float(self.b_other_hi),
                 uses_log=False, kind="absorber", logical_kind="b", freeze_key="b",
                 select=lambda p: select_broadening(p).b_other_raw))
+        return specs
+
+
+class TurbFractionBroadening(Broadening):
+    """Thermal + turbulent broadening sampled as ``(b_ref, f_turb)``.
+
+    ``b_ref`` is the TOTAL Doppler ``b`` (km/s) of a reference ion mass
+    ``ref_mass_amu`` and ``f_turb ∈ (0, 1)`` the turbulent fraction of its
+    variance (``f_turb = b_NT² / b_ref²``). Physically identical to
+    :class:`ThermalBroadening` — for every line mass ``m``::
+
+        b_line²(m) = b_ref² · (f_turb + (1 − f_turb) · ref_mass_amu / m)
+
+    with derived ``T = (1 − f_turb) · b_ref² · ref_mass_amu / THERMAL_B_COEF²``
+    and ``b_NT = b_ref · √f_turb`` (see :func:`turbfrac_to_T` /
+    :func:`turbfrac_to_b_turb`).
+
+    Why it exists: with ``(T, b_other)`` a single ion only constrains
+    ``b_total² = b_th(T)² + b_other²`` — a curved ridge that runs into the
+    prior-box corner where the sigmoid metric is singular (the measured killer
+    of sampler mixing; see ``[private notes]`` findings). ``(b_ref, f_turb)``
+    makes that direction axis-aligned: ``b_ref`` is what the data constrain,
+    ``f_turb`` is a bounded rectangular direction that can be flat without
+    railing anything.
+
+    Notes: the implied prior differs from ``ThermalBroadening`` (flat in
+    ``b_ref × f_turb`` is NOT log-uniform ``T`` × uniform ``b_NT``), and there
+    is no direct ``T`` bound — pick ``ThermalBroadening`` when a hard
+    temperature range is scientifically required. ``freeze=("b",)`` freezes the
+    whole module (both parameters); ``freeze=("T",)`` has no effect here.
+    ``ref_mass_amu`` defaults (in the factory) to the lightest ion in the
+    absorber, so ``b_ref`` reads as "the b of the widest line" and its bounds
+    take ordinary ``b`` values.
+    """
+
+    b_ref_raw: jax.Array
+    b_ref_lo: float = eqx.field(static=True)
+    b_ref_hi: float = eqx.field(static=True)
+    f_turb_raw: jax.Array
+    ref_mass_amu: float = eqx.field(static=True)
+
+    def b_per_line(self, line_mass_amu: jax.Array, line_ion_idx: jax.Array) -> jax.Array:
+        b_ref = bounded(self.b_ref_raw, self.b_ref_lo, self.b_ref_hi)
+        f = bounded(self.f_turb_raw, 0.0, 1.0)
+        return b_ref * jnp.sqrt(f + (1.0 - f) * self.ref_mass_amu / line_mass_amu)
+
+    def param_specs(self, *, prefix, frozen, distinct_ions, select_broadening,
+                    include_frozen=False):
+        specs = []
+        if include_frozen or "b" not in frozen:
+            specs.append(ParamSpec(
+                f"{prefix}_b_ref", float(self.b_ref_raw),
+                float(self.b_ref_lo), float(self.b_ref_hi),
+                uses_log=False, kind="absorber", logical_kind="b", freeze_key="b",
+                select=lambda p: select_broadening(p).b_ref_raw))
+            specs.append(ParamSpec(
+                f"{prefix}_f_turb", float(self.f_turb_raw), 0.0, 1.0,
+                uses_log=False, kind="absorber", logical_kind="fturb", freeze_key="b",
+                select=lambda p: select_broadening(p).f_turb_raw))
         return specs
 
 
