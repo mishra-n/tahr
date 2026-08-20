@@ -37,6 +37,7 @@ def mcmc_fit(pipeline, spectrum, windows, *,
              n_walkers=None, n_steps=2000, burn=500, seed=0,
              init_from_pipeline=True, init_jitter=0.3, moves="de",
              sample_continuum_loc=False,
+             marginalize_continuum=False, continuum_prior=None, continuum_draws=200,
              main_absorber_indices=(0,),
              filter_fn=None, progress=True, store_log_prob=False,
              n_processes=None) -> MCMCResult:
@@ -65,19 +66,31 @@ def mcmc_fit(pipeline, spectrum, windows, *,
     single-threaded JAX workers (``tahr.mcmc._pool``) for per-core
     data-parallelism. ``None`` or ``1`` keeps the original
     ``jit(vmap(log_posterior))`` single-device backend unchanged.
+
+    ``marginalize_continuum=True`` (opt-in) integrates the continuum knot
+    COEFFICIENTS out of the posterior exactly under a Gaussian prior
+    (``continuum_prior``, a :class:`tahr.ContinuumPrior`) — they leave the
+    sampled space entirely (see ``tahr.linear_marginal``). ``continuum_draws``
+    exact conditional-posterior draws of the coefficients are attached as
+    ``MCMCResult.continuum_samples`` for plots/summaries. NOTE this replaces the
+    old sigmoid-box coefficient prior with the Gaussian — a real prior change,
+    which is why it is opt-in.
     """
     if isinstance(ordering, str):
         if ordering != "auto":
             raise ValueError(f"ordering must be 'auto', None, or a list of specs; got {ordering!r}")
         ordering = _auto_velocity_ordering(pipeline)
     problem = build_problem(pipeline, spectrum, windows, priors=priors, ordering=ordering,
-                            sample_continuum_loc=sample_continuum_loc, filter_fn=filter_fn)
+                            sample_continuum_loc=sample_continuum_loc, filter_fn=filter_fn,
+                            marginalize_continuum=marginalize_continuum,
+                            continuum_prior=continuum_prior)
     pool_inputs = None
     if n_processes and int(n_processes) > 1:
         from ._pool import make_build_inputs
         pool_inputs = make_build_inputs(
             pipeline, spectrum, windows, priors=priors, ordering=ordering,
-            sample_continuum_loc=sample_continuum_loc, filter_fn=filter_fn)
+            sample_continuum_loc=sample_continuum_loc, filter_fn=filter_fn,
+            marginalize_continuum=marginalize_continuum, continuum_prior=continuum_prior)
     n = problem.n_params
     names = problem.param_names
     nw = int(n_walkers) if n_walkers else default_n_walkers(n)
@@ -109,6 +122,23 @@ def mcmc_fit(pipeline, spectrum, windows, *,
         samples_physical, accept_prob=out.accept_fraction, num_warmup=burn,
         prior_spec=problem.prior_spec, ordering_notes=problem.ordering_notes)
 
+    # Marginalized continuum: exact conditional-posterior draws c | data, θ over a
+    # thinned subset of the chain (each draw costs one forward evaluation).
+    continuum_samples = None
+    marg = problem.extras.get("marginal")
+    if marg is not None and continuum_draws:
+        rng = np.random.default_rng(int(seed) + 20_260_820)
+        total = flat_x.shape[0]
+        take = int(min(int(continuum_draws), total))
+        pick = rng.choice(total, size=take, replace=False)
+        n_c = len(marg["mu"])
+        z = rng.standard_normal((take, n_c))
+        draws = np.empty((take, n_c), dtype=np.float64)
+        for i in range(take):
+            draws[i] = np.asarray(
+                marg["draw_c_from_x"](jnp.asarray(flat_x[pick[i]]), jnp.asarray(z[i])))
+        continuum_samples = {name: draws[:, k] for k, name in enumerate(marg["coef_names"])}
+
     phys_bounds = tuple(
         (float(10.0 ** problem.lo_axis[i]) if problem.axis_log[i] else float(problem.lo_axis[i]),
          float(10.0 ** problem.hi_axis[i]) if problem.axis_log[i] else float(problem.hi_axis[i]))
@@ -125,4 +155,5 @@ def mcmc_fit(pipeline, spectrum, windows, *,
         sampler_name=out.name, n_walkers=nw, n_steps=n_steps, burn=burn,
         n_eval=out.n_eval, wall_s=out.wall_s, ordered_groups=problem.ordered_groups,
         log_prob=out.log_prob,
+        continuum_samples=continuum_samples,
     )

@@ -57,8 +57,12 @@ class SamplingProblem:
 
 
 def build_problem(pipeline, spectrum, windows, *, priors=None, ordering=None,
-                  sample_continuum_loc=False, filter_fn=None) -> SamplingProblem:
-    registry = build_registry(pipeline, sample_continuum_loc=sample_continuum_loc)
+                  sample_continuum_loc=False, filter_fn=None,
+                  marginalize_continuum=False, continuum_prior=None) -> SamplingProblem:
+    if marginalize_continuum and pipeline.continuum is None:
+        raise ValueError("marginalize_continuum=True requires a pipeline with a continuum")
+    registry = build_registry(pipeline, sample_continuum_loc=sample_continuum_loc,
+                              exclude_continuum_coef=marginalize_continuum)
     if registry.n_sampled == 0:
         raise ValueError("build_problem: no free parameters to sample.")
     resolved = (priors or PriorSpec()).resolve(registry)
@@ -123,21 +127,87 @@ def build_problem(pipeline, spectrum, windows, *, priors=None, ordering=None,
         raws_full = init_full_j.at[sampled_idx_j].set(sampled_raws)
         return eqx.combine(_unflatten_trainable(raws_full, trainable_template), static)
 
-    def forward_from_x(x_sampled):
-        # Public forward model over the FULL spectrum grid (for plotting/diagnostics).
-        m = _build_model(x_sampled)
-        return m._call_chunked(wave_jax) if use_chunked else m(wave_jax)
+    marginal_extras = None
+    if not marginalize_continuum:
+        def forward_from_x(x_sampled):
+            # Public forward model over the FULL spectrum grid (for plotting/diagnostics).
+            m = _build_model(x_sampled)
+            return m._call_chunked(wave_jax) if use_chunked else m(wave_jax)
 
-    @jax.jit
-    def log_likelihood_from_x(x_sampled):
-        m = _build_model(x_sampled)
-        if window_eval:
-            model = m(wave_eval)  # Voigt evaluated only at in-window pixels
-            ll = -0.5 * ((model - flux_eval) / sigma_eval) ** 2 - jnp.log(sigma_eval) - _HALF_LN_2PI
-            return jnp.sum(ll)
-        model = m._call_chunked(wave_jax) if use_chunked else m(wave_jax)
-        ll = -0.5 * ((model - flux_jax) / sigma_jax) ** 2 - jnp.log(sigma_jax) - _HALF_LN_2PI
-        return jnp.sum(jnp.where(mask_jax, ll, 0.0))
+        @jax.jit
+        def log_likelihood_from_x(x_sampled):
+            m = _build_model(x_sampled)
+            if window_eval:
+                model = m(wave_eval)  # Voigt evaluated only at in-window pixels
+                ll = -0.5 * ((model - flux_eval) / sigma_eval) ** 2 - jnp.log(sigma_eval) - _HALF_LN_2PI
+                return jnp.sum(ll)
+            model = m._call_chunked(wave_jax) if use_chunked else m(wave_jax)
+            ll = -0.5 * ((model - flux_jax) / sigma_jax) ** 2 - jnp.log(sigma_jax) - _HALF_LN_2PI
+            return jnp.sum(jnp.where(mask_jax, ll, 0.0))
+    else:
+        # --- exact continuum-coefficient marginalization (see tahr.linear_marginal) ---
+        from ..linear_marginal import (
+            ContinuumPrior, continuum_prior_arrays, draw_conditional_c,
+            marginal_loglike, model_affine_parts,
+        )
+
+        mu_np, sigma_c_np, coef_names = continuum_prior_arrays(
+            pipeline.continuum, continuum_prior or ContinuumPrior())
+        mu_j, sigma_c_j = jnp.asarray(mu_np), jnp.asarray(sigma_c_np)
+        sel_np = np.flatnonzero(mask_np)
+        sel_j = jnp.asarray(sel_np)
+        flux_S = jnp.asarray(np.asarray(spectrum.flux, np.float64)[sel_np])
+        inv_var_S = jnp.asarray(1.0 / sigma_clean[sel_np] ** 2)
+        n_wave = int(len(spectrum.wave_aa))
+        chunk_idx_j = jnp.asarray(pipeline.lsf.chunk_indices_flat) if use_chunked else None
+        # LSF affine constant: LSF(0) — θ-independent (pad-fill contribution only).
+        lsf_base = jnp.asarray(pipeline.lsf(jnp.zeros(n_wave, dtype=jnp.float64)))
+
+        def _marginal_parts_full(m):
+            return model_affine_parts(m, wave_jax, chunk_idx=chunk_idx_j,
+                                      lsf_base=lsf_base)
+
+        def _masked_parts(x_sampled):
+            m = _build_model(x_sampled)
+            m0_full, M_rows = _marginal_parts_full(m)
+            return m0_full[sel_j], M_rows[:, sel_j].T    # (m,), (m, n_c)
+
+        @jax.jit
+        def log_likelihood_from_x(x_sampled):
+            m0_S, M_S = _masked_parts(x_sampled)
+            ll, _, _ = marginal_loglike(flux_S - m0_S, M_S, inv_var_S, mu_j, sigma_c_j)
+            return ll
+
+        @jax.jit
+        def conditional_c_from_x(x_sampled):
+            """(ĉ, chol_L) of the exact conditional posterior c | data, θ."""
+            m0_S, M_S = _masked_parts(x_sampled)
+            _, chat, L = marginal_loglike(flux_S - m0_S, M_S, inv_var_S, mu_j, sigma_c_j)
+            return chat, L
+
+        def draw_c_from_x(x_sampled, z_normal):
+            chat, L = conditional_c_from_x(x_sampled)
+            return draw_conditional_c(chat, L, z_normal)
+
+        def forward_from_x(x_sampled):
+            # Full-grid model with the conditional-MEAN continuum coefficients
+            # plugged in (the natural point model for plotting in marginal mode).
+            m = _build_model(x_sampled)
+            m0_full, M_rows = _marginal_parts_full(m)
+            _, chat, _ = marginal_loglike(
+                flux_S - m0_full[sel_j], M_rows[:, sel_j].T, inv_var_S, mu_j, sigma_c_j)
+            return m0_full + M_rows.T @ chat
+
+        marginal_extras = {
+            "coef_names": coef_names,
+            "mu": mu_np,
+            "sigma_c": sigma_c_np,
+            "conditional_c_from_x": conditional_c_from_x,
+            "draw_c_from_x": draw_c_from_x,
+            # (m0_S, M_S) on the masked pixels: model(θ, c)_S = m0_S + M_S @ c.
+            # Used by tests (joint-vs-marginal agreement) and backend parity.
+            "masked_parts_from_x": jax.jit(_masked_parts),
+        }
 
     def y_to_x_full(y):
         x = y_to_x(y, lo_axis_j, hi_axis_j)
@@ -182,5 +252,6 @@ def build_problem(pipeline, spectrum, windows, *, priors=None, ordering=None,
         forward_from_x=forward_from_x, log_likelihood_from_x=log_likelihood_from_x,
         log_posterior_from_y=log_posterior_from_y, y_to_x_full=y_to_x_full,
         init_pipeline=pipeline,
-        extras={"pipe_lo": pipe_lo, "pipe_hi": pipe_hi, "sampled_idx": sampled_idx},
+        extras={"pipe_lo": pipe_lo, "pipe_hi": pipe_hi, "sampled_idx": sampled_idx,
+                "marginal": marginal_extras},
     )

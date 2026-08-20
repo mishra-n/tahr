@@ -137,10 +137,11 @@ def _worker_init(build_inputs, cpu_queue) -> None:
     from .problem import build_problem
 
     (pipeline, spectrum, windows, priors, ordering,
-     sample_continuum_loc, filter_fn) = build_inputs
+     sample_continuum_loc, filter_fn, marginalize_continuum, continuum_prior) = build_inputs
     problem = build_problem(
         pipeline, spectrum, windows, priors=priors, ordering=ordering,
-        sample_continuum_loc=sample_continuum_loc, filter_fn=filter_fn)
+        sample_continuum_loc=sample_continuum_loc, filter_fn=filter_fn,
+        marginalize_continuum=marginalize_continuum, continuum_prior=continuum_prior)
 
     batched = jax.jit(jax.vmap(problem.log_posterior_from_y))
 
@@ -223,7 +224,8 @@ class PoolBatchedLogProb:
 
 
 def make_build_inputs(pipeline, spectrum, windows, *, priors=None, ordering=None,
-                      sample_continuum_loc=False, filter_fn=None):
+                      sample_continuum_loc=False, filter_fn=None,
+                      marginalize_continuum=False, continuum_prior=None):
     """Bundle the (picklable) ``build_problem`` arguments for the worker init."""
     return (pipeline, spectrum, windows, priors, ordering,
-            sample_continuum_loc, filter_fn)
+            sample_continuum_loc, filter_fn, marginalize_continuum, continuum_prior)

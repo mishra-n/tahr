@@ -55,6 +55,7 @@ from .continuum import (
     piece_from_spectrum,
 )
 from .fit import FitResult, least_squares_fit, physical_summary
+from .linear_marginal import ContinuumPrior
 from .io import save_fit_result, save_mcmc_result
 from .lsf import (
     IdentityLSF,
@@ -129,6 +130,7 @@ __all__ = [
     "AbsorptionPipeline",
     "least_squares_fit",
     "FitResult",
+    "ContinuumPrior",
     "physical_summary",
     "save_fit_result",
     "save_mcmc_result",

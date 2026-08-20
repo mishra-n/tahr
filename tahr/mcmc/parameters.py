@@ -103,16 +103,24 @@ class ParamRegistry:
         return _absorber_index(name)
 
 
-def build_registry(pipeline: AbsorptionPipeline, *, sample_continuum_loc: bool = False) -> ParamRegistry:
+def build_registry(pipeline: AbsorptionPipeline, *, sample_continuum_loc: bool = False,
+                   exclude_continuum_coef: bool = False) -> ParamRegistry:
     """Build a ParamRegistry from a pipeline. Continuum knot LOCATIONS are
     excluded from sampling unless ``sample_continuum_loc=True`` (they use a
-    non-invertible monotone transform; sampling them is discouraged)."""
+    non-invertible monotone transform; sampling them is discouraged).
+    ``exclude_continuum_coef=True`` additionally excludes the knot COEFFICIENTS —
+    used when they are analytically marginalized (``marginalize_continuum``)."""
     specs = walk_param_specs(pipeline)
     entries = tuple(
         ParamEntry(s.name, s.lo, s.hi, s.uses_log, s.kind, s.logical_kind) for s in specs
     )
-    sampled = tuple(
-        i for i, e in enumerate(entries)
-        if e.kind != "continuum_loc" or sample_continuum_loc
-    )
+
+    def _keep(e: ParamEntry) -> bool:
+        if e.kind == "continuum_loc" and not sample_continuum_loc:
+            return False
+        if e.kind == "continuum_coef" and exclude_continuum_coef:
+            return False
+        return True
+
+    sampled = tuple(i for i, e in enumerate(entries) if _keep(e))
     return ParamRegistry(entries=entries, sampled=sampled)
