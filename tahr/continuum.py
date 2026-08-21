@@ -237,14 +237,23 @@ class ContinuumPiece(eqx.Module):
         hi = lam_c * (1.0 + self.velocity_domain_kms[1] / C_KMS)
         return lo, hi
 
-    def __call__(self, wavelengths_aa: jax.Array) -> jax.Array:
-        """Return the continuum deviation: ``spline(λ) - 1`` inside the domain, 0 outside.
+    def value_and_window(self, wavelengths_aa: jax.Array):
+        """Return ``(spline(λ), in_window)`` — the ABSOLUTE continuum value and the
+        domain mask, without ever forming ``spline - 1``.
 
-        Implementation note: wavelengths are clipped to ``[knot_locs[0], knot_locs[-1]]``
-        before evaluating the spline so out-of-window queries don't drive extrapolation;
-        the ``in_window`` mask then zeros out the deviation contribution outside the
-        piece's actual observed-frame domain. Both ``jnp.clip`` and the cubic spline
-        are grad-safe.
+        This is the numerically safe accessor and the one
+        :class:`ContinuumMosaic` composes with. Forming a deviation about 1.0
+        destroys the value for continua that are not ≈1: with raw (flux-density)
+        data a spline value of ~1.5e-15 becomes ``1.0 + (1.5e-15 - 1.0)``, which
+        rounds to a multiple of the spacing of doubles near 1.0 (1.11e-16) — a
+        ~7% quantization, and enough to flatten a whole piece since a raw
+        continuum can vary by less than one such step across its domain.
+
+        Implementation note: wavelengths are clipped to ``[knot_locs[0],
+        knot_locs[-1]]`` before evaluating the spline so out-of-window queries
+        don't drive extrapolation; ``in_window`` marks the piece's actual
+        observed-frame domain. Both ``jnp.clip`` and the cubic spline are
+        grad-safe.
         """
         lo, hi = self._domain_aa()
         knot_locs = monotone_increasing(
@@ -254,6 +263,15 @@ class ContinuumPiece(eqx.Module):
         safe_wave = jnp.clip(wavelengths_aa, knot_locs[0], knot_locs[-1])
         vals = _cubic_spline_eval(safe_wave, knot_locs, knot_vals, bc_type=self.bc_type)
         in_window = (wavelengths_aa >= lo) & (wavelengths_aa <= hi)
+        return vals, in_window
+
+    def __call__(self, wavelengths_aa: jax.Array) -> jax.Array:
+        """Return the continuum deviation: ``spline(λ) - 1`` inside the domain, 0 outside.
+
+        Kept for backward compatibility. Prefer :meth:`value_and_window`: this
+        deviation form is lossy whenever the continuum is not ≈1 (see there).
+        """
+        vals, in_window = self.value_and_window(wavelengths_aa)
         return jnp.where(in_window, vals - 1.0, 0.0)
 
     def param_specs(self, *, prefix, select_piece):
@@ -295,10 +313,27 @@ class ContinuumMosaic(eqx.Module):
         _check_piece_overlap(self.pieces)
 
     def __call__(self, wavelengths_aa: jax.Array) -> jax.Array:
-        out = jnp.ones_like(wavelengths_aa)
+        """``1 + Σ_p (spline_p - 1)·1_dom_p``, evaluated WITHOUT forming any
+        deviation about 1.0.
+
+        Algebraically regrouped as ``(1 - Σ_p 1_dom_p) + Σ_p spline_p·1_dom_p``:
+        the baseline counter and the spline values are accumulated separately,
+        so a pixel covered by exactly one piece returns that piece's spline
+        value bit-for-bit instead of a copy quantized to the spacing of doubles
+        near 1.0. Identical semantics to the deviation sum (overlapping pieces
+        still add), but exact for raw flux-density continua ~1e-15, where the
+        old form lost ~15 significant digits. This is the same regrouping
+        :func:`tahr.linear_marginal.continuum_affine_parts` uses, so the direct
+        forward model and the marginalized design matrix now agree exactly.
+        """
+        baseline = jnp.ones_like(wavelengths_aa)
+        accum = jnp.zeros_like(wavelengths_aa)
         for piece in self.pieces:
-            out = out + piece(wavelengths_aa)
-        return out
+            vals, in_window = piece.value_and_window(wavelengths_aa)
+            mask = in_window.astype(wavelengths_aa.dtype)
+            baseline = baseline - mask
+            accum = accum + jnp.where(in_window, vals, 0.0)
+        return baseline + accum
 
     def param_specs(self, *, select_mosaic):
         """Concatenate each piece's param specs in piece order. See :mod:`tahr._params`."""

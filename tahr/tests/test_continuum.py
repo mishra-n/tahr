@@ -569,3 +569,72 @@ def test_mosaic_from_windows_local_fit_recovers_continuum_with_lsf():
     tl = c * (1.0 + 150.0 / C_KMS)
     i = int(np.argmin(np.abs(wave - tl)))
     assert abs(model[i] - flux[i]) < 0.03 * level[i]
+
+
+def _raw_flux_piece(level, wave, n_interior=3):
+    """A piece whose knots sit at ``level`` (flux-density scale, not ~1)."""
+    spec = Spectrum.from_arrays(wave, np.full_like(wave, level),
+                                np.full_like(wave, 0.02 * level))
+    return piece_from_spectrum(
+        spec, rest_wavelength_aa=float(np.mean(wave)), z=0.0,
+        velocity_domain_kms=(-400.0, 400.0), n_interior_knots=n_interior,
+        coef_bounds=(0.7 * level, 1.3 * level), init="local_median")
+
+
+@pytest.mark.parametrize("level", [1.0, 1e-3, 1.5e-15])
+def test_mosaic_equals_piece_spline_at_any_flux_scale(level):
+    """A pixel covered by exactly one piece must return that piece's spline value.
+
+    Regression: the mosaic used to compute ``1 + Σ (spline - 1)``. For raw
+    flux-density data (~1e-15) the intermediate lands next to 1.0, where doubles
+    are spaced 1.11e-16, so the result was quantized to ~7% of its own value —
+    and since a real continuum can vary by less than one such step across a
+    piece, the continuum came out FLAT and could not fit any slope.
+    """
+    wave = np.linspace(1530.0, 1545.0, 400)
+    piece = _raw_flux_piece(level, wave)
+    mosaic = ContinuumMosaic(pieces=(piece,))
+    wj = jnp.asarray(wave)
+    vals, in_window = piece.value_and_window(wj)
+    inw = np.asarray(in_window)
+    assert inw.sum() > 20                             # the domain covers real pixels
+    got = np.asarray(mosaic(wj))
+    np.testing.assert_allclose(got[inw], np.asarray(vals)[inw], rtol=1e-15, atol=0.0)
+    np.testing.assert_allclose(got[~inw], 1.0, rtol=0.0, atol=0.0)   # baseline outside
+
+
+def test_mosaic_matches_affine_decomposition_at_raw_flux_scale():
+    """The direct forward model must equal the marginalization's design matrix.
+
+    ``continuum_affine_parts`` builds ``c0 + B @ v``; the mosaic must agree
+    exactly, or the marginalized fit optimizes a different model than the one
+    that gets plotted (which is precisely how the quantization bug surfaced).
+    """
+    from tahr.linear_marginal import continuum_affine_parts
+
+    level = 1.5e-15
+    wave = np.linspace(1528.0, 1548.0, 600)
+    mosaic = ContinuumMosaic(pieces=(_raw_flux_piece(level, wave),))
+    wj = jnp.asarray(wave)
+    c0, B = continuum_affine_parts(mosaic, wj)
+    v = np.asarray(bounded(mosaic.pieces[0].knot_coef_raw,
+                           float(mosaic.pieces[0].coef_bounds[0]),
+                           float(mosaic.pieces[0].coef_bounds[1])))
+    affine = np.asarray(c0) + np.asarray(B) @ v
+    direct = np.asarray(mosaic(wj))
+    np.testing.assert_allclose(direct, affine, rtol=1e-13, atol=0.0)
+
+
+def test_mosaic_overlapping_pieces_still_sum_deviations():
+    """Regrouping must not change semantics where two pieces overlap."""
+    wave = np.linspace(1530.0, 1540.0, 300)
+    spec = _make_spectrum(1530.0, 1540.0, 300)
+    p1 = piece_from_spectrum(spec, rest_wavelength_aa=1534.0, z=0.0,
+                             velocity_domain_kms=(-400.0, 400.0), n_interior_knots=2)
+    p2 = piece_from_spectrum(spec, rest_wavelength_aa=1536.0, z=0.0,
+                             velocity_domain_kms=(-400.0, 400.0), n_interior_knots=2)
+    with pytest.warns(UserWarning):
+        mosaic = ContinuumMosaic(pieces=(p1, p2))
+    wj = jnp.asarray(wave)
+    expected = 1.0 + np.asarray(p1(wj)) + np.asarray(p2(wj))   # deviation-sum form
+    np.testing.assert_allclose(np.asarray(mosaic(wj)), expected, rtol=1e-12, atol=1e-15)
