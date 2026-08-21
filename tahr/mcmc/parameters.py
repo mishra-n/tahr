@@ -8,9 +8,16 @@ the prior and ordering machinery.
 Parameter name conventions (flat order):
   absorber_{i}_N_{ion}, absorber_{i}_v, absorber_{i}_T, absorber_{i}_T_group{k},
   absorber_{i}_b_other, absorber_{i}_b_{ion},
-  continuum_{pi}_loc_raw{k}, continuum_{pi}_coef{k}
+  continuum_{pi}_loc{k}, continuum_{pi}_coef{k}
 kinds: "absorber" | "continuum_loc" | "continuum_coef".
 ``uses_log=True`` for column densities (N) and temperatures (T).
+
+Continuum knot LOCATIONS are sampled by default on the PHYSICAL wavelength
+axis: each piece's locations form an ordered group over the piece domain
+(exact stick-breaking transform + Jacobian, same machinery as VelocityOrder),
+and the joint softplus-cumsum map to the pipeline's ``knot_loc_raw`` is
+inverted in closed form per evaluation. ``sample_continuum_loc=False`` holds
+them at their fitted values instead.
 """
 
 from __future__ import annotations
@@ -34,6 +41,15 @@ def _walk_param_entries(pipeline: AbsorptionPipeline):
     return [
         (s.name, (s.lo, s.hi), s.uses_log, s.kind) for s in walk_param_specs(pipeline)
     ]
+
+
+@dataclass(frozen=True)
+class LocGroup:
+    """One continuum piece's knot-location entries (full-flat indices) + domain."""
+
+    entry_indices: tuple[int, ...]
+    lo: float
+    hi: float
 
 
 @dataclass(frozen=True)
@@ -67,6 +83,7 @@ class ParamRegistry:
 
     entries: tuple[ParamEntry, ...]
     sampled: tuple[int, ...]
+    loc_groups: tuple = ()          # LocGroup per continuum piece (full-flat idx)
 
     @property
     def names(self) -> tuple[str, ...]:
@@ -103,16 +120,37 @@ class ParamRegistry:
         return _absorber_index(name)
 
 
-def build_registry(pipeline: AbsorptionPipeline, *, sample_continuum_loc: bool = False) -> ParamRegistry:
-    """Build a ParamRegistry from a pipeline. Continuum knot LOCATIONS are
-    excluded from sampling unless ``sample_continuum_loc=True`` (they use a
-    non-invertible monotone transform; sampling them is discouraged)."""
+def build_registry(pipeline: AbsorptionPipeline, *, sample_continuum_loc: bool = True,
+                   exclude_continuum_coef: bool = False) -> ParamRegistry:
+    """Build a ParamRegistry from a pipeline.
+
+    Continuum knot LOCATIONS are sampled by default on the physical wavelength
+    axis (each piece an ordered group over its domain — see the module
+    docstring); pass ``sample_continuum_loc=False`` to hold them at their
+    fitted values. ``exclude_continuum_coef=True`` excludes the knot
+    COEFFICIENTS — used when they are analytically marginalized
+    (``marginalize_continuum``)."""
     specs = walk_param_specs(pipeline)
     entries = tuple(
         ParamEntry(s.name, s.lo, s.hi, s.uses_log, s.kind, s.logical_kind) for s in specs
     )
-    sampled = tuple(
-        i for i, e in enumerate(entries)
-        if e.kind != "continuum_loc" or sample_continuum_loc
+
+    def _keep(e: ParamEntry) -> bool:
+        if e.kind == "continuum_loc" and not sample_continuum_loc:
+            return False
+        if e.kind == "continuum_coef" and exclude_continuum_coef:
+            return False
+        return True
+
+    sampled = tuple(i for i, e in enumerate(entries) if _keep(e))
+
+    by_piece: dict[int, list[int]] = {}
+    for i, e in enumerate(entries):
+        if e.kind == "continuum_loc":
+            by_piece.setdefault(int(e.name.split("_")[1]), []).append(i)
+    loc_groups = tuple(
+        LocGroup(entry_indices=tuple(idxs),
+                 lo=entries[idxs[0]].lo, hi=entries[idxs[0]].hi)
+        for _pi, idxs in sorted(by_piece.items())
     )
-    return ParamRegistry(entries=entries, sampled=sampled)
+    return ParamRegistry(entries=entries, sampled=sampled, loc_groups=loc_groups)

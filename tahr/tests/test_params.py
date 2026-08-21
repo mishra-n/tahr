@@ -137,7 +137,7 @@ def test_multi_absorber_then_continuum_order():
     assert names[9:] == cont_names and cont_names  # continuum comes last, non-empty
     # within a piece, all knot-location entries precede the coefficient entries
     first_coef = next(i for i, n in enumerate(cont_names) if "coef" in n)
-    assert all("loc_raw" in n for n in cont_names[:first_coef])
+    assert all("_loc" in n for n in cont_names[:first_coef])
     assert all("coef" in n for n in cont_names[first_coef:])
 
     assert len(names) == _trainable_flat_size(p)

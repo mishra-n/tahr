@@ -156,6 +156,7 @@ def plot_ion_panels(
     *,
     main_absorber_indices: Sequence[int] = (0,),
     show_components: bool = False,
+    normalize: bool | None = None,
     vrange_kms: float = 300.0,
     cols: int = 3,
     width_per_col: float = 3.6,
@@ -177,12 +178,22 @@ def plot_ion_panels(
         The fitted pipeline. ``pipeline(spectrum.wave_aa)`` is evaluated once
         on the host to draw the model on every panel.
     spectrum : Spectrum
-        Continuum-normalized observed spectrum with σ.
+        The observed spectrum with σ — already normalized, or raw with the
+        continuum carried by ``pipeline`` (see ``normalize``).
     windows : LineWindowSet
         The fit windows. One panel per :class:`LineWindow`.
     main_absorber_indices : sequence of int, default ``(0,)``
         Indices into ``pipeline.absorbers`` whose lines are treated as "main".
         Every other line is a contaminant.
+    normalize : bool, optional
+        Divide data, σ, and every model curve by the **continuum-only model**
+        ``LSF(continuum)`` (the pipeline with no absorbers), so all panels read
+        as normalized flux on the shared 0-1.4 axis. Default (``None``) turns
+        this on whenever ``pipeline.continuum`` is not None — required for a
+        joint fit whose raw arms carry their absolute flux scale (MIKE flux is
+        ~1e-15 in flux-density units and would otherwise plot as a flat line at
+        zero), and harmless for already-normalized data, where the continuum is
+        ≈1. Pass ``False`` to plot the raw values.
     show_components : bool, default False
         If True, overplot each main absorber's *individual* model contribution
         — ``LSF(exp(-τ_i) · continuum)`` — as a thin coloured line on every
@@ -234,6 +245,25 @@ def plot_ion_panels(
             component_specs.append(
                 (f"abs {idx}  v={v_i:+.0f}", color, _evaluate_model(solo, wave))
             )
+
+    # Display normalization. The continuum-only model — the pipeline with no
+    # absorbers, i.e. LSF(continuum) — is exactly "what the model predicts with
+    # no absorption", so dividing by it yields the true normalized profile with
+    # the LSF's effect on the continuum included. Without this, a joint fit that
+    # keeps an arm in its native flux units (MIKE: ~1e-15) draws that arm as a
+    # flat line at zero on the normalized axis.
+    if normalize is None:
+        normalize = pipeline.continuum is not None
+    if normalize and pipeline.continuum is not None:
+        cont_only = AbsorptionPipeline(
+            absorbers=(), continuum=pipeline.continuum, lsf=pipeline.lsf
+        )
+        denom = _evaluate_model(cont_only, wave)
+        denom = np.where(np.isfinite(denom) & (np.abs(denom) > 0.0), denom, np.nan)
+        flux = flux / denom
+        sigma = sigma / denom
+        model = model / denom
+        component_specs = [(lbl, col, m / denom) for lbl, col, m in component_specs]
 
     # Layout: top section, divider, bottom section.
     n_main = len(main_panels)

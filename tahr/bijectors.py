@@ -16,6 +16,7 @@ __all__ = [
     "log_bounded",
     "log_bounded_inv",
     "monotone_increasing",
+    "monotone_increasing_inv",
 ]
 
 
@@ -95,6 +96,34 @@ def _softplus(x: jax.Array) -> jax.Array:
 def _softplus_inv(y: jax.Array) -> jax.Array:
     y = jnp.asarray(y)
     return jnp.where(y > 20.0, y, jnp.log(jnp.expm1(jnp.clip(y, 1e-12, None))))
+
+
+def monotone_increasing_inv(
+    positions: jax.Array,
+    lo: float,
+    hi: float,
+) -> jax.Array:
+    """Exact inverse of :func:`monotone_increasing` (interior positions → raw).
+
+    Closed form from the fixed unit tail gap: with normalized fractions
+    ``f_i = (p_i − lo)/(hi − lo)`` (``f_0 = 0``), the total is
+    ``T = 1/(1 − f_n)`` and each softplus'd gap is
+    ``g_i = (f_i − f_{i−1})·T``, so ``raw_i = softplus⁻¹(g_i − 1e-6)``.
+
+    Gaps are clipped at the forward map's ``1e-6`` epsilon before inversion
+    (mirroring :func:`bounded_inv`'s clipping), so near-degenerate input
+    spacings stay finite; everywhere else the round trip is exact to float
+    precision. Used by the MCMC layer to convert sampled PHYSICAL knot
+    positions (an ordered group on the piece domain) into the pipeline's
+    internal ``knot_loc_raw``.
+    """
+    p = jnp.asarray(positions)
+    f = (p - lo) / (hi - lo)
+    f = jnp.clip(f, 1e-12, 1.0 - 1e-9)
+    prev = jnp.concatenate([jnp.zeros((1,), dtype=f.dtype), f[:-1]])
+    total = 1.0 / (1.0 - f[-1])
+    gaps = (f - prev) * total
+    return _softplus_inv(jnp.clip(gaps - 1e-6, 1e-12, None))
 
 
 def monotone_increasing(

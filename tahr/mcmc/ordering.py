@@ -73,9 +73,21 @@ def ordered_y_to_x_group(yg, lo, hi):
 def ordered_logjac_group(yg, lo, hi):
     z = jax.scipy.special.expit(yg)
 
+    # Floor each log argument at a tiny positive value. The cumulative ordered map
+    # can drive ``prev`` to within rounding of ``hi`` (so ``hi - prev`` underflows
+    # to 0 or a tiny negative), and ``expit`` saturates ``z`` to exactly 0/1 for
+    # extreme proposals; un-floored ``jnp.log`` then returns NaN, which emcee
+    # rejects with "Probability function returned NaN" rather than rejecting the
+    # *sample*. Flooring turns those degenerate proposals into a finite, very
+    # negative log-Jacobian (-> rejected), and is a no-op for all in-range inputs.
+    _TINY = 1e-300
+
     def step(prev, zj):
         xj = prev + (hi - prev) * zj
-        return xj, jnp.log(hi - prev) + jnp.log(zj) + jnp.log1p(-zj)
+        lj = (jnp.log(jnp.maximum(hi - prev, _TINY))
+              + jnp.log(jnp.maximum(zj, _TINY))
+              + jnp.log(jnp.maximum(1.0 - zj, _TINY)))
+        return xj, lj
 
     _, ljs = jax.lax.scan(step, lo, z)
     return jnp.sum(ljs)
@@ -89,7 +101,13 @@ def ordered_x_to_y_group(xg, lo, hi):
 
 def plain_logjac_idx(yg, lo, hi):
     sig = jax.scipy.special.expit(yg)
-    return jnp.sum(jnp.log(hi - lo) + jnp.log(sig) + jnp.log1p(-sig))
+    # Same flooring rationale as ordered_logjac_group: a saturated sigmoid makes
+    # log(sig)/log1p(-sig) overflow to -inf (fine) but combined arithmetic can
+    # yield NaN; floor to keep this finite and very negative for extreme y.
+    _TINY = 1e-300
+    return jnp.sum(jnp.log(hi - lo)
+                   + jnp.log(jnp.maximum(sig, _TINY))
+                   + jnp.log(jnp.maximum(1.0 - sig, _TINY)))
 
 
 # --- resolution ----------------------------------------------------------------

@@ -44,6 +44,9 @@ from .broadening import (
     GroupedThermalBroadening,
     PerIonTotalBroadening,
     ThermalBroadening,
+    TurbFractionBroadening,
+    turbfrac_to_b_turb,
+    turbfrac_to_T,
 )
 from .continuum import (
     ContinuumMosaic,
@@ -52,6 +55,7 @@ from .continuum import (
     piece_from_spectrum,
 )
 from .fit import FitResult, least_squares_fit, physical_summary
+from .linear_marginal import ContinuumPrior
 from .io import save_fit_result, save_mcmc_result
 from .lsf import (
     IdentityLSF,
@@ -64,12 +68,14 @@ from .lsf import (
 )
 from .mcmc import (
     ColumnOrder,
+    ConvergenceConfig,
     GenericOrder,
     MCMCResult,
     ParamPrior,
     PriorSpec,
     VelocityOrder,
     mcmc_fit,
+    nested_fit,
     physical_samples_summary,
 )
 from .pipeline import AbsorptionPipeline
@@ -97,8 +103,11 @@ __all__ = [
     "Broadening",
     "ThermalBroadening",
     "GroupedThermalBroadening",
+    "TurbFractionBroadening",
     "PerIonTotalBroadening",
     "FrozenBroadening",
+    "turbfrac_to_T",
+    "turbfrac_to_b_turb",
     "VoigtAbsorber",
     "build_voigt_absorber",
     "build_absorber_components",
@@ -123,6 +132,7 @@ __all__ = [
     "AbsorptionPipeline",
     "least_squares_fit",
     "FitResult",
+    "ContinuumPrior",
     "physical_summary",
     "save_fit_result",
     "save_mcmc_result",
@@ -132,7 +142,9 @@ __all__ = [
     "plot_nuts_diagnostics",
     "plot_mcmc_diagnostics",
     "mcmc_fit",
+    "nested_fit",
     "MCMCResult",
+    "ConvergenceConfig",
     "physical_samples_summary",
     "PriorSpec",
     "ParamPrior",
