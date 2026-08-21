@@ -75,6 +75,7 @@ from .mcmc import (
     PriorSpec,
     VelocityOrder,
     mcmc_fit,
+    nested_fit,
     physical_samples_summary,
 )
 from .pipeline import AbsorptionPipeline
@@ -141,6 +142,7 @@ __all__ = [
     "plot_nuts_diagnostics",
     "plot_mcmc_diagnostics",
     "mcmc_fit",
+    "nested_fit",
     "MCMCResult",
     "ConvergenceConfig",
     "physical_samples_summary",
