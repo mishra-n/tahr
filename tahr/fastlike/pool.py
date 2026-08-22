@@ -82,8 +82,19 @@ class NumpyPoolBackend:
                 res = pool.map_async(_eval_shard, [y0])
                 out = res.get(timeout=smoke_timeout_s)     # fork-deadlock guard
                 ref = self._serial(y0)
-                if not np.allclose(np.asarray(out[0]), ref, rtol=0, atol=1e-9):
-                    raise RuntimeError("pool smoke eval mismatch vs serial")
+                got = np.asarray(out[0])
+                # RELATIVE agreement: workers are pinned to one BLAS thread while
+                # the parent is not, so the marginal-continuum matmul reduces in a
+                # different order and the last ~3 ulp differ. That is float
+                # non-determinism, not a wrong likelihood — an absolute-only
+                # tolerance rejects it as soon as |log-posterior| exceeds ~1e4
+                # (measured: rel 4.4e-13 = abs 1.3e-8 on the GTO fit). A real
+                # mismatch is orders of magnitude larger (rel ~1e-5).
+                if not np.allclose(got, ref, rtol=1e-9, atol=1e-6):
+                    raise RuntimeError(
+                        "pool smoke eval mismatch vs serial: "
+                        f"worker={got!r} serial={ref!r} "
+                        f"max|rel|={np.max(np.abs((got - ref) / np.where(ref, ref, 1))):.3e}")
                 self._pool = pool
                 self.start_method = method
                 return
