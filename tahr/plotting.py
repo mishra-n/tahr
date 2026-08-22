@@ -91,6 +91,7 @@ def _draw_panel(
     vrange_kms: float,
     tempname: str,
     component_specs: Sequence = (),
+    model_draws=None,
 ):
     """Draw the data + model + mask shading for one (line, z) panel.
 
@@ -117,6 +118,13 @@ def _draw_panel(
     ax.fill_between(vw, fw - sw, fw + sw, step="mid",
                     color="gray", alpha=0.3, edgecolor="none")
     ax.step(vw, fw, where="mid", color="black", lw=0.7, alpha=0.95)
+    # Posterior band, drawn UNDER the model curves: 68% and 95% of the draws.
+    if model_draws is not None and len(model_draws):
+        dw = np.asarray(model_draws)[:, in_view]
+        for lo_q, hi_q, alpha in ((2.5, 97.5, 0.18), (16.0, 84.0, 0.32)):
+            ax.fill_between(vw, np.percentile(dw, lo_q, axis=0),
+                            np.percentile(dw, hi_q, axis=0),
+                            color="tab:purple", alpha=alpha, lw=0, zorder=1.5)
     # Individual absorber contributions (thin), then the total model on top.
     for _label, color, comp in component_specs:
         ax.plot(vw, comp[in_view], color=color, lw=0.8, alpha=0.85)
@@ -156,6 +164,8 @@ def plot_ion_panels(
     *,
     main_absorber_indices: Sequence[int] = (0,),
     show_components: bool = False,
+    model_draws=None,
+    normalize_by=None,
     normalize: bool | None = None,
     vrange_kms: float = 300.0,
     cols: int = 3,
@@ -254,16 +264,21 @@ def plot_ion_panels(
     # flat line at zero on the normalized axis.
     if normalize is None:
         normalize = pipeline.continuum is not None
-    if normalize and pipeline.continuum is not None:
-        cont_only = AbsorptionPipeline(
-            absorbers=(), continuum=pipeline.continuum, lsf=pipeline.lsf
-        )
-        denom = _evaluate_model(cont_only, wave)
+    if normalize and (pipeline.continuum is not None or normalize_by is not None):
+        if normalize_by is not None:
+            denom = np.asarray(normalize_by, dtype=np.float64)
+        else:
+            cont_only = AbsorptionPipeline(
+                absorbers=(), continuum=pipeline.continuum, lsf=pipeline.lsf
+            )
+            denom = _evaluate_model(cont_only, wave)
         denom = np.where(np.isfinite(denom) & (np.abs(denom) > 0.0), denom, np.nan)
         flux = flux / denom
         sigma = sigma / denom
         model = model / denom
         component_specs = [(lbl, col, m / denom) for lbl, col, m in component_specs]
+        if model_draws is not None:
+            model_draws = np.asarray(model_draws) / denom[None, :]
 
     # Layout: top section, divider, bottom section.
     n_main = len(main_panels)
@@ -312,7 +327,7 @@ def plot_ion_panels(
                 ax, wave, flux, sigma, model, mask,
                 lam_rest=lam_rest, z=float(w.z),
                 vrange_kms=vrange_kms, tempname=w.tempname,
-                component_specs=component_specs,
+                component_specs=component_specs, model_draws=model_draws,
             )
             if (r == rows_main - 1 if kind == "main" else r == rows_cont - 1) and c == cols // 2:
                 ax.set_xlabel(f"v − v₀ [km/s]", fontsize=9)
