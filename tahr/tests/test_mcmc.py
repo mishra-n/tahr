@@ -294,3 +294,25 @@ def test_plot_corner_and_diagnostics_save_files():
         plot_mcmc_diagnostics(mc, save_path=p2)
         assert os.path.getsize(p1) > 1000
         assert os.path.getsize(p2) > 1000
+
+
+def test_controller_wall_budget_stops_cleanly_and_returns_chain():
+    """A wall-clock budget must end the run CLEANLY (chain returned, reason
+    recorded) — an unattended long run relies on this instead of an external
+    `timeout`, which would kill the process and lose every sample."""
+    from tahr import ConvergenceConfig
+
+    pipeline, spectrum, windows = _one_absorber_identified()
+    cfg = ConvergenceConfig(window=100, rhat_target=1.0, ess_target=1e9,
+                            max_steps=100_000, max_wall_s=5.0)
+    mc = mcmc_fit(pipeline, spectrum, windows, n_walkers=16, n_steps="auto",
+                  convergence=cfg, seed=0, progress=False)
+    ctrl = mc.diagnostics["controller"]
+    assert ctrl["stop_reason"] == "wall_budget"
+    assert ctrl["converged"] is False           # honest: budget, not convergence
+    assert ctrl["true_steps"] < 100_000         # stopped early
+    assert ctrl["wall_s"] >= 5.0
+    n = len(mc.free_param_names)
+    for arr in mc.samples_physical.values():    # a usable chain came back
+        assert arr.size > 0 and np.all(np.isfinite(arr))
+    assert n > 0

@@ -35,6 +35,11 @@ class ConvergenceConfig:
     ess_target: float = 400.0    # min bulk ESS across parameters
     tau_factor: float = 50.0     # require stored_steps·thin > tau_factor·max τ·thin
     max_steps: int = 50_000      # hard budget (true steps)
+    max_wall_s: float | None = None  # hard budget (seconds); stop CLEANLY at the
+                                     # end of the window that crosses it, so an
+                                     # unattended run always returns its chain
+                                     # instead of being killed by an external
+                                     # timeout and losing everything
     min_windows: int = 2
     memory_budget_gb: float = 4.0
     thin_by: int | None = None   # None -> auto from memory budget
@@ -119,12 +124,23 @@ def run_windowed(sampler, p0, cfg: ConvergenceConfig, *, param_names,
                 and diag["min_ess_bulk"] >= cfg.ess_target
                 and tau_ok):
             converged = True
+            stop_reason = "converged"
             break
+        if cfg.max_wall_s is not None and entry["wall_s"] >= cfg.max_wall_s:
+            stop_reason = "wall_budget"
+            if progress:
+                print(f"[controller] wall budget {cfg.max_wall_s:.0f}s reached — "
+                      "stopping cleanly and returning the chain", flush=True)
+            break
+    else:
+        stop_reason = "max_steps"
 
     final = history[-1]
     chain_post = sampler.get_chain(discard=final["burn_stored"])
     report = {
         "converged": bool(converged),
+        "stop_reason": stop_reason,
+        "wall_s": final["wall_s"],
         "config": asdict(cfg),
         "thin": thin,
         "true_steps": final["true_steps"],
