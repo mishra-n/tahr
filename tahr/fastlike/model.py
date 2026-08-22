@@ -194,7 +194,16 @@ class NumpyLogPosterior:
     # --------------------------------------------------------------- continuum
     def _piece_knots(self, piece, x):
         interior = np.array([self._param(src, x) for src in piece.loc_src])
-        interior = _sep_positions_np(interior, piece.dom_lo, piece.dom_hi)
+        # Mirror the JAX side EXACTLY: `problem.py::_build_model` applies the
+        # minimum-gap projection only to SAMPLED location groups, because it
+        # exists to tame the ordered-transform's collapsed-knot corner. Frozen
+        # locations (e.g. an LM fit's, which routinely sit closer than the
+        # 1e-3·domain gap) are used verbatim there, so projecting them here made
+        # the twin evaluate a different spline than the model it mirrors —
+        # measured as a 2.07 log-posterior mismatch on the production GTO fit,
+        # while an unfitted pipeline with evenly spaced knots agreed to 1e-13.
+        if any(kind == "x" for kind, _ in piece.loc_src):
+            interior = _sep_positions_np(interior, piece.dom_lo, piece.dom_hi)
         if piece.anchor_edges:
             return np.concatenate([[piece.dom_lo], interior, [piece.dom_hi]])
         return interior
