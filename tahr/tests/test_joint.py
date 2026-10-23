@@ -413,3 +413,84 @@ def test_ranked_covariance_keeps_parameter_alignment_under_varpro():
     s0, s1 = physical_summary(r0), physical_summary(r1)
     for k in ("o_dv", "continuum_1_loc0", "absorber_1_v"):
         assert s1[k]["sigma"] == pytest.approx(s0[k]["sigma"], rel=0.05), k
+
+
+@pytest.mark.parametrize("lsf", [True, False])
+def test_joint_lm_modes_reproduce_the_reference(lsf, monkeypatch, caplog):
+    """The joint LM residual (every dataset's block on its view) under the dense and
+    block-sparse Jacobians + the restricted evaluation vs the reference (optimistix
+    linearizing the full-grid model, eager post-fit): same steps and termination,
+    parameters / ĉ equal to rounding. Covers per-dataset plans with the chunked and
+    identity LSFs, a dataset without a continuum, and wave offsets (every absorber's
+    tau depends on them: the block-sparse rule's global index set)."""
+    import logging
+    import tahr.fit as F
+    import tahr.restricted as R
+    truth, spectra, windows = _three_dataset_truth(lsf=lsf)
+    start = _start_from(truth)
+    kw = dict(marginalize_continuum=True, continuum_prior=ContinuumPrior(sigma_frac=0.08),
+              max_steps=200)
+
+    def vec(res):
+        filt = F._apply_absorber_freezes(
+            jax.tree_util.tree_map(eqx.is_inexact_array, res.pipeline), res.pipeline)
+        filt = F._mask_continuum_coef_leaves(filt, res.pipeline)
+        return np.asarray(F._flatten_trainable(eqx.filter(res.pipeline, filt)))
+
+    monkeypatch.setattr(F, "_LM_JACOBIAN", "linearize")
+    monkeypatch.setattr(R, "ENABLED", False)
+    ref = least_squares_fit(start, spectra, windows, **kw)
+    monkeypatch.setattr(F, "_LM_JACOBIAN", "auto")
+    monkeypatch.setattr(R, "ENABLED", True)
+    with caplog.at_level(logging.DEBUG, logger="tahr.fit"):
+        res = least_squares_fit(start, spectra, windows, **kw)
+    assert "Jacobian blocksparse, restricted plans [True, True, True]" in caplog.text
+    assert (res.n_steps, res.termination_reason) == (ref.n_steps, ref.termination_reason)
+    assert res.final_loss == pytest.approx(ref.final_loss, rel=1e-12)
+    th = vec(ref)
+    assert np.max(np.abs(vec(res) - th)) <= 1e-8 * np.max(np.abs(th))
+    np.testing.assert_allclose(res.continuum_coef_hat, ref.continuum_coef_hat, atol=1e-10)
+    np.testing.assert_allclose(res.continuum_coef_cov, ref.continuum_coef_cov, rtol=1e-8,
+                               atol=1e-15)
+    assert res.continuum_coef_names == ref.continuum_coef_names
+    assert res.jacobian.shape == ref.jacobian.shape
+    np.testing.assert_allclose(res.jacobian, ref.jacobian, rtol=0,
+                               atol=1e-8 * np.max(np.abs(ref.jacobian)))
+    s_ref, s_new = physical_summary(ref), physical_summary(res)
+    for k in s_ref:
+        assert s_new[k]["sigma"] == pytest.approx(s_ref[k]["sigma"], rel=1e-6, abs=1e-12), k
+
+
+def test_joint_lm_with_one_dataset_on_the_full_grid(monkeypatch, caplog):
+    """One dataset's plan declined (as for an LSF geometry the plan does not cover): that
+    dataset keeps the full-grid rows, the others stay restricted, and "auto" falls back
+    to the dense Jacobian (no tau entry point for the declined dataset)."""
+    import logging
+    import tahr.fit as F
+    import tahr.restricted as R
+    truth, spectra, windows = _three_dataset_truth(lsf=True)
+    start = _start_from(truth)
+    kw = dict(marginalize_continuum=True, continuum_prior=ContinuumPrior(sigma_frac=0.08),
+              max_steps=200)
+    monkeypatch.setattr(F, "_LM_JACOBIAN", "linearize")
+    monkeypatch.setattr(R, "ENABLED", False)
+    ref = least_squares_fit(start, spectra, windows, **kw)
+    monkeypatch.setattr(F, "_LM_JACOBIAN", "auto")
+    monkeypatch.setattr(R, "ENABLED", True)
+    build = R.build_restricted_plan
+    n_built = []
+
+    def declines_second(*a, **k):
+        n_built.append(1)
+        return None if len(n_built) == 2 else build(*a, **k)
+
+    monkeypatch.setattr(R, "build_restricted_plan", declines_second)
+    with caplog.at_level(logging.DEBUG, logger="tahr.fit"):
+        res = least_squares_fit(start, spectra, windows, **kw)
+    assert "Jacobian dense, restricted plans [True, False, True]" in caplog.text
+    assert (res.n_steps, res.termination_reason) == (ref.n_steps, ref.termination_reason)
+    assert res.final_loss == pytest.approx(ref.final_loss, rel=1e-12)
+    np.testing.assert_allclose(res.continuum_coef_hat, ref.continuum_coef_hat, atol=1e-10)
+    s_ref, s_new = physical_summary(ref), physical_summary(res)
+    for k in s_ref:
+        assert s_new[k]["value"] == pytest.approx(s_ref[k]["value"], rel=1e-8, abs=1e-10), k

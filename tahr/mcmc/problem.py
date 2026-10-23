@@ -441,10 +441,37 @@ def _dataset_likelihood(spectrum, windows, lsf, continuum, *, marginalize_contin
         flux_eval = jnp.asarray(spectrum.flux[_sel].astype(np.float64))
         sigma_eval = jnp.asarray(sigma_clean[_sel])
     _HALF_LN_2PI = 0.5 * float(np.log(2 * np.pi))
+    n_wave_ll = int(len(spectrum.wave_aa))
+
+    # Restricted evaluation (tahr.restricted): the chunked model at the likelihood
+    # pixels only -- tau at the chunk pixels within a kernel half-width of one, the
+    # LSF per run, marginal columns per piece. Exact; None where it declines the
+    # geometry, and then the full-grid path below runs. (The no-LSF non-marginal case
+    # keeps `window_eval`, which is already restricted.)
+    from ..restricted import build_restricted_plan
+    sel_np = np.flatnonzero(mask_np)
+    plan = (build_restricted_plan(lsf, spectrum.wave_aa, sel_np,
+                                  continuum if marginalize_continuum else None)
+            if (use_chunked or marginalize_continuum) else None)
+    sel_j = jnp.asarray(sel_np)
 
     if not marginalize_continuum:
         def forward(m):
             return m._call_chunked(wave_jax) if use_chunked else m(wave_jax)
+
+        if plan is not None:
+            flux_S1 = jnp.asarray(np.asarray(spectrum.flux, np.float64)[sel_np])
+            sigma_S1 = jnp.asarray(sigma_clean[sel_np])
+
+            def loglike(m):
+                model = plan.model_at_sel(m)
+                ll = -0.5 * ((model - flux_S1) / sigma_S1) ** 2 - jnp.log(sigma_S1) - _HALF_LN_2PI
+                # Reduced over the full-grid-shaped array, as the full-grid path does, so
+                # the summation order is the same and only the model's own rounding can
+                # differ between the two.
+                return jnp.sum(jnp.zeros(n_wave_ll, ll.dtype).at[sel_j].set(ll))
+
+            return {"loglike": loglike, "forward": forward, "marginal": False}
 
         def loglike(m):
             if window_eval:
@@ -465,20 +492,25 @@ def _dataset_likelihood(spectrum, windows, lsf, continuum, *, marginalize_contin
     mu_np, sigma_c_np, coef_names = continuum_prior_arrays(
         continuum, continuum_prior or ContinuumPrior(), piece_offset=piece_offset)
     mu_j, sigma_c_j = jnp.asarray(mu_np), jnp.asarray(sigma_c_np)
-    sel_np = np.flatnonzero(mask_np)
-    sel_j = jnp.asarray(sel_np)
     flux_S = jnp.asarray(np.asarray(spectrum.flux, np.float64)[sel_np])
     inv_var_S = jnp.asarray(1.0 / sigma_clean[sel_np] ** 2)
     n_wave = int(len(spectrum.wave_aa))
     chunk_idx_j = jnp.asarray(lsf.chunk_indices_flat) if use_chunked else None
-    # LSF affine constant: LSF(0) — θ-independent (pad-fill contribution only).
-    lsf_base = jnp.asarray(lsf(jnp.zeros(n_wave, dtype=jnp.float64)))
+    _lsf_base = []
 
     def _marginal_parts_full(m):
+        if not _lsf_base:
+            # LSF affine constant: LSF(0) — θ-independent (pad-fill contribution only).
+            # Built on first use (the full-grid forward, or the fallback), concretely
+            # even when that use is inside a trace.
+            with jax.ensure_compile_time_eval():
+                _lsf_base.append(jnp.asarray(lsf(jnp.zeros(n_wave, dtype=jnp.float64))))
         return model_affine_parts(m, wave_jax, chunk_idx=chunk_idx_j,
-                                  lsf_base=lsf_base)
+                                  lsf_base=_lsf_base[0])
 
     def masked_parts(m):
+        if plan is not None:
+            return plan.affine_parts_at_sel(m)
         m0_full, M_rows = _marginal_parts_full(m)
         return m0_full[sel_j], M_rows[:, sel_j].T    # (m,), (m, n_c)
 
