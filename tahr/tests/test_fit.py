@@ -340,3 +340,167 @@ def test_lm_blocksparse_selected_by_default(caplog):
     with caplog.at_level(logging.DEBUG, logger="tahr.fit"):
         least_squares_fit(pipe, spec, win, max_steps=2, marginalize_continuum=True)
     assert "Jacobian blocksparse, restricted plans [True]" in caplog.text
+
+
+# ---------------------------------------------------------------------------
+# The compiled LM is cached (tahr.fit._LMProgram). The initial parameters are always an
+# argument; under _LM_BAKE (default) the data, frozen leaves and max_steps / ftol / gtol
+# are compile-time constants keyed by content (as in the uncached code), otherwise they
+# are arguments too. Either way a cached program returns exactly what a freshly built
+# one returns.
+# ---------------------------------------------------------------------------
+
+from collections import OrderedDict  # noqa: E402
+
+from tahr import ContinuumPrior  # noqa: E402
+
+_BOUNDS = {"N_HI": (1e12, 1e17), "N_OVI": (1e12, 1e16), "v": (-200.0, 200.0),
+           "b_ref": (2.0, 60.0)}
+
+
+def _kw(marg, **extra):
+    return {"max_steps": 200, "marginalize_continuum": marg,
+            "continuum_prior": ContinuumPrior(sigma_frac=0.08) if marg else None} | extra
+
+
+def _fresh(monkeypatch, *a, **k):
+    """least_squares_fit from a freshly built program (empty cache); the real cache
+    is left as it was."""
+    with monkeypatch.context() as m:
+        m.setattr(_F, "_PROGRAMS", OrderedDict())
+        return least_squares_fit(*a, **k)
+
+
+def _assert_bitwise(a, b, marg):
+    assert (a.n_steps, a.termination_reason, a.final_loss) == (
+        b.n_steps, b.termination_reason, b.final_loss)
+    pairs = [(_lm_vector(a, marg), _lm_vector(b, marg)), (a.jacobian, b.jacobian),
+             (a.residuals, b.residuals), (a.cov_raw, b.cov_raw)]
+    if marg:
+        pairs += [(a.continuum_coef_hat, b.continuum_coef_hat),
+                  (a.continuum_coef_cov, b.continuum_coef_cov)]
+    # the returned pipelines leaf for leaf, the written-back continuum included
+    pairs += list(zip(jax.tree_util.tree_leaves(a.pipeline),
+                      jax.tree_util.tree_leaves(b.pipeline)))
+    for x, y in pairs:
+        np.testing.assert_array_equal(np.asarray(x), np.asarray(y))
+
+
+def _only_program():
+    (prog,) = _F._PROGRAMS.values()
+    return prog
+
+
+@pytest.mark.parametrize("bake", [True, False])
+@pytest.mark.parametrize("marg", [True, False])
+def test_lm_program_is_reused_and_exact(marg, bake, monkeypatch):
+    pipe, spec, win = _chunked_case(marg)
+    monkeypatch.setattr(_F, "_PROGRAMS", OrderedDict())
+    monkeypatch.setattr(_F, "_LM_BAKE", bake)
+    r1 = least_squares_fit(pipe, spec, win, **_kw(marg))
+    prog = _only_program()
+    assert prog._run_jit._cache_size() == 1
+    # the same call again: same program, no retrace, the same bits
+    _assert_bitwise(least_squares_fit(pipe, spec, win, **_kw(marg)), r1, marg)
+    assert _only_program() is prog and prog._run_jit._cache_size() == 1
+    # another start point: always the same program (the start is an argument)
+    start = eqx.tree_at(lambda p: p.absorbers[0].v_raw, pipe, pipe.absorbers[0].v_raw - 0.05)
+    r = least_squares_fit(start, spec, win, **_kw(marg))
+    assert _only_program() is prog and prog._run_jit._cache_size() == 1
+    _assert_bitwise(r, _fresh(monkeypatch, start, spec, win, **_kw(marg)), marg)
+    # other data on the same pixels / other max_steps and ftol: the same program only
+    # when those are arguments
+    spec2 = Spectrum.from_arrays(spec.wave_aa, spec.flux * 1.001, spec.sigma)
+    for i, (s, k) in enumerate(((spec2, _kw(marg)), (spec, _kw(marg, ftol=1e-6,
+                                                                 max_steps=7)))):
+        r = least_squares_fit(pipe, s, win, **k)
+        if bake:
+            assert len(_F._PROGRAMS) == i + 2
+        else:
+            assert _only_program() is prog and prog._run_jit._cache_size() == 1
+        _assert_bitwise(r, _fresh(monkeypatch, pipe, s, win, **k), marg)
+
+
+@pytest.mark.parametrize("bake", [True, False])
+def test_lm_program_frozen_value(bake, monkeypatch):
+    """A frozen leaf is not geometry: another frozen value is a new program only when
+    values are baked in, and the value is really read (the fit moves with it)."""
+    pipe, spec, win = _chunked_case(True)
+
+    def frozen_v(v1):
+        a1 = build_voigt_absorber(
+            line_tempnames=["LyA"], z=0.0,
+            broadening_spec={"kind": "turb_frac", "b_ref_initial": 25.0,
+                             "f_turb_initial": 0.6},
+            N_initial={"HI": 10 ** 13.7}, v_initial=v1, bounds=_BOUNDS, freeze=("v",))
+        return eqx.tree_at(lambda p: p.absorbers[1], pipe, a1)
+
+    monkeypatch.setattr(_F, "_PROGRAMS", OrderedDict())
+    monkeypatch.setattr(_F, "_LM_BAKE", bake)
+    r40 = least_squares_fit(frozen_v(40.0), spec, win, **_kw(True))
+    prog = _only_program()
+    r46 = least_squares_fit(frozen_v(46.0), spec, win, **_kw(True))
+    assert len(_F._PROGRAMS) == (2 if bake else 1)
+    assert prog._run_jit._cache_size() == 1
+    _assert_bitwise(r46, _fresh(monkeypatch, frozen_v(46.0), spec, win, **_kw(True)), True)
+    assert r46.final_loss != r40.final_loss
+
+
+def test_lm_program_structure_changes_build_new_programs(monkeypatch):
+    from tahr import ColumnRank
+    pipe, spec, win = _chunked_case(True)
+    monkeypatch.setattr(_F, "_PROGRAMS", OrderedDict())
+    least_squares_fit(pipe, spec, win, **_kw(True, max_steps=3))
+    least_squares_fit(pipe, spec, win, **_kw(True, max_steps=3))
+    assert len(_F._PROGRAMS) == 1
+    narrower = LineWindowSet.uniform(tempnames=["LyA", "OVI_1"], z=0.0, vmin=-300.0,
+                                     vmax=300.0)
+    changes = [lambda: least_squares_fit(pipe, spec, narrower, **_kw(True, max_steps=3)),
+               lambda: least_squares_fit(pipe, spec, win, **_kw(False, max_steps=3)),
+               lambda: least_squares_fit(pipe, spec, win, **_kw(
+                   True, max_steps=3, constraints=[ColumnRank(ions=("HI",),
+                                                              components=(1, 0))])),
+               lambda: least_squares_fit(pipe, spec, win, **_kw(True, max_steps=3,
+                                                                rtol=1e-6))]
+    for i, call in enumerate(changes):
+        call()
+        assert len(_F._PROGRAMS) == i + 2
+    monkeypatch.setattr(_F, "_LM_JACOBIAN", "dense")
+    least_squares_fit(pipe, spec, win, **_kw(True, max_steps=3))
+    monkeypatch.setattr(_R, "ENABLED", False)
+    least_squares_fit(pipe, spec, win, **_kw(True, max_steps=3))
+    monkeypatch.setattr(_F, "_LM_BAKE", False)
+    least_squares_fit(pipe, spec, win, **_kw(True, max_steps=3))
+    assert len(_F._PROGRAMS) == len(changes) + 4
+
+
+def test_mask_continuum_coef_leaves_matches_the_param_specs():
+    from tahr._params import walk_param_specs
+    pipe, _, _ = _chunked_case(True)
+    base = _F._apply_absorber_freezes(jax.tree_util.tree_map(eqx.is_inexact_array, pipe),
+                                      pipe)
+    ref = base
+    for spec in walk_param_specs(pipe):
+        if spec.kind == "continuum_coef":
+            ref = eqx.tree_at(spec.select, ref, replace=False)
+    got = _F._mask_continuum_coef_leaves(base, pipe)
+    assert jax.tree_util.tree_structure(got) == jax.tree_util.tree_structure(ref)
+    assert jax.tree_util.tree_leaves(got) == jax.tree_util.tree_leaves(ref)
+
+
+def test_clipped_coef_pieces_matches_the_eager_per_piece_inverse():
+    from tahr.bijectors import bounded_inv
+    pipe, _, _ = _chunked_case(True)
+    pieces = pipe.continuum.pieces
+    rng = np.random.default_rng(3)
+    vals, refs = [], []
+    for p in pieces:
+        lo, hi = float(p.coef_bounds[0]), float(p.coef_bounds[1])
+        v = rng.uniform(lo - 0.1 * (hi - lo), hi + 0.1 * (hi - lo), len(p.knot_coef_raw))
+        v[0], v[-1] = lo - 0.05 * (hi - lo), hi + 0.05 * (hi - lo)    # clipped both ways
+        vals.append(v)
+        refs.append(bounded_inv(jnp.asarray(np.clip(v, lo, hi)), lo, hi))
+    new, clipped = _F._clipped_coef_pieces(pieces, np.concatenate(vals))
+    assert clipped
+    for q, ref in zip(new, refs):
+        np.testing.assert_array_equal(np.asarray(q.knot_coef_raw), np.asarray(ref))

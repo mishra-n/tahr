@@ -40,6 +40,8 @@ keep the full-grid path.
 
 from __future__ import annotations
 
+import hashlib
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -317,6 +319,37 @@ class RestrictedPlan:
                                    * X[:, blk["fill_pos"]][None, :])
                 M = M.at[blk["rows"][:, None], pp["cols"][None, :]].set(vals)
         return m0_S, M
+
+    def fingerprint(self) -> str:
+        """Content hash of everything this plan bakes into a traced program as a
+        constant (index arrays, kernels, run / piece / block layout, the eval
+        wavelengths). Two plans with equal fingerprints trace identically;
+        :mod:`tahr.fit` keys its compiled LM on it."""
+        fp = self.__dict__.get("_fingerprint")
+        if fp is None:
+            h = hashlib.sha1()
+
+            def feed(x):
+                if isinstance(x, np.ndarray):
+                    a = np.ascontiguousarray(x)
+                    h.update(f"a{a.dtype.str}{a.shape}".encode())
+                    h.update(a.tobytes())
+                elif isinstance(x, dict):
+                    for k in sorted(x):
+                        h.update(f"k{k}".encode())
+                        feed(x[k])
+                elif isinstance(x, (list, tuple)):
+                    h.update(f"l{len(x)}".encode())
+                    for v in x:
+                        feed(v)
+                elif x is None or isinstance(x, (bool, int, float, str, np.generic)):
+                    h.update(f"s{type(x).__name__}{x!r}".encode())
+                else:
+                    raise TypeError(f"RestrictedPlan.fingerprint: {type(x).__name__}")
+
+            feed({k: v for k, v in self.__dict__.items() if not k.startswith("_")})
+            fp = self._fingerprint = h.hexdigest()
+        return fp
 
     def describe(self) -> dict:
         d = dict(n_wave=self.n_wave, n_sel=self.n_sel, n_eval=int(self.eval_idx.size),

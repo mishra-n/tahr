@@ -8,9 +8,11 @@ covariance is computed in raw space; :func:`physical_summary` converts to physic
 
 from __future__ import annotations
 
+import hashlib
 import logging
-from dataclasses import dataclass
+from collections import OrderedDict
 from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import Callable
 
 import equinox as eqx
@@ -119,17 +121,33 @@ def _apply_absorber_freezes(filter_spec, pipeline):
 
 def _mask_continuum_coef_leaves(filter_spec, pipeline):
     """Set every continuum ``knot_coef_raw`` leaf to False in ``filter_spec``
-    (used by VarPro: coefficients are solved linearly, not LM-optimized)."""
+    (used by VarPro: coefficients are solved linearly, not LM-optimized).
+
+    The same leaves, in the same order, as the ``continuum_coef`` entries of
+    :func:`walk_param_specs` (one per piece with at least one coefficient), selected
+    directly: the specs also compute every parameter's current VALUE, eagerly, which
+    the mask does not need."""
+    continua = getattr(pipeline, "continua", None)
+    if continua is None:
+        mosaics = [(lambda p: p.continuum, pipeline.continuum)]
+    else:
+        mosaics = [(lambda p, k=k: p.continua[k], m) for k, m in enumerate(continua)]
     seen: set[int] = set()
     selectors = []
-    for spec in walk_param_specs(pipeline):
-        if spec.kind != "continuum_coef":
+    for sel_mosaic, mosaic in mosaics:
+        if mosaic is None:
             continue
-        leaf_id = id(spec.select(pipeline))
-        if leaf_id in seen:
-            continue
-        seen.add(leaf_id)
-        selectors.append(spec.select)
+        for j, piece in enumerate(mosaic.pieces):
+            if len(piece.knot_coef_raw) == 0:
+                continue
+            def sel(p, sel_mosaic=sel_mosaic, j=j):
+                return sel_mosaic(p).pieces[j].knot_coef_raw
+
+            leaf_id = id(sel(pipeline))
+            if leaf_id in seen:
+                continue
+            seen.add(leaf_id)
+            selectors.append(sel)
     for sel in selectors:
         filter_spec = eqx.tree_at(sel, filter_spec, replace=False)
     return filter_spec
@@ -152,6 +170,13 @@ def _flatten_trainable(trainable) -> jax.Array:
     if not flat_pieces:
         return jnp.zeros((0,))
     return jnp.concatenate(flat_pieces)
+
+
+def _flatten_trainable_np(trainable) -> np.ndarray:
+    """:func:`_flatten_trainable` for concrete leaves, in NumPy: the same vector (a
+    copy) without dispatching -- and on first use compiling -- eager XLA ops."""
+    pieces = [np.ravel(np.asarray(L)) for L in jax.tree_util.tree_leaves(trainable)]
+    return np.concatenate(pieces) if pieces else np.zeros((0,))
 
 
 def _unflatten_trainable(flat: jax.Array, template):
@@ -197,6 +222,20 @@ _REASON_MAX_STEPS = "max_steps"
 #                  eagerly after the loop.
 _LM_JACOBIAN = "auto"
 
+# What the cached LM program (_LMProgram) compiles in as constants. A module-level hook,
+# like _LM_JACOBIAN.
+#   True  -- the data (weights, flux, continuum prior), the pipeline's non-trainable
+#            arrays (frozen leaves, the VarPro-held coefficients) and max_steps / ftol /
+#            gtol are compile-time constants, exactly as in the uncached code, and the
+#            program is keyed on their CONTENT: bit-identical to it. Only the initial
+#            parameters are an argument (that is bit-exact too). The default.
+#   False -- they are arguments as well, so one program also serves other data on the
+#            same pixels, other frozen values and other settings. XLA generates
+#            different code for a parameter than for a constant, though: the fit then
+#            moves at the rounding level ([private benchmarks]: 9e-14 relative on
+#            J0154, 6.7e-11 relative = 9e-12 sigma on a dwarf-galaxy test system), same steps.
+_LM_BAKE = True
+
 
 def least_squares_fit(
     pipeline: AbsorptionPipeline,
@@ -236,7 +275,12 @@ def least_squares_fit(
     by the chain rule through the optical depth, one absorber at a time, wherever
     that applies. The loop therefore carries J (n_rows x n_params) instead of the
     model's whole linearization, and J, the residual and the VarPro ĉ at the optimum
-    are read from the final solver state.
+    are read from the final solver state. The compiled loop is cached
+    (``_LMProgram``), keyed on the fit's structure and -- by default, ``_LM_BAKE`` --
+    on the content of the data, the frozen leaves and max_steps / ftol / gtol, which
+    it compiles in as constants exactly as before. The initial parameters are an
+    argument, so a later call that differs only in its start point (a refit, a retry
+    from elsewhere) reuses the trace and the XLA executable instead of rebuilding them.
 
     Parameters
     ----------
@@ -348,8 +392,7 @@ def least_squares_fit(
     # VarPro branch uses for the continuum-coefficient prior. Nothing downstream
     # assumes len(residual) == n_pixels: _cost is 0.5*sum(r**2) and the Jacobian
     # is the residual's, both length-agnostic.
-    from .constraints import (apply_reparameterizations, binding_threshold,
-                              constraint_rows)
+    from .constraints import apply_reparameterizations, binding_threshold
     _cons = tuple(constraints or ())
     # One residual block per dataset (a single pipeline is the one-dataset case):
     # pixels, then -- under VarPro -- that dataset's continuum-prior rows; the
@@ -360,25 +403,6 @@ def least_squares_fit(
     # `relative` strength is quoted as a multiple of it and self-calibrates per
     # dataset instead of needing a hand-tuned constant.
     _r_min = binding_threshold(sum(int(np.count_nonzero(d["w_np"])) for d in _ds), ftol)
-
-    def _rows(model, taus=None):
-        """(weighted residual, aux) of a built model; aux holds the VarPro (ĉ, chol L)
-        of every marginalized dataset, in dataset order. ``taus`` (one optical-depth
-        vector per dataset, at its plan's eval pixels) is the block-sparse Jacobian's
-        entry point; None evaluates tau here."""
-        parts, aux = [], []
-        for i, d in enumerate(_ds):
-            view = model.view(d["k"]) if joint else model
-            rows, a = _dataset_rows(d, view, None if taus is None else taus[i])
-            parts += rows
-            if a is not None:
-                aux.append(a)
-        if _cons:
-            parts.append(constraint_rows(_cons, model, _r_min))
-        return jnp.concatenate(parts), tuple(aux)
-
-    def rc_fn(t):
-        return _rows(apply_reparameterizations(_cons, eqx.combine(t, static)))
 
     # Jacobian of the residual inside the LM loop (see _LM_JACOBIAN). The custom_jvp
     # forms need at least one free parameter; with none, the reference path runs.
@@ -391,27 +415,10 @@ def least_squares_fit(
                     if (all(d["plan"] is not None for d in _ds)
                         and not any(hasattr(c, "apply") for c in _cons))
                     else "dense")
+    if jac_mode not in ("blocksparse", "dense", "linearize"):
+        raise ValueError(f"unknown LM Jacobian mode {jac_mode!r}")
     _log.debug("least_squares_fit: %d params, Jacobian %s, restricted plans %s",
                n_params, jac_mode, [d["plan"] is not None for d in _ds])
-    if jac_mode == "blocksparse":
-        def _tau_fn(i):
-            def tau_i(t):
-                model = eqx.combine(t, static)
-                out = []
-                for d in _ds:
-                    view = model.view(d["k"]) if joint else model
-                    out.append(view.absorbers[i].tau(d["plan"].wave_tau(view)))
-                return tuple(out)
-            return tau_i
-
-        wrapped, out_and_jac = _blocksparse_jacobian(
-            lambda taus, t: _rows(eqx.combine(t, static), taus),
-            [_tau_fn(i) for i in range(len(pipeline.absorbers))],
-            _absorber_index_sets(trainable), trainable)
-    elif jac_mode == "dense":
-        wrapped, out_and_jac = _dense_jacobian(rc_fn, trainable)
-    elif jac_mode != "linearize":
-        raise ValueError(f"unknown LM Jacobian mode {jac_mode!r}")
 
     if solver is None:
         # Default norm: rms_norm averages scaled per-element residuals instead of
@@ -429,136 +436,19 @@ def least_squares_fit(
     else:
         solver_ = solver
 
-    # Manual LM loop using optimistix's solver primitives directly, so LM
-    # trust-region / damping state persists across iterations (a chunked
-    # restart-each-chunk approach loses this and stalls). The loop adds two
-    # extra termination criteria (ftol, gtol) on top of optimistix's cauchy.
-    if jac_mode == "linearize":
-        from optimistix._misc import NoneAux
-        # Optimistix's solver.step expects fn to return (out, aux).
-        lm_fn = NoneAux(lambda t, _aux: rc_fn(t)[0])
-    else:
-        # The aux (VarPro ĉ, chol L) rides optimistix's has_aux channel, so the final
-        # solver state holds it at the optimum alongside the residual and J.
-        def lm_fn(t, _args):
-            return wrapped(t)
-    # Every Gauss-Newton-family solver keeps f_info (residual + Jacobian operator)
-    # and aux at its last ACCEPTED iterate -- which is exactly the y it returns.
-    read_state = (jac_mode != "linearize"
-                  and isinstance(solver_, optx.AbstractGaussNewton))
-    options: dict = {"jac": "fwd"}
-    tags: frozenset = frozenset()
-    if jac_mode == "linearize":
-        f_struct, aux_struct = jax.eval_shape(lambda: lm_fn(trainable, None))
-    else:
-        # Shapes from the jitted (output, J) the JVP rule calls: this traces it once,
-        # and optimistix's init and the loop body then reuse that trace.
-        (f_struct, aux_struct), _ = jax.eval_shape(out_and_jac,
-                                                   _flatten_trainable(trainable))
-    init_state = solver_.init(
-        lm_fn, trainable, None, options, f_struct, aux_struct, tags
-    )
-
-    # Reason codes — mirror the string constants but kept numeric inside the JIT.
-    _R_CONTINUING = 0
-    _R_CAUCHY = 1
-    _R_FTOL = 2
-    _R_GTOL = 3
-
-    def _cost(state):
-        return 0.5 * jnp.sum(state.f_info.residual ** 2)
-
-    def _grad_max(state):
-        grad = state.f_info.compute_grad()
-        # Skip zero-size leaves: a component can legitimately contribute no free
-        # parameters (e.g. a continuum piece with n_interior_knots=0 has an empty
-        # knot_loc_raw), and jnp.max over an empty array has no identity.
-        leaves = [L for L in jax.tree_util.tree_leaves(grad) if np.size(L) > 0]
-        if not leaves:
-            return jnp.array(0.0)
-        return jnp.max(jnp.stack([jnp.max(jnp.abs(L)) for L in leaves]))
-
-    # Optimistix's solver state contains a FunctionLinearOperator wrapping a
-    # jaxpr (non-traceable). Split into dynamic (arrays) and static halves; only
-    # the dynamic half is carried through ``lax.while_loop``. Recombine inside
-    # the body to call ``solver.step``. This mirrors what optimistix's own
-    # ``_iterate`` does internally.
-    dynamic_init_state, static_state = eqx.partition(init_state, eqx.is_array)
-
-    @jax.jit
-    def _run():
-        init_carry = (
-            trainable,                    # y
-            dynamic_init_state,           # solver state (arrays only)
-            jnp.array(jnp.inf),           # prev_loss (only updates on accepted steps)
-            jnp.array(0, dtype=jnp.int32),  # prev_num_accepted (for change detection)
-            jnp.array(0, dtype=jnp.int32),  # num_steps (LM iterations, including rejected)
-            jnp.array(_R_CONTINUING, dtype=jnp.int32),
-        )
-
-        def cond_fn(carry):
-            _, _, _, _, num_steps, reason_code = carry
-            return (reason_code == _R_CONTINUING) & (num_steps < max_steps)
-
-        def body_fn(carry):
-            y, dynamic_state, prev_loss, prev_accepted, num_steps, _ = carry
-            state = eqx.combine(static_state, dynamic_state)
-            new_y, new_state, _aux = solver_.step(
-                lm_fn, y, None, options, state, tags
-            )
-            new_steps = num_steps + 1
-
-            # Did this LM iteration actually accept its proposed step? When the
-            # trust region rejects the step, ``state.f_info`` is held over from
-            # the previous iteration — so loss and gradient haven't changed and
-            # ftol/gtol must NOT be evaluated against the stale comparison.
-            step_accepted = new_state.num_accepted_steps > prev_accepted
-
-            cauchy_fired = new_state.terminate
-
-            # ftol: relative loss change vs. previous accepted step.
-            cur_loss = _cost(new_state)
-            ftol_threshold = ftol * jnp.maximum(jnp.abs(prev_loss), 1.0)
-            ftol_fired = (
-                step_accepted
-                & jnp.isfinite(prev_loss)
-                & (jnp.abs(cur_loss - prev_loss) < ftol_threshold)
-            )
-
-            # gtol: max-norm gradient (J^T r). Only meaningful on accepted steps.
-            gtol_fired = step_accepted & (_grad_max(new_state) < gtol)
-
-            new_reason = jnp.where(
-                cauchy_fired, _R_CAUCHY,
-                jnp.where(ftol_fired, _R_FTOL,
-                jnp.where(gtol_fired, _R_GTOL, _R_CONTINUING)),
-            ).astype(jnp.int32)
-
-            # prev_loss tracks the last accepted-step loss.
-            new_prev_loss = jnp.where(step_accepted, cur_loss, prev_loss)
-            new_dynamic_state, _new_static_state = eqx.partition(new_state, eqx.is_array)
-            return (
-                new_y,
-                new_dynamic_state,
-                new_prev_loss,
-                new_state.num_accepted_steps.astype(jnp.int32),
-                new_steps,
-                new_reason,
-            )
-
-        y, dyn, loss, _acc, steps, reason = jax.lax.while_loop(cond_fn, body_fn,
-                                                               init_carry)
-        at_optimum = None
-        if read_state:
-            # J / residual / aux at the returned y, straight from the final state:
-            # no post-fit evaluation (and no post-fit compile) at all. J @ I of the
-            # dense-Jacobian operator is J itself.
-            fstate = eqx.combine(static_state, dyn)
-            at_optimum = (fstate.f_info.jac.as_matrix(), fstate.f_info.residual,
-                          fstate.aux)
-        return (y, loss, steps, reason), at_optimum
-
-    (final_y, final_loss_jax, total_steps_jax, reason_jax), at_optimum = _run()
+    # The compiled LM (_LMProgram) is cached: a later call with the same structure --
+    # and, under _LM_BAKE, the same data, non-trainable arrays and settings -- reuses
+    # its trace and executable instead of re-tracing the Jacobian rule and recompiling
+    # the loop. The initial parameters are always an argument.
+    static_arrays, static_rest = eqx.partition(static, _is_jax_array)
+    data = tuple(d["data"] for d in _ds)
+    args = (static_arrays, data)
+    settings = (max_steps, ftol, gtol)
+    prog = _lm_program(jac_mode=jac_mode, solver=solver_, joint=joint, datasets=_ds,
+                       constraints=_cons, r_min=_r_min, static_rest=static_rest,
+                       trainable=trainable, args=args, settings=settings)
+    (final_y, final_loss_jax, total_steps_jax, reason_jax), at_optimum = prog.run(
+        trainable, args, settings)
 
     reason_code = int(reason_jax)
     total_steps = int(total_steps_jax)
@@ -579,24 +469,24 @@ def least_squares_fit(
     converged = reason != _REASON_MAX_STEPS
 
     # Jacobian, residual and VarPro aux at the optimum.
-    flat_template = fitted_trainable
-    flat_vec = _flatten_trainable(flat_template)
-
-    def residuals_from_flat(flat: jax.Array) -> jax.Array:
-        return rc_fn(_unflatten_trainable(flat, flat_template))[0]
+    flat_np = _flatten_trainable_np(fitted_trainable)
 
     if at_optimum is not None and total_steps > 0:
         jac, resid_final, vp_aux = at_optimum
     elif jac_mode == "linearize":
         # The reference path: eager re-evaluation after the loop.
-        jac = jax.jacfwd(residuals_from_flat)(flat_vec) if flat_vec.size > 0 else None
-        resid_final, vp_aux = rc_fn(fitted_trainable)
+        def residuals_from_flat(flat: jax.Array) -> jax.Array:
+            return prog.rc_fn(_unflatten_trainable(flat, fitted_trainable), args)[0]
+
+        jac = (jax.jacfwd(residuals_from_flat)(jnp.asarray(flat_np))
+               if flat_np.size > 0 else None)
+        resid_final, vp_aux = prog.rc_fn(fitted_trainable, args)
     else:
         # A solver without a Gauss-Newton state (or max_steps=0): one call of the
         # jitted (output, J) the JVP rule uses.
-        (resid_final, vp_aux), (jac, _) = out_and_jac(flat_vec)
+        (resid_final, vp_aux), (jac, _) = prog.out_and_jac(flat_np, args)
 
-    if flat_vec.size > 0:
+    if flat_np.size > 0:
         jac_np = np.asarray(jac)
         # Covariance: pinv(J^T J) + small ridge.
         JtJ = jac_np.T @ jac_np
@@ -609,24 +499,10 @@ def least_squares_fit(
             # The optimizer worked in SEED coordinates but `fitted_pipeline` holds
             # real columns, so cov_raw must be pushed forward or every sigma on a
             # ranked column would be quoted in the wrong coordinates. One
-            # jacfwd of the reparameterization at the optimum does it; downstream
-            # (physical_summary, io) then needs no knowledge of any of this.
-            #
-            # Flatten with the SAME filter that defined the trainable vector. Filtering
-            # by eqx.is_inexact_array instead also flattened the leaves held OUT of the
-            # LM -- the VarPro-solved continuum coefficients, frozen absorber leaves --
-            # so G gained extra rows, cov_raw grew past the parameter count, and every
-            # parameter flattened AFTER the first such leaf (continuum knot locations,
-            # wave offsets) read its sigma from the wrong row: measured sigma = 0 for a
-            # wave offset under VarPro + ColumnRank. Absorbers, flattened first, were
-            # unaffected, which is why ranked fits looked fine.
-            def _applied_flat(flat):
-                t = _unflatten_trainable(flat, flat_template)
-                return _flatten_trainable(
-                    eqx.filter(apply_reparameterizations(_cons, eqx.combine(t, static)),
-                               filter_fn))
-
-            G = np.asarray(jax.jit(jax.jacfwd(_applied_flat))(flat_vec))
+            # jacfwd of the reparameterization at the optimum does it
+            # (_LMProgram.reparam_jac); downstream (physical_summary, io) then needs
+            # no knowledge of any of this.
+            G = np.asarray(prog.reparam_jac(flat_np, args))
             cov_raw = G @ cov_raw @ G.T
     else:
         jac_np = np.zeros((0, 0))
@@ -666,17 +542,25 @@ def least_squares_fit(
 # JointPipeline has one per dataset, evaluated on its view), VarPro per dataset
 # ----------------------------------------------------------------------------
 
+# The per-dataset entries a compiled LM program closes over: geometry and flags, fixed
+# by its cache key (_dataset_token). Everything numeric that is not geometry rides in
+# d["data"]: compiled in by content under _LM_BAKE, else a program argument.
+_STATIC_DATASET_KEYS = ("k", "varpro", "chunked", "n_wave", "sel", "plan", "chunk_idx")
+
 
 def _fit_datasets(pipeline, spectra, windows_list, weights_for,
                   marginalize_continuum, continuum_prior) -> list[dict]:
-    """Static per-dataset arrays for the LM residual (see tahr.joint).
+    """Per-dataset inputs of the LM residual (see tahr.joint): the static geometry
+    (``_STATIC_DATASET_KEYS``) and ``data``, the arrays the compiled LM compiles in
+    (``_LM_BAKE``) or takes as arguments.
 
     The VarPro marginal is block-diagonal across datasets (each dataset's continuum
     coefficients touch only its own pixels), so solving it per dataset is exact.
 
     ``plan`` is the dataset's :class:`tahr.restricted.RestrictedPlan` (the model at
     the likelihood pixels only, exact), or None where it declines the geometry --
-    then the full-grid path below is used."""
+    then the full-grid path below is used, and ``data`` carries the full-grid arrays
+    that path reads."""
     from .linear_marginal import ContinuumPrior, continuum_prior_arrays
     from .lsf import InstrumentLSF
     from .restricted import build_restricted_plan
@@ -693,30 +577,34 @@ def _fit_datasets(pipeline, spectra, windows_list, weights_for,
         sel = np.flatnonzero(w_np > 0)
         n_wave = int(len(sp.wave_aa))
         varpro = bool(marginalize_continuum and cont is not None)
-        d = {"k": k, "w_np": w_np, "w": jnp.asarray(w_np),
-             "flux": jnp.asarray(sp.flux), "wave": jnp.asarray(sp.wave_aa),
-             "chunked": isinstance(lsf, InstrumentLSF), "varpro": varpro,
-             "n_wave": n_wave, "sel": jnp.asarray(sel), "w_S": jnp.asarray(w_np[sel]),
-             "flux_S": jnp.asarray(np.asarray(sp.flux, np.float64)[sel]),
-             "plan": build_restricted_plan(lsf, sp.wave_aa, sel,
-                                           cont if varpro else None)}
+        plan = build_restricted_plan(lsf, sp.wave_aa, sel, cont if varpro else None)
+        w_S = w_np[sel]
+        d = {"k": k, "w_np": w_np, "chunked": isinstance(lsf, InstrumentLSF),
+             "varpro": varpro, "n_wave": n_wave, "sel_np": sel, "sel": jnp.asarray(sel),
+             "plan": plan}
+        data = {"w_S": w_S, "flux_S": np.asarray(sp.flux, np.float64)[sel]}
+        if not varpro and plan is None:
+            data.update(w=w_np, flux=sp.flux, wave=sp.wave_aa)
         if varpro:
             mu, sig, names = continuum_prior_arrays(
                 cont, continuum_prior or ContinuumPrior(), piece_offset=piece_offs[k])
-            d.update(mu=jnp.asarray(mu), sig=jnp.asarray(sig), names=names,
-                     inv_var_S=d["w_S"] * d["w_S"])
-            if d["plan"] is None:
-                d.update(
-                    chunk_idx=(jnp.asarray(lsf.chunk_indices_flat) if d["chunked"]
-                               else None),
-                    lsf_base=jnp.asarray(lsf(jnp.zeros(n_wave, dtype=jnp.float64))))
+            d["names"] = names
+            data.update(mu=mu, sig=sig, inv_var_S=w_S * w_S)
+            if plan is None:
+                d["chunk_idx"] = (jnp.asarray(lsf.chunk_indices_flat) if d["chunked"]
+                                  else None)
+                data.update(wave=sp.wave_aa,
+                            lsf_base=lsf(jnp.zeros(n_wave, dtype=jnp.float64)))
+        # device_put only -- no eager XLA op, nothing to compile
+        d["data"] = {name: jnp.asarray(v) for name, v in data.items()}
         out.append(d)
     return out
 
 
-def _dataset_rows(d, view, tau=None):
-    """``(row blocks, aux)`` of one dataset: weighted pixels (+ its VarPro prior rows),
-    and ``(ĉ, chol L)`` under VarPro (else None).
+def _dataset_rows(d, dd, view, tau=None):
+    """``(row blocks, aux)`` of one dataset -- static entries ``d``, arrays ``dd`` (its
+    ``data``): weighted pixels (+ its VarPro prior rows), and ``(ĉ, chol L)`` under
+    VarPro (else None).
 
     The non-VarPro block keeps one row per spectrum pixel (zero off the mask) on the
     restricted path too: optimistix's rms-norm Cauchy test averages over every row,
@@ -728,34 +616,50 @@ def _dataset_rows(d, view, tau=None):
             m0_S, M_S = plan.affine_parts_from_tau(view, plan.tau(view) if tau is None
                                                    else tau)
         else:
-            m0_full, M_rows = model_affine_parts(view, d["wave"], chunk_idx=d["chunk_idx"],
-                                                 lsf_base=d["lsf_base"])
+            m0_full, M_rows = model_affine_parts(view, dd["wave"], chunk_idx=d["chunk_idx"],
+                                                 lsf_base=dd["lsf_base"])
             m0_S = m0_full[d["sel"]]
             M_S = M_rows[:, d["sel"]].T
-        _, chat, chol_L = marginal_loglike(d["flux_S"] - m0_S, M_S, d["inv_var_S"],
-                                           d["mu"], d["sig"])
-        return ([d["w_S"] * (m0_S + M_S @ chat - d["flux_S"]), (chat - d["mu"]) / d["sig"]],
+        _, chat, chol_L = marginal_loglike(dd["flux_S"] - m0_S, M_S, dd["inv_var_S"],
+                                           dd["mu"], dd["sig"])
+        return ([dd["w_S"] * (m0_S + M_S @ chat - dd["flux_S"]),
+                 (chat - dd["mu"]) / dd["sig"]],
                 (chat, chol_L))
     if plan is not None:
         model_S = plan.model_at_sel_from_tau(view, plan.tau(view) if tau is None else tau)
-        r_S = d["w_S"] * (model_S - d["flux_S"])
+        r_S = dd["w_S"] * (model_S - dd["flux_S"])
         return [jnp.zeros(d["n_wave"], r_S.dtype).at[d["sel"]].set(r_S)], None
-    model_flux = view._call_chunked(d["wave"]) if d["chunked"] else view(d["wave"])
-    return [d["w"] * (model_flux - d["flux"])], None
+    model_flux = view._call_chunked(dd["wave"]) if d["chunked"] else view(dd["wave"])
+    return [dd["w"] * (model_flux - dd["flux"])], None
+
+
+@jax.jit
+def _bounded_inv_jit(y, lo, hi):
+    """:func:`bounded_inv` with per-element bounds, as ONE compiled call (cached per
+    length) -- not a handful of eager ops per continuum piece. Bit-identical to the
+    eager per-piece evaluation (tested): the same elementwise ops on the same IEEE
+    doubles, and no multiply-add for XLA to contract into an FMA under jit. (That
+    contraction is why moving eager arithmetic into a jit is NOT exact in general --
+    ``a + b*c`` differs in ~1/4 of elements -- and why ColumnRank's eager invert /
+    apply stay eager. NumPy is no substitute either: its log differs from XLA's by an
+    ulp in ~0.1% of inputs.)"""
+    return bounded_inv(y, lo, hi)
 
 
 def _clipped_coef_pieces(pieces, vals):
     """Write knot values into pieces, clipped into each piece's coef_bounds."""
-    new_pieces, idx0, clipped_any = [], 0, False
-    for piece in pieces:
-        nk = len(piece.knot_coef_raw)
-        v = vals[idx0:idx0 + nk]
+    nks = [len(piece.knot_coef_raw) for piece in pieces]
+    bounds = [(float(piece.coef_bounds[0]), float(piece.coef_bounds[1])) for piece in pieces]
+    lo = np.concatenate([np.full(nk, b[0]) for nk, b in zip(nks, bounds)] + [np.zeros(0)])
+    hi = np.concatenate([np.full(nk, b[1]) for nk, b in zip(nks, bounds)] + [np.zeros(0)])
+    v = np.asarray(vals, np.float64)[:lo.size]
+    clipped_any = bool(np.any(v < lo) or np.any(v > hi))
+    new_raw = np.asarray(_bounded_inv_jit(np.clip(v, lo, hi), lo, hi))
+    new_pieces, idx0 = [], 0
+    for piece, nk in zip(pieces, nks):
+        new_pieces.append(eqx.tree_at(lambda p: p.knot_coef_raw, piece,
+                                      jnp.asarray(new_raw[idx0:idx0 + nk])))
         idx0 += nk
-        lo_c, hi_c = float(piece.coef_bounds[0]), float(piece.coef_bounds[1])
-        if np.any(v < lo_c) or np.any(v > hi_c):
-            clipped_any = True
-        new_raw = bounded_inv(jnp.asarray(np.clip(v, lo_c, hi_c)), lo_c, hi_c)
-        new_pieces.append(eqx.tree_at(lambda p: p.knot_coef_raw, piece, jnp.asarray(new_raw)))
     return tuple(new_pieces), clipped_any
 
 
@@ -796,6 +700,355 @@ def _varpro_writeback(fitted, datasets, vp_aux, joint):
 
 
 # ----------------------------------------------------------------------------
+# The compiled LM, cached on the static structure of a fit
+# ----------------------------------------------------------------------------
+
+# Reason codes inside the loop (numeric under jit); least_squares_fit maps them to
+# the _REASON_* strings.
+_R_CONTINUING = 0
+_R_CAUCHY = 1
+_R_FTOL = 2
+_R_GTOL = 3
+
+# Most recently used programs, by structure key. Each holds its jitted functions, so
+# JAX's own trace and executable caches (keyed on those functions) live as long as
+# the entry does.
+_PROGRAMS: OrderedDict = OrderedDict()
+_PROGRAM_CACHE_SIZE = 8
+
+
+def _is_jax_array(x) -> bool:
+    return isinstance(x, jax.Array)
+
+
+class _Uncacheable(Exception):
+    """A static value with no content-based hash: the fit builds a fresh program."""
+
+
+def _token(x):
+    """Hashable, content-based token of a STATIC value: one that a compiled program
+    bakes in as a constant (NumPy arrays by content)."""
+    if x is None or isinstance(x, (bool, int, float, complex, str, bytes)):
+        return (type(x).__name__, x)
+    if isinstance(x, (np.ndarray, np.generic, jax.Array)):
+        a = np.ascontiguousarray(np.asarray(x))
+        return ("array", a.dtype.str, a.shape, hashlib.sha1(a.tobytes()).hexdigest())
+    if isinstance(x, (tuple, list)):
+        return (type(x).__name__, tuple(_token(v) for v in x))
+    if isinstance(x, dict):
+        return ("dict", tuple((k, _token(x[k])) for k in sorted(x)))
+    try:
+        hash(x)
+    except TypeError:
+        raise _Uncacheable(type(x).__name__) from None
+    return ("object", x)
+
+
+def _tree_token(tree):
+    """Structure + leaf VALUES of a static pytree (its treedef carries the
+    ``eqx.field(static=True)`` values)."""
+    leaves, treedef = jax.tree_util.tree_flatten(tree)
+    return (treedef, tuple(_token(L) for L in leaves))
+
+
+def _aval_token(tree):
+    """Structure + leaf shapes / dtypes of a pytree that is passed as an ARGUMENT
+    (its values are not part of the program)."""
+    leaves, treedef = jax.tree_util.tree_flatten(tree)
+    return (treedef, tuple((tuple(np.shape(L)), np.dtype(L.dtype).str
+                            if hasattr(L, "dtype") else type(L).__name__,
+                            bool(getattr(L, "weak_type", False))) for L in leaves))
+
+
+def _dataset_token(d):
+    plan = d["plan"]
+    return (d["k"], d["varpro"], d["chunked"], d["n_wave"], _token(d["sel_np"]),
+            None if plan is None else plan.fingerprint(), "chunk_idx" in d)
+
+
+def _lm_program(*, jac_mode, solver, joint, datasets, constraints, r_min,
+                static_rest, trainable, args, settings):
+    """The :class:`_LMProgram` for this fit: from the cache when an earlier call had
+    the same key, else built (and cached when the key is hashable).
+
+    The key is everything a program bakes in: the Jacobian mode, the pipeline's
+    static half (treedef with its static fields, non-array leaves by value), the
+    shapes of the initial parameters, each dataset's geometry (pixel selection,
+    restricted plan), the constraints, the solver and the constraint-row threshold;
+    and ``args = (static_arrays, data)`` with ``settings = (max_steps, ftol, gtol)``
+    by content under :data:`_LM_BAKE` (else by shape: they are arguments)."""
+    bake = bool(_LM_BAKE)
+    try:
+        values = ((_tree_token(args), _token(settings)) if bake
+                  else (_aval_token(args),))
+        key = (bake, jac_mode, joint, _tree_token(static_rest), _aval_token(trainable),
+               values, tuple(_dataset_token(d) for d in datasets), _token(constraints),
+               r_min if constraints else None, _tree_token(solver))
+        hash(key)
+    except (_Uncacheable, TypeError):
+        key = None
+    if key is not None:
+        prog = _PROGRAMS.get(key)
+        if prog is not None:
+            _PROGRAMS.move_to_end(key)
+            return prog
+    prog = _LMProgram(jac_mode=jac_mode, solver=solver, joint=joint, datasets=datasets,
+                      constraints=constraints, r_min=r_min, static_rest=static_rest,
+                      template=trainable, bake=(args, settings) if bake else None)
+    if key is not None:
+        _PROGRAMS[key] = prog
+        while len(_PROGRAMS) > _PROGRAM_CACHE_SIZE:
+            _PROGRAMS.popitem(last=False)
+    return prog
+
+
+class _LMProgram:
+    """The jitted pieces of one LM fit (see :func:`_lm_program`).
+
+    Closes over geometry -- the restricted plans' index arrays and kernels, the
+    pipeline's static half, the constraints, the solver -- and, when ``bake`` is
+    given (:data:`_LM_BAKE`), over ``bake = (args, settings)`` too: the values the
+    uncached code compiled in as constants. ``y0`` (the trainable pytree) is always an
+    argument. ``args = (static_arrays, data)`` holds the pipeline's other jax arrays and,
+    per dataset, the weights, flux and continuum prior; ``settings = (max_steps, ftol,
+    gtol)``. Every method takes them, and ignores them when baked:
+
+    * ``run(y0, args, settings)`` -- the whole LM: solver init, the while loop, and
+      J / residual / aux read from the final state;
+    * ``out_and_jac(x, args)`` -- the JVP rule's ``((residual, aux), J)`` at a flat x;
+    * ``rc_fn(t, args)`` -- the residual itself (the reference path evaluates it
+      eagerly after the loop, with ``args`` as given);
+    * ``reparam_jac(x, args)`` -- d(reparameterized trainable)/dx, for the ColumnRank
+      covariance push-forward.
+    """
+
+    def __init__(self, *, jac_mode, solver, joint, datasets, constraints, r_min,
+                 static_rest, template, bake=None):
+        from optimistix._misc import NoneAux
+
+        from .constraints import apply_reparameterizations, constraint_rows
+
+        ds = [{k: d[k] for k in _STATIC_DATASET_KEYS if k in d} for d in datasets]
+        cons = tuple(constraints)
+
+        def model_of(t, static_arrays):
+            return eqx.combine(t, static_arrays, static_rest)
+
+        def rows(model, data, taus=None):
+            """(weighted residual, aux) of a built model; aux holds the VarPro (ĉ,
+            chol L) of every marginalized dataset, in dataset order. ``taus`` (one
+            optical-depth vector per dataset, at its plan's eval pixels) is the
+            block-sparse Jacobian's entry point; None evaluates tau here."""
+            parts, aux = [], []
+            for i, (d, dd) in enumerate(zip(ds, data)):
+                view = model.view(d["k"]) if joint else model
+                r, a = _dataset_rows(d, dd, view, None if taus is None else taus[i])
+                parts += r
+                if a is not None:
+                    aux.append(a)
+            if cons:
+                parts.append(constraint_rows(cons, model, r_min))
+            return jnp.concatenate(parts), tuple(aux)
+
+        def rc_fn(t, args):
+            return rows(apply_reparameterizations(cons, model_of(t, args[0])), args[1])
+
+        make_wrapped = out_and_jac = None
+        if jac_mode == "blocksparse":
+            def _tau_fn(i):
+                def tau_i(t, args):
+                    model = model_of(t, args[0])
+                    out = []
+                    for d in ds:
+                        view = model.view(d["k"]) if joint else model
+                        out.append(view.absorbers[i].tau(d["plan"].wave_tau(view)))
+                    return tuple(out)
+                return tau_i
+
+            make_wrapped, out_and_jac = _blocksparse_jacobian(
+                lambda taus, t, args: rows(model_of(t, args[0]), args[1], taus),
+                [_tau_fn(i) for i in range(len(template.absorbers))],
+                _absorber_index_sets(template), template)
+        elif jac_mode == "dense":
+            make_wrapped, out_and_jac = _dense_jacobian(rc_fn, template)
+
+        # Every Gauss-Newton-family solver keeps f_info (residual + Jacobian operator)
+        # and aux at its last ACCEPTED iterate -- which is exactly the y it returns.
+        read_state = (jac_mode != "linearize"
+                      and isinstance(solver, optx.AbstractGaussNewton))
+        options: dict = {"jac": "fwd"}
+        tags: frozenset = frozenset()
+
+        def _cost(state):
+            return 0.5 * jnp.sum(state.f_info.residual ** 2)
+
+        def _grad_max(state):
+            grad = state.f_info.compute_grad()
+            # Skip zero-size leaves: a component can legitimately contribute no free
+            # parameters (e.g. a continuum piece with n_interior_knots=0 has an empty
+            # knot_loc_raw), and jnp.max over an empty array has no identity.
+            leaves = [L for L in jax.tree_util.tree_leaves(grad) if np.size(L) > 0]
+            if not leaves:
+                return jnp.array(0.0)
+            return jnp.max(jnp.stack([jnp.max(jnp.abs(L)) for L in leaves]))
+
+        def run(y0, args, max_steps, ftol, gtol):
+            # Manual LM loop using optimistix's solver primitives directly, so LM
+            # trust-region / damping state persists across iterations (a chunked
+            # restart-each-chunk approach loses this and stalls). The loop adds two
+            # extra termination criteria (ftol, gtol) on top of optimistix's cauchy.
+            if jac_mode == "linearize":
+                # Optimistix's solver.step expects fn to return (out, aux).
+                lm_fn = NoneAux(lambda t, _aux: rc_fn(t, args)[0])
+                f_struct, aux_struct = jax.eval_shape(lambda: lm_fn(y0, None))
+            else:
+                # The aux (VarPro ĉ, chol L) rides optimistix's has_aux channel, so the
+                # final solver state holds it at the optimum alongside the residual
+                # and J.
+                wrapped = make_wrapped(args)
+
+                def lm_fn(t, _args):
+                    return wrapped(t)
+
+                # Shapes from the jitted (output, J) the JVP rule calls: this traces it
+                # once, and optimistix's init and the loop body then reuse that trace.
+                (f_struct, aux_struct), _ = jax.eval_shape(out_and_jac,
+                                                           _flatten_trainable(y0), args)
+            init_state = solver.init(lm_fn, y0, None, options, f_struct, aux_struct, tags)
+
+            # Optimistix's solver state contains a FunctionLinearOperator wrapping a
+            # jaxpr (non-traceable). Split into dynamic (arrays) and static halves; only
+            # the dynamic half is carried through ``lax.while_loop``. Recombine inside
+            # the body to call ``solver.step``. This mirrors what optimistix's own
+            # ``_iterate`` does internally.
+            dynamic_init_state, static_state = eqx.partition(init_state, eqx.is_array)
+            init_carry = (
+                y0,                           # y
+                dynamic_init_state,           # solver state (arrays only)
+                jnp.array(jnp.inf),           # prev_loss (only updates on accepted steps)
+                jnp.array(0, dtype=jnp.int32),  # prev_num_accepted (for change detection)
+                jnp.array(0, dtype=jnp.int32),  # num_steps (LM iterations, incl. rejected)
+                jnp.array(_R_CONTINUING, dtype=jnp.int32),
+            )
+
+            def cond_fn(carry):
+                _, _, _, _, num_steps, reason_code = carry
+                return (reason_code == _R_CONTINUING) & (num_steps < max_steps)
+
+            def body_fn(carry):
+                y, dynamic_state, prev_loss, prev_accepted, num_steps, _ = carry
+                state = eqx.combine(static_state, dynamic_state)
+                new_y, new_state, _aux = solver.step(lm_fn, y, None, options, state, tags)
+                new_steps = num_steps + 1
+
+                # Did this LM iteration actually accept its proposed step? When the
+                # trust region rejects the step, ``state.f_info`` is held over from
+                # the previous iteration — so loss and gradient haven't changed and
+                # ftol/gtol must NOT be evaluated against the stale comparison.
+                step_accepted = new_state.num_accepted_steps > prev_accepted
+
+                cauchy_fired = new_state.terminate
+
+                # ftol: relative loss change vs. previous accepted step.
+                cur_loss = _cost(new_state)
+                ftol_threshold = ftol * jnp.maximum(jnp.abs(prev_loss), 1.0)
+                ftol_fired = (
+                    step_accepted
+                    & jnp.isfinite(prev_loss)
+                    & (jnp.abs(cur_loss - prev_loss) < ftol_threshold)
+                )
+
+                # gtol: max-norm gradient (J^T r). Only meaningful on accepted steps.
+                gtol_fired = step_accepted & (_grad_max(new_state) < gtol)
+
+                new_reason = jnp.where(
+                    cauchy_fired, _R_CAUCHY,
+                    jnp.where(ftol_fired, _R_FTOL,
+                    jnp.where(gtol_fired, _R_GTOL, _R_CONTINUING)),
+                ).astype(jnp.int32)
+
+                # prev_loss tracks the last accepted-step loss.
+                new_prev_loss = jnp.where(step_accepted, cur_loss, prev_loss)
+                new_dynamic_state, _new_static_state = eqx.partition(new_state,
+                                                                     eqx.is_array)
+                return (
+                    new_y,
+                    new_dynamic_state,
+                    new_prev_loss,
+                    new_state.num_accepted_steps.astype(jnp.int32),
+                    new_steps,
+                    new_reason,
+                )
+
+            y, dyn, loss, _acc, steps, reason = jax.lax.while_loop(cond_fn, body_fn,
+                                                                   init_carry)
+            at_optimum = None
+            if read_state:
+                # J / residual / aux at the returned y, straight from the final state:
+                # no post-fit evaluation (and no post-fit compile) at all. J @ I of the
+                # dense-Jacobian operator is J itself.
+                fstate = eqx.combine(static_state, dyn)
+                at_optimum = (fstate.f_info.jac.as_matrix(), fstate.f_info.residual,
+                              fstate.aux)
+            return (y, loss, steps, reason), at_optimum
+
+        mask = jax.tree_util.tree_map(lambda x: x is not None, template,
+                                      is_leaf=lambda x: x is None)
+
+        def applied_flat(flat, static_arrays):
+            # Flatten with the SAME mask that defined the trainable vector. Filtering
+            # by eqx.is_inexact_array instead also flattened the leaves held OUT of the
+            # LM -- the VarPro-solved continuum coefficients, frozen absorber leaves --
+            # so G gained extra rows, cov_raw grew past the parameter count, and every
+            # parameter flattened AFTER the first such leaf (continuum knot locations,
+            # wave offsets) read its sigma from the wrong row: measured sigma = 0 for a
+            # wave offset under VarPro + ColumnRank. Absorbers, flattened first, were
+            # unaffected, which is why ranked fits looked fine.
+            t = _unflatten_trainable(flat, template)
+            return _flatten_trainable(eqx.filter(
+                apply_reparameterizations(cons, model_of(t, static_arrays)), mask))
+
+        self.jac_mode = jac_mode
+        self.rc_fn = rc_fn
+        if bake is None:
+            run_jit = jax.jit(run)
+            g_jit = jax.jit(jax.jacfwd(applied_flat))
+
+            def run_(y0, args, settings):
+                max_steps, ftol, gtol = settings
+                return run_jit(y0, args, np.int32(max_steps), np.float64(ftol),
+                               np.float64(gtol))
+
+            def oaj_(x, args):
+                return out_and_jac(x, args)
+
+            def reparam_(flat, args):
+                return g_jit(flat, args[0])
+        else:
+            # Concrete values closed over by a jit are compile-time constants, as the
+            # uncached code's closures were.
+            b_args, b_settings = bake
+            run_jit = jax.jit(lambda y0: run(y0, b_args, *b_settings))
+            oaj_jit = (None if out_and_jac is None
+                       else jax.jit(lambda x: out_and_jac(x, b_args)))
+            g_jit = jax.jit(lambda flat: jax.jacfwd(applied_flat)(flat, b_args[0]))
+
+            def run_(y0, args, settings):
+                return run_jit(y0)
+
+            def oaj_(x, args):
+                return oaj_jit(x)
+
+            def reparam_(flat, args):
+                return g_jit(flat)
+
+        self.run = run_
+        self.out_and_jac = oaj_
+        self.reparam_jac = reparam_
+        self._run_jit = run_jit
+
+
+# ----------------------------------------------------------------------------
 # Jacobians of the LM residual
 # ----------------------------------------------------------------------------
 
@@ -804,10 +1057,10 @@ def _with_dense_jvp(primal, out_and_jac):
     """``primal(t) -> (residual, aux)`` wrapped in a ``custom_jvp`` whose JVP is
     ``J @ dt``, with ``(output, J)`` from ``out_and_jac(flat_params)``.
 
-    ``out_and_jac`` is jitted and built once per fit: optimistix traces the JVP rule
-    twice (its ``init`` and the loop body), and :func:`least_squares_fit` takes the
-    residual's shape from it as well, so the expensive trace -- the model's JVP along
-    every parameter -- happens once and is reused from JAX's trace cache."""
+    ``out_and_jac`` calls a jitted function: optimistix traces the JVP rule twice (its
+    ``init`` and the loop body), and :class:`_LMProgram` takes the residual's shape
+    from it as well, so the expensive trace -- the model's JVP along every parameter
+    -- happens once and is reused from JAX's trace cache."""
     f = jax.custom_jvp(primal)
 
     @f.defjvp
@@ -821,10 +1074,12 @@ def _with_dense_jvp(primal, out_and_jac):
 
 
 def _dense_jacobian(rc_fn, template):
-    """``rc_fn(t) -> (residual, aux)`` wrapped in a ``custom_jvp`` whose JVP is
+    """``rc_fn(t, args) -> (residual, aux)`` wrapped in a ``custom_jvp`` whose JVP is
     ``J @ dt``, with the dense Jacobian ``J`` formed in the PRIMAL pass (a vmap of
     jvp over the parameter basis -- exactly what ``jax.jacfwd`` does). Returns
-    ``(wrapped, out_and_jac)``; see :func:`_with_dense_jvp`.
+    ``(make_wrapped, out_and_jac)``: ``out_and_jac(x, args)`` is jitted, and
+    ``make_wrapped(args)`` is the residual of ``t`` at those arguments; see
+    :func:`_with_dense_jvp`.
 
     Optimistix linearizes the residual every LM iteration and keeps the
     linearization's saved residuals -- every chunk pixel's Voigt and LSF
@@ -835,15 +1090,19 @@ def _dense_jacobian(rc_fn, template):
     with it; and the final state hands back J, the residual and the aux (VarPro ĉ,
     chol L) at the optimum, with no post-fit evaluation. Same derivatives, same LM
     algorithm: equal to rounding."""
-    def rc_flat(flat):
-        return rc_fn(_unflatten_trainable(flat, template))
+    def rc_flat(flat, args):
+        return rc_fn(_unflatten_trainable(flat, template), args)
 
     @jax.jit
-    def out_and_jac(x):
+    def out_and_jac(x, args):
         basis = jnp.eye(x.shape[0], dtype=x.dtype)
-        return jax.vmap(lambda v: jax.jvp(rc_flat, (x,), (v,)), out_axes=(None, -1))(basis)
+        return jax.vmap(lambda v: jax.jvp(lambda xx: rc_flat(xx, args), (x,), (v,)),
+                        out_axes=(None, -1))(basis)
 
-    return _with_dense_jvp(rc_fn, out_and_jac), out_and_jac
+    def make_wrapped(args):
+        return _with_dense_jvp(lambda t: rc_fn(t, args), lambda x: out_and_jac(x, args))
+
+    return make_wrapped, out_and_jac
 
 
 def _absorber_index_sets(template) -> list[np.ndarray]:
@@ -867,9 +1126,9 @@ def _absorber_index_sets(template) -> list[np.ndarray]:
 
 
 def _blocksparse_jacobian(g_fn, tau_fns, index_sets, template):
-    """As :func:`_dense_jacobian`, for a residual ``g(tau(t), t)`` whose optical depth
-    is a sum over absorbers, ``tau = sum_i tau_i(t)`` (a tuple: one vector per
-    dataset). By the chain rule
+    """As :func:`_dense_jacobian`, for a residual ``g(tau(t), t, args)`` whose optical
+    depth is a sum over absorbers, ``tau = sum_i tau_i(t, args)`` (a tuple: one vector
+    per dataset). By the chain rule
 
         J = dg/dtau . sum_i dtau_i/dtheta  +  dg/dtheta |_tau
 
@@ -879,7 +1138,7 @@ def _blocksparse_jacobian(g_fn, tau_fns, index_sets, template):
     basis tangents as ``jax.jacfwd`` does, and only the post-Voigt map g (exp,
     continuum, LSF, VarPro solve, constraint rows) is pushed along all n_params
     columns. Exact: the same derivatives, summed in a different order. Returns
-    ``(wrapped, out_and_jac)``; see :func:`_with_dense_jvp`."""
+    ``(make_wrapped, out_and_jac)``; see :func:`_dense_jacobian`."""
     def unflat(flat):
         return _unflatten_trainable(flat, template)
 
@@ -890,17 +1149,17 @@ def _blocksparse_jacobian(g_fn, tau_fns, index_sets, template):
         return acc
 
     @jax.jit
-    def out_and_jac(x):
+    def out_and_jac(x, args):
         t = unflat(x)
         n = x.shape[0]
         eye = jnp.eye(n, dtype=x.dtype)
         taus, T = [], None
         for tf, idx in zip(tau_fns, index_sets):
             if idx.size == 0:
-                taus.append(tf(t))
+                taus.append(tf(t, args))
                 continue
             ti, Ti = jax.vmap(
-                lambda v, tf=tf: jax.jvp(lambda ff: tf(unflat(ff)), (x,), (v,)),
+                lambda v, tf=tf: jax.jvp(lambda ff: tf(unflat(ff), args), (x,), (v,)),
                 out_axes=(None, -1))(eye[idx])
             taus.append(ti)
             if T is None:
@@ -910,16 +1169,17 @@ def _blocksparse_jacobian(g_fn, tau_fns, index_sets, template):
         if T is None:
             T = tuple(jnp.zeros((a.shape[0], n), x.dtype) for a in tau)
         return jax.vmap(
-            lambda vx, vt: jax.jvp(lambda ta, xx: g_fn(ta, unflat(xx)), (tau, x),
+            lambda vx, vt: jax.jvp(lambda ta, xx: g_fn(ta, unflat(xx), args), (tau, x),
                                    (vt, vx)),
             in_axes=(0, -1), out_axes=(None, -1))(eye, T)
 
-    def primal(t):
-        return g_fn(_sum([tf(t) for tf in tau_fns]), t)
+    def make_wrapped(args):
+        def primal(t):
+            return g_fn(_sum([tf(t, args) for tf in tau_fns]), t, args)
 
-    return _with_dense_jvp(primal, out_and_jac), out_and_jac
+        return _with_dense_jvp(primal, lambda x: out_and_jac(x, args))
 
-
+    return make_wrapped, out_and_jac
 # ----------------------------------------------------------------------------
 # physical_summary: walk the pipeline and convert raw σ to physical σ
 # ----------------------------------------------------------------------------
