@@ -92,6 +92,109 @@ def _np_cubic_spline_eval(x_query, x_knots, y_knots, bc_type):
             + (t**3 - t) * M[idx + 1] * h2_6)
 
 
+class _BasisGroup:
+    """Continuum pieces whose spline basis is evaluated together (:meth:`NumpyLogPosterior.
+    _bases`): anchored edges, EVERY interior location sampled on a linear axis, and the
+    same knot count and boundary condition. ``loc_idx`` (n_g, n_int) are the location
+    entries of x; ``wq`` the pieces' eval-pixel wavelengths concatenated (``offs``)."""
+
+    __slots__ = ("pis", "n_k", "bc", "loc_idx", "lo", "hi", "d", "lo_d", "hi_d", "fi",
+                 "cap", "wq", "owner", "ar", "offs", "E")
+
+    def __init__(self, pis, pieces, loc_idx, wave_eval):
+        self.pis = tuple(pis)
+        p0 = pieces[pis[0]]
+        n_int = loc_idx.shape[1]
+        self.n_k, self.bc = n_int + 2, str(p0.bc_type)
+        self.loc_idx = loc_idx
+        self.lo = np.array([pieces[pi].dom_lo for pi in pis], np.float64)
+        self.hi = np.array([pieces[pi].dom_hi for pi in pis], np.float64)
+        # _sep_positions_np, row-wise: identical elementwise operations
+        self.d = (1e-3 * (self.hi - self.lo))[:, None]
+        self.lo_d = self.lo[:, None] + self.d
+        self.hi_d = self.hi[:, None] - self.d
+        i = np.arange(n_int, dtype=np.float64)[None, :]
+        self.fi = i
+        self.cap = self.hi[:, None] - self.d * (n_int - i)
+        sizes = [pieces[pi].eval_sel.shape[0] for pi in pis]
+        self.offs = np.concatenate([[0], np.cumsum(sizes)]).astype(np.int64)
+        self.wq = np.concatenate([wave_eval[pieces[pi].eval_sel] for pi in pis])
+        self.owner = np.repeat(np.arange(len(pis)), sizes)
+        self.ar = np.arange(self.wq.shape[0])
+        self.E = np.eye(self.n_k)
+
+    def knots(self, x):
+        """(n_g, n_k) knots: anchors + the min-gap projection of the sampled interior."""
+        p0 = np.clip(x[self.loc_idx], self.lo_d, self.hi_d)
+        p1 = np.maximum.accumulate(p0 - self.fi * self.d, axis=1) + self.fi * self.d
+        interior = np.minimum(p1, self.cap)
+        return np.concatenate([self.lo[:, None], interior, self.hi[:, None]], axis=1)
+
+    def basis(self, x):
+        """(sum of piece rows, n_k): every piece's cardinal-spline basis at its rows,
+        BITWISE equal to ``_np_cubic_spline_eval(wave, knots, e_k, bc)`` per column k
+        (same expressions, same per-column LAPACK solves, batched)."""
+        K = self.knots(x)
+        n, E = self.n_k, self.E
+        h = np.diff(K, axis=1)                                  # (n_g, n - 1)
+        n_g = K.shape[0]
+        if n == 2:
+            Mf = np.zeros((n_g, 2, 2))
+        elif self.bc == "natural":
+            m = n - 2
+            A = np.zeros((n_g, m, m))
+            ii = np.arange(m)
+            A[:, ii, ii] = 2.0 * (h[:, :-1] + h[:, 1:])
+            if m >= 2:
+                jj = np.arange(m - 1)
+                A[:, jj + 1, jj] = h[:, 1:-1]
+                A[:, jj, jj + 1] = h[:, 1:-1]
+            rhs = 6.0 * ((E[2:] - E[1:-1])[None] / h[:, 1:, None]
+                         - (E[1:-1] - E[:-2])[None] / h[:, :-1, None])
+            Mf = np.zeros((n_g, n, n))
+            Mf[:, 1:-1] = _solve_columns(A, rhs)
+        else:                                                   # clamped
+            A = np.zeros((n_g, n, n))
+            ii = np.arange(n)
+            A[:, ii, ii] = np.concatenate([2.0 * h[:, :1], 2.0 * (h[:, :-1] + h[:, 1:]),
+                                           2.0 * h[:, -1:]], axis=1)
+            jj = np.arange(n - 1)
+            A[:, jj, jj + 1] = h
+            A[:, jj + 1, jj] = h
+            rhs = np.concatenate([
+                6.0 * (E[1] - E[0])[None, None, :] / h[:, :1, None],
+                6.0 * ((E[2:] - E[1:-1])[None] / h[:, 1:, None]
+                       - (E[1:-1] - E[:-2])[None] / h[:, :-1, None]),
+                -6.0 * (E[-1] - E[-2])[None, None, :] / h[:, -1:, None],
+            ], axis=1)
+            Mf = _solve_columns(A, rhs)
+        own, ar = self.owner, self.ar
+        Kr = K[own]                                             # each row's own knots
+        xq = np.minimum(np.maximum(self.wq, Kr[:, 0]), Kr[:, -1])    # == np.clip
+        idx = (Kr <= xq[:, None]).sum(axis=1) - 1               # == searchsorted(right) - 1
+        np.clip(idx, 0, n - 2, out=idx)
+        x_lo = Kr[ar, idx]
+        h_seg = Kr[ar, idx + 1] - x_lo
+        t = (xq - x_lo) / h_seg
+        omt = 1.0 - t
+        h2_6 = (h_seg * h_seg / 6.0)[:, None]
+        B = np.zeros((xq.shape[0], n))
+        B[ar, idx] = omt                    # == omt * e_k[idx] + t * e_k[idx + 1] exactly
+        B[ar, idx + 1] = t
+        B += (omt**3 - omt)[:, None] * Mf[own, idx] * h2_6
+        B += (t**3 - t)[:, None] * Mf[own, idx + 1] * h2_6
+        return B
+
+
+def _solve_columns(A, rhs):
+    """(n_g, m, m) x (n_g, m, n_k) -> (n_g, m, n_k), one VECTOR-right-hand-side solve per
+    (piece, column): the very LAPACK call the per-column reference makes, so bit-equal."""
+    n_g, m, n_k = rhs.shape
+    Ab = np.broadcast_to(A[:, None], (n_g, n_k, m, m))
+    sol = np.linalg.solve(Ab, np.swapaxes(rhs, 1, 2)[..., None])[..., 0]
+    return np.swapaxes(sol, 1, 2)
+
+
 class _TauPlan:
     """Flat per-line index arrays for the fused optical depth (:func:`.voigt.tau_fused`).
 
@@ -380,10 +483,16 @@ class NumpyLogPosterior:
     follows ``spec.meta["sel_lsf"]`` (True when absent; the freeze-time
     :meth:`check_sel_lsf` sets it False on a mismatch); it applies to sorted, disjoint
     chunks only, like the column plan.
+
+    ``batched_basis`` evaluates the spline basis of every group of like-shaped pieces
+    with sampled knot locations in one batch (:class:`_BasisGroup`, bit-identical to
+    the per-piece, per-column :meth:`_piece_basis`). None (default) follows
+    ``spec.meta["batched_basis"]`` (True when absent).
     """
 
     def __init__(self, spec: FrozenModelSpec, *, restrict_columns: bool | None = None,
-                 fused_tau: bool | None = None, sel_lsf: bool | None = None):
+                 fused_tau: bool | None = None, sel_lsf: bool | None = None,
+                 batched_basis: bool | None = None):
         self.s = spec
         self._basis_cache: dict = {}     # per-piece basis when locations frozen
         # normalize kernels once (JAX renormalizes per call; sums are static)
@@ -411,6 +520,9 @@ class NumpyLogPosterior:
         if sel_lsf is None:
             sel_lsf = bool(spec.meta.get("sel_lsf", True))
         self._sel_lsf = self._build_sel_lsf() if sel_lsf else None
+        if batched_basis is None:
+            batched_basis = bool(spec.meta.get("batched_basis", True))
+        self._basis_groups = self._build_basis_groups() if batched_basis else None
 
     # ------------------------------------------------------------------ public
     def __call__(self, y):
@@ -581,13 +693,50 @@ class NumpyLogPosterior:
             self._basis_cache[pi] = B
         return B
 
+    def _build_basis_groups(self):
+        """:class:`_BasisGroup` per (knot count, bc_type) over the pieces whose interior
+        knot locations are ALL sampled on linear axes and whose edges are anchored; every
+        other piece (frozen locations: cached once; mixed; unanchored) keeps
+        :meth:`_piece_basis`. None without a continuum."""
+        cont = self.s.continuum
+        if cont is None:
+            return None
+        axis_log = np.asarray(self.s.axis_log, bool)
+        keyed = {}
+        for pi, piece in enumerate(cont.pieces):
+            locs = piece.loc_src
+            if (piece.anchor_edges and len(locs) > 0
+                    and all(kind == "x" and not axis_log[val] for kind, val in locs)):
+                keyed.setdefault((len(locs), str(piece.bc_type)), []).append(pi)
+        groups = []
+        for pis in keyed.values():
+            loc_idx = np.asarray([[int(v) for _, v in cont.pieces[pi].loc_src]
+                                  for pi in pis], np.int64)
+            groups.append(_BasisGroup(pis, cont.pieces, loc_idx,
+                                      np.asarray(self.s.wave_eval, np.float64)))
+        return tuple(groups)
+
+    def _bases(self, x, need=None):
+        """Each piece's basis at its eval rows, ``[(n_piece_eval, n_k) | None, ...]``;
+        ``need`` (per piece, optional) skips pieces nobody reads (a batched group still
+        evaluates all of its pieces in one go)."""
+        pieces = self.s.continuum.pieces
+        out = [None] * len(pieces)
+        for g in self._basis_groups or ():
+            B = g.basis(x)
+            for j, pi in enumerate(g.pis):
+                out[pi] = B[g.offs[j]:g.offs[j + 1]]
+        for pi, p in enumerate(pieces):
+            if out[pi] is None and (need is None or need[pi]):
+                out[pi] = self._piece_basis(pi, p, x)
+        return out
+
     def _continuum_parts(self, x):
         """(c0_eval, B (n_eval, n_c), per-column piece index) at the current x."""
         cont = self.s.continuum
         n_eval = self.s.wave_eval.shape[0]
         blocks, col_piece = [], []
-        for pi, piece in enumerate(cont.pieces):
-            Bp = self._piece_basis(pi, piece, x)
+        for pi, (piece, Bp) in enumerate(zip(cont.pieces, self._bases(x))):
             full = np.zeros((n_eval, Bp.shape[1]))
             full[piece.eval_sel, :] = Bp
             blocks.append(full)
@@ -762,10 +911,11 @@ class NumpyLogPosterior:
         """Design matrix on the plan's compact rows, ``(len(plan.rows), n_c)``."""
         plan = self._col_plan
         M = np.zeros((plan.rows.shape[0], plan.n_c))
-        for pi, piece in enumerate(self.s.continuum.pieces):
-            if plan.pieces[pi][2]:
-                self._plan_piece_columns(
-                    pi, e[piece.eval_sel, None] * self._piece_basis(pi, piece, x), M)
+        need = [bool(blocks) for _, _, blocks in plan.pieces]
+        for pi, (piece, Bp) in enumerate(zip(self.s.continuum.pieces,
+                                             self._bases(x, need))):
+            if need[pi]:
+                self._plan_piece_columns(pi, e[piece.eval_sel, None] * Bp, M)
         return M
 
     def _plan_piece_columns(self, pi, X, M):

@@ -1091,3 +1091,53 @@ def test_sel_lsf_freeze_time_check_falls_back(monkeypatch):
         (4, prob.n_params))
     with NumpyPoolBackend(fs, n_processes=2) as pool:
         np.testing.assert_array_equal(pool(ys), NumpyLogPosterior(fs, sel_lsf=False)(ys))
+
+
+# ---------------------------------------------------------------------------
+# Spline basis batched across pieces (sampled knot LOCATIONS)
+#
+# Pieces with anchored edges, every interior location sampled, and the same knot count and
+# boundary condition share one batched evaluation (_BasisGroup): row-wise min-gap
+# projection, one LAPACK vector solve per (piece, column) -- the very call the per-column
+# reference makes -- and the same per-element spline expressions. Contract: BITWISE equal
+# to _piece_basis, hence a bitwise-equal log-posterior.
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("case", list(_RESTRICTED_CASES) + ["chunked_sampledcont",
+                                                            "identity_marg_locs"])
+def test_batched_basis_bit_identical(case):
+    mk = _RESTRICTED_CASES.get(case) or (lambda: _parity_case(case))
+    prob, pipe, spec, windows = mk()
+    fs = freeze_model_spec(prob, pipe, spec, windows, verify=True)
+    new, old = NumpyLogPosterior(fs), NumpyLogPosterior(fs, batched_basis=False)
+    assert old._basis_groups is None
+    sampled = [pi for pi, p in enumerate(fs.continuum.pieces)
+               if p.loc_src and all(k == "x" for k, _ in p.loc_src)]
+    grouped = sorted(pi for g in new._basis_groups for pi in g.pis)
+    assert grouped == sampled                      # every sampled-location piece batched
+    rng = np.random.default_rng(13)
+    ys = prob.y_init[None, :] + 0.4 * rng.standard_normal((12, prob.n_params))
+    # and points where knots collapse onto each other / an edge: the min-gap projection
+    loc = [i for i, nm in enumerate(prob.param_names) if "_loc" in nm]
+    for v in (-9.0, 9.0):
+        y = prob.y_init.copy()
+        y[loc] = v
+        ys = np.vstack([ys, y])
+    for y in ys:
+        x, _ = new._y_to_x_and_logjac(y)
+        for a, b in zip(new._bases(x), old._bases(x)):
+            np.testing.assert_array_equal(a, b)
+    np.testing.assert_array_equal(new(ys), old(ys))
+
+
+def test_batched_basis_frozen_locations_fall_back():
+    """Frozen knot locations keep the per-piece path (computed once, cached)."""
+    prob, pipe, spec, windows = _RESTRICTED_CASES["cgm_knots2_constant"]()
+    prob = build_problem(pipe, spec, windows, ordering=[VelocityOrder([0, 1])],
+                         marginalize_continuum=True, sample_continuum_loc=False,
+                         continuum_prior=ContinuumPrior(sigma_frac=0.08))
+    fs = freeze_model_spec(prob, pipe, spec, windows, verify=True)
+    twin = NumpyLogPosterior(fs)
+    assert twin._basis_groups == ()
+    ys = prob.y_init[None, :] + 0.3 * np.random.default_rng(1).standard_normal(
+        (4, prob.n_params))
+    np.testing.assert_array_equal(twin(ys), NumpyLogPosterior(fs, batched_basis=False)(ys))
