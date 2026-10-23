@@ -89,10 +89,59 @@ def _np_cubic_spline_eval(x_query, x_knots, y_knots, bc_type):
             + (t**3 - t) * M[idx + 1] * h2_6)
 
 
-class NumpyLogPosterior:
-    """Callable ``(n,) -> float`` and ``(B, n) -> (B,)`` log-posterior."""
+class _ConvBlock:
+    """One (continuum piece, LSF chunk) pair of the restricted column plan.
 
-    def __init__(self, spec: FrozenModelSpec):
+    The piece's eval rows ``pos`` (pixels ``a + seg_off``, all inside the chunk's
+    ``[start, stop)``) are scattered into a dense segment ``[a, a + n_in)``; its
+    'full' convolution with the chunk kernel, read at ``m_idx = p - a + h``, is the
+    chunk's response at output pixel ``p``. ``rows`` are those outputs' positions in
+    the plan's compact row set. ``fill_pos``/``tail`` carry the edge-mode fill term
+    (``None`` unless pad_mode is "edge" AND the chunk's last pixel is a piece row)."""
+
+    __slots__ = ("pos", "contiguous", "seg_off", "n_in", "kernel", "rows", "m_idx",
+                 "fill_pos", "tail")
+
+    def __init__(self, pos, seg_off, n_in, kernel, rows, m_idx, fill_pos, tail):
+        self.pos = pos
+        self.contiguous = bool(np.array_equal(seg_off, np.arange(n_in)))
+        self.seg_off = seg_off
+        self.n_in = n_in
+        self.kernel = kernel
+        self.rows = rows
+        self.m_idx = m_idx
+        self.fill_pos = fill_pos
+        self.tail = tail
+
+
+class _ColumnPlan:
+    """Static geometry of the marginal design matrix on the chunked LSF path.
+
+    ``rows`` indexes ``sel_full`` (the likelihood pixels) and lists every row ANY
+    column can be nonzero on; the matrix is built compactly on those rows only (all
+    other rows of M are exactly zero, so they drop out of MᵀWM and MᵀW r0).
+    ``pieces[pi] = (col0, n_cols, blocks)``: the piece's columns
+    ``col0 .. col0 + n_cols`` and one :class:`_ConvBlock` per chunk it reaches."""
+
+    __slots__ = ("rows", "n_c", "pieces")
+
+    def __init__(self, rows, n_c, pieces):
+        self.rows = rows
+        self.n_c = n_c
+        self.pieces = pieces
+
+
+class NumpyLogPosterior:
+    """Callable ``(n,) -> float`` and ``(B, n) -> (B,)`` log-posterior.
+
+    ``restrict_columns`` (default True) builds the marginalized-continuum design
+    matrix from each column's own support (:meth:`_build_column_plan`); False keeps
+    the full-grid reference path (:meth:`_marginal_columns_full`), which the plan is
+    tested against and which remains the fallback for chunk layouts the plan does
+    not cover.
+    """
+
+    def __init__(self, spec: FrozenModelSpec, *, restrict_columns: bool = True):
         self.s = spec
         self._basis_cache: dict = {}     # per-piece basis when locations frozen
         # normalize kernels once (JAX renormalizes per call; sums are static)
@@ -104,6 +153,7 @@ class NumpyLogPosterior:
             self._kernels = ks
         else:
             self._kernels = None
+        self._col_plan = self._build_column_plan() if restrict_columns else None
 
     # ------------------------------------------------------------------ public
     def __call__(self, y):
@@ -337,6 +387,161 @@ class NumpyLogPosterior:
             out[start:start + L] = corrected
         return out[:n] if overrun else out
 
+    # ------------------------------------------- marginal columns (chunked LSF)
+    def _build_column_plan(self):
+        """Static plan for the marginal design matrix, or None if it does not apply.
+
+        Column k is ``M_k = LSF(S0(e ⊙ B_k)) − LSF(0)`` (``tahr.linear_marginal.
+        model_affine_parts``), i.e. the LINEAR part of the chunked LSF applied to an
+        input that is zero outside the column's piece. For chunks that are sorted and
+        disjoint (what ``tahr.lsf._merge_overlapping_chunks`` builds) the sequential
+        scan of :meth:`_lsf_apply` reduces exactly to, per output pixel ``p``:
+
+        * ``p`` inside chunk ``c``'s ``[start, stop)``, ``i = p − start``::
+
+              Σ_{j < chunk_len} z[start + j] · k_c[i + h − j]
+              + fill · Σ_{chunk_len ≤ j < max_chunk_len} k_c[i + h − j]
+
+          with ``h = (klen − 1) // 2`` ('same' alignment) and ``fill = z[stop − 1]``
+          in "edge" mode, 0 in "constant" mode (the constant 1.0 fill is LSF(0) and
+          cancels). The over-read tail is bounded by the GLOBAL ``max_chunk_len``,
+          exactly as the slice is -- the overrun padding only keeps that slice in
+          range and never reaches an in-chunk output, so neither does it here.
+        * ``p`` in no chunk: 0. The LSF passes such a pixel through, but JAX
+          scatters the column input only at chunk pixels (``model_affine_parts`` with
+          ``chunk_idx = lsf.chunk_indices_flat``), so it is 0 there; the twin's eval
+          pixels outside every chunk (``freeze_model_spec``'s whole-window keep for an
+          overrunning chunk) must not leak into M, and here they cannot.
+
+        Earlier chunks never write a later chunk's in-chunk pixels (their tail
+        restore writes ``orig``, i.e. unchanged values), which is what makes the
+        per-chunk form exact; it needs sorted, disjoint, in-grid chunks, and returns
+        None (full-grid fallback) otherwise. Each column therefore only needs its
+        piece's eval rows convolved, read at the likelihood rows within the kernel
+        half-width -- not the whole ``max_chunk_len`` slice of every chunk the piece
+        touches, on two full-grid temporaries, per column, per call.
+        """
+        s = self.s
+        cont = s.continuum
+        if (s.mode != "chunked" or cont is None or not cont.marginal
+                or self._kernels is None or len(s.chunk_starts) == 0):
+            return None
+        starts = np.asarray(s.chunk_starts, np.int64)
+        stops = np.asarray(s.chunk_stops, np.int64)
+        n, L = int(s.n_wave), int(s.max_chunk_len)
+        if (np.any(starts < 0) or np.any(stops > n) or np.any(stops <= starts)
+                or np.any(stops - starts > L) or np.any(starts[1:] < stops[:-1])):
+            return None
+        K = int(self._kernels.shape[1])
+        h = (K - 1) // 2
+        edge = s.pad_mode == "edge"
+        sel = np.asarray(s.sel_full, np.int64)
+        if np.any(np.diff(sel) <= 0):
+            return None
+        eval_idx = np.asarray(s.eval_idx, np.int64)
+
+        raw, col0 = [], 0
+        for piece in cont.pieces:
+            n_cols = len(piece.loc_src) + (2 if piece.anchor_edges else 0)
+            S = eval_idx[piece.eval_sel]           # full-grid pixel of each piece row
+            blocks = []
+            for c in range(starts.shape[0]):
+                st, sp = int(starts[c]), int(stops[c])
+                J = np.flatnonzero((S >= st) & (S < sp))
+                if J.size == 0:
+                    continue
+                a, b = int(S[J[0]]), int(S[J[-1]]) + 1
+                lo, hi = max(st, a - h), min(sp, b + h)
+                r_lo, r_hi = (int(v) for v in np.searchsorted(sel, [lo, hi]))
+                if r_hi <= r_lo:
+                    continue                       # no likelihood pixel in reach
+                rows = np.arange(r_lo, r_hi, dtype=np.int64)
+                p = sel[rows]
+                fill_pos = tail = None
+                if edge and int(S[J[-1]]) == sp - 1:
+                    # kernel taps t = i + h - j over the fill slots j in [chunk_len, L)
+                    chunk_len = sp - st
+                    k = self._kernels[c]
+                    tail = np.zeros(rows.shape[0])
+                    for r, ii in enumerate(p - st):
+                        t_lo = max(0, int(ii) + h - L + 1)
+                        t_hi = min(K - 1, int(ii) + h - chunk_len)
+                        if t_hi >= t_lo:
+                            tail[r] = float(np.sum(k[t_lo:t_hi + 1]))
+                    fill_pos = int(J[-1])
+                blocks.append(_ConvBlock(
+                    pos=J, seg_off=S[J] - a, n_in=b - a, kernel=self._kernels[c],
+                    rows=rows, m_idx=p - a + h, fill_pos=fill_pos, tail=tail))
+            raw.append((col0, n_cols, blocks))
+            col0 += n_cols
+        if cont.mu is None or col0 != len(cont.mu):
+            return None
+
+        all_rows = [blk.rows for _, _, bl in raw for blk in bl]
+        rows = (np.unique(np.concatenate(all_rows)) if all_rows
+                else np.zeros(0, np.int64))
+        for _, _, blocks in raw:
+            for blk in blocks:
+                blk.rows = np.searchsorted(rows, blk.rows)
+        return _ColumnPlan(rows=rows, n_c=col0,
+                           pieces=tuple((c0_, nc, tuple(bl)) for c0_, nc, bl in raw))
+
+    def _marginal_columns_restricted(self, e, x):
+        """Design matrix on the plan's compact rows, ``(len(plan.rows), n_c)``."""
+        plan = self._col_plan
+        cont = self.s.continuum
+        M = np.zeros((plan.rows.shape[0], plan.n_c))
+        for pi, piece in enumerate(cont.pieces):
+            col0, n_cols, blocks = plan.pieces[pi]
+            if not blocks:
+                continue
+            X = e[piece.eval_sel, None] * self._piece_basis(pi, piece, x)
+            cols = slice(col0, col0 + n_cols)
+            for blk in blocks:
+                if blk.contiguous:
+                    seg = X[blk.pos]
+                else:
+                    seg = np.zeros((blk.n_in, n_cols))
+                    seg[blk.seg_off] = X[blk.pos]
+                for j in range(n_cols):
+                    M[blk.rows, col0 + j] = np.convolve(seg[:, j], blk.kernel)[blk.m_idx]
+                if blk.fill_pos is not None:
+                    M[blk.rows, cols] += blk.tail[:, None] * X[blk.fill_pos][None, :]
+        return M
+
+    def _marginal_columns_full(self, e, x):
+        """Full-grid reference for the design matrix, ``(len(sel_full), n_c)``.
+
+        The original implementation, kept verbatim as the test reference and the
+        fallback for chunk layouts :meth:`_build_column_plan` declines. Every column
+        allocates two full-grid arrays and convolves the whole ``max_chunk_len`` slice
+        of each chunk its piece touches."""
+        s = self.s
+        cont = s.continuum
+        _, B, col_piece = self._continuum_parts(x)
+        base = cont.lsf_base_full
+        n_c = B.shape[1]
+        M_sel = np.empty((s.sel_full.shape[0], n_c))
+        for k in range(n_c):
+            chunk_ids = cont.pieces[col_piece[k]].chunk_ids
+            zfull = np.zeros(s.n_wave)
+            zfull[s.eval_idx] = e * B[:, k]
+            colfull = base.copy()
+            # LSF(z) equals LSF(0)=base outside this column's piece chunks
+            # (its domain bounds the input support), so convolve only those.
+            conv = self._lsf_apply(zfull, chunk_ids=chunk_ids)
+            for cc in chunk_ids:
+                # Same overrun rule as _lsf_apply: take the chunk's TRUE span, clipped to
+                # the grid, never a clamped start. With marginalize_continuum=True the
+                # whole line profile lives in these columns (c0_eval is zero at every
+                # masked pixel), so a clamped start here is what actually carried the
+                # 120-nat J0154 error.
+                start = int(s.chunk_starts[cc])
+                stop = min(start + s.max_chunk_len, s.n_wave)
+                colfull[start:stop] = conv[start:stop]
+            M_sel[:, k] = (colfull - base)[s.sel_full]
+        return M_sel
+
     # -------------------------------------------------------------- likelihood
     def _one(self, y):
         x, logjac = self._y_to_x_and_logjac(y)
@@ -370,10 +575,9 @@ class NumpyLogPosterior:
             full[s.eval_idx] = e
             return self._gauss_ll(self._lsf_apply(full)[s.sel_full])
 
-        c0, B, col_piece = self._continuum_parts(x)
-
         if not cont.marginal:
             # sampled coefficients: plain Gaussian likelihood at the full model
+            c0, B, _ = self._continuum_parts(x)
             cvals = self._coef_values(x)
             cont_eval = c0 + B @ cvals
             if s.mode == "identity":
@@ -383,33 +587,16 @@ class NumpyLogPosterior:
             return self._gauss_ll(self._lsf_apply(full)[s.sel_full])
 
         if s.mode == "identity":
+            c0, B, _ = self._continuum_parts(x)
             return self._marginal_ll(e * c0, e[:, None] * B)
 
         full = np.ones(s.n_wave)
-        full[s.eval_idx] = e * c0
-        m0_full = self._lsf_apply(full)
-        base = cont.lsf_base_full
-        n_c = B.shape[1]
-        M_sel = np.empty((s.sel_full.shape[0], n_c))
-        for k in range(n_c):
-            chunk_ids = cont.pieces[col_piece[k]].chunk_ids
-            zfull = np.zeros(s.n_wave)
-            zfull[s.eval_idx] = e * B[:, k]
-            colfull = base.copy()
-            # LSF(z) equals LSF(0)=base outside this column's piece chunks
-            # (its domain bounds the input support), so convolve only those.
-            conv = self._lsf_apply(zfull, chunk_ids=chunk_ids)
-            for cc in chunk_ids:
-                # Same overrun rule as _lsf_apply: take the chunk's TRUE span, clipped to
-                # the grid, never a clamped start. With marginalize_continuum=True the
-                # whole line profile lives in these columns (c0_eval is zero at every
-                # masked pixel), so a clamped start here is what actually carried the
-                # 120-nat J0154 error.
-                start = int(s.chunk_starts[cc])
-                stop = min(start + s.max_chunk_len, s.n_wave)
-                colfull[start:stop] = conv[start:stop]
-            M_sel[:, k] = (colfull - base)[s.sel_full]
-        return self._marginal_ll(m0_full[s.sel_full], M_sel)
+        full[s.eval_idx] = e * cont.c0_eval
+        m0_sel = self._lsf_apply(full)[s.sel_full]
+        if self._col_plan is None:
+            return self._marginal_ll(m0_sel, self._marginal_columns_full(e, x))
+        return self._marginal_ll(m0_sel, self._marginal_columns_restricted(e, x),
+                                 rows=self._col_plan.rows)
 
     def _gauss_ll(self, model_sel):
         s = self.s
@@ -417,15 +604,25 @@ class NumpyLogPosterior:
         return float(np.sum(-0.5 * r * r * s.inv_var_sel
                             + 0.5 * np.log(s.inv_var_sel) - _HALF_LN_2PI))
 
-    def _marginal_ll(self, m0_sel, M_sel):
-        """Mirror tahr.linear_marginal.marginal_loglike."""
+    def _marginal_ll(self, m0_sel, M_sel, rows=None):
+        """Mirror tahr.linear_marginal.marginal_loglike.
+
+        ``rows`` (positions in the likelihood pixels) means ``M_sel`` holds only those
+        rows -- every other row of the design matrix is exactly zero and drops out of
+        MᵀWM and MᵀW r0. The residual quadratic and normalization still run over
+        every likelihood pixel."""
         s = self.s
         cont = s.continuum
         r0 = s.flux_sel - m0_sel
         W = s.inv_var_sel
-        MW = M_sel * W[:, None]
+        if rows is None:
+            MW = M_sel * W[:, None]
+            b_data = MW.T @ r0
+        else:
+            MW = M_sel * W[rows, None]
+            b_data = MW.T @ r0[rows]
         A = M_sel.T @ MW + np.diag(1.0 / (cont.sigma_c * cont.sigma_c))
-        b = MW.T @ r0 + cont.mu / (cont.sigma_c * cont.sigma_c)
+        b = b_data + cont.mu / (cont.sigma_c * cont.sigma_c)
         L = np.linalg.cholesky(A)
         z = solve_triangular(L, b, lower=True)
         quad0 = float(np.sum(r0 * W * r0))
@@ -445,9 +642,10 @@ class JointNumpyLogPosterior:
     vector, plus the (shared) transform Jacobian and prior terms — the twin of a
     :class:`tahr.JointPipeline` log-posterior. Same call conventions."""
 
-    def __init__(self, spec: JointFrozenSpec):
+    def __init__(self, spec: JointFrozenSpec, *, restrict_columns: bool = True):
         self.s = spec
-        self.twins = [NumpyLogPosterior(sk) for sk in spec.specs]
+        self.twins = [NumpyLogPosterior(sk, restrict_columns=restrict_columns)
+                      for sk in spec.specs]
 
     def __call__(self, y):
         y = np.asarray(y, np.float64)

@@ -38,6 +38,7 @@ from tahr import (
     piece_from_spectrum,
 )
 from tahr.bijectors import bounded_inv
+from tahr.atomic import CATALOG
 from tahr.lsf import combine_instrument_lsfs
 from tahr.fastlike import NumpyLogPosterior, NumpyPoolBackend
 from tahr.mcmc.backends import freeze_model_spec
@@ -410,3 +411,297 @@ def test_cross_backend_posterior_agreement():
             dq = abs(np.quantile(xs_j[:, i], q) - np.quantile(xs_p[:, i], q))
             assert dq <= 0.08 * std + 1e-12, (
                 f"{name} q{q}: |Δ|={dq:.4g} > 0.08σ={0.08 * std:.4g}")
+
+
+# ---------------------------------------------------------------------------
+# Restricted-support design-matrix columns (marginalized continuum, chunked LSF)
+#
+# NumpyLogPosterior builds each marginal column from its own piece's eval rows,
+# convolved only within the kernel's reach (_build_column_plan), instead of the
+# whole max_chunk_len slice of every chunk the piece touches on two full-grid
+# temporaries (_marginal_columns_full, the original code, kept as the reference).
+# The geometry below is the one that made the reference path slow on the DLA fits,
+# shrunk: ONE wide chunk sets the global max_chunk_len, so every narrow metal chunk's
+# slice runs far past its own end (over other chunks), and the reddest one overruns
+# the grid. Two kernel widths, per-window pieces, no piece on Ly-alpha. The CGM case
+# is the other family we fit: a COS metal-line system (two components + a foreground
+# interloper, G130M/G160M kernels, many short windows grouped into several chunks).
+# ---------------------------------------------------------------------------
+_DLA_WAVE = np.linspace(1185.0, 1265.0, 3201)
+_DLA_METALS = ("SiII_7", "SiII_6", "NV_1", "NV_2", "SiII_5")
+_DLA_BOUNDS = {**_BOUNDS, "N_SiII": (1e11, 1e16), "N_SiIII": (1e11, 1e15),
+               "N_NV": (1e11, 1e15), "N_CIII": (1e11, 1e15), "N_NIII": (1e11, 1e15),
+               "N_CII": (1e11, 1e16)}
+
+
+def _dla_like_case(n_knots, pad, edge_piece=False):
+    """(problem, pipeline, spectrum, windows) for the DLA-like chunk geometry.
+
+    ``n_knots`` interior knots per piece (0 = level + tilt, the DLA fits' setting;
+    >0 = sampled knot LOCATIONS). ``edge_piece`` widens the Si II 1260 piece past its
+    chunk's last pixel, so the "edge" pad fill reads a piece row (the fill term)."""
+    wave = _DLA_WAVE
+    w_lya = LineWindowSet.uniform(tempnames=["LyA"], z=0.0, vmin=-900.0, vmax=900.0)
+    w_met = LineWindowSet.uniform(tempnames=list(_DLA_METALS), z=0.0,
+                                  vmin=-300.0, vmax=300.0)
+    windows = LineWindowSet(windows=tuple(w_lya.windows) + tuple(w_met.windows))
+    lsf = combine_instrument_lsfs(
+        build_gaussian_lsf(wave, w_lya, fwhm_kms=60.0, grouping_delta_aa=4.0,
+                           pad_mode=pad),
+        build_gaussian_lsf(wave, w_met, fwhm_kms=15.0, grouping_delta_aa=1.0,
+                           pad_mode=pad))
+    hi = build_voigt_absorber(
+        line_tempnames=["LyA"], z=0.0,
+        broadening_spec={"kind": "turb_frac", "b_ref_initial": 20.0, "f_turb_initial": 0.6},
+        N_initial={"HI": 10.0 ** 14.3}, v_initial=-15.0, bounds=_DLA_BOUNDS)
+    met = build_voigt_absorber(
+        line_tempnames=list(_DLA_METALS), z=0.0,
+        broadening_spec={"kind": "turb_frac", "b_ref_initial": 14.0, "f_turb_initial": 0.6},
+        N_initial={"SiII": 10.0 ** 13.4, "NV": 10.0 ** 13.3},
+        v_initial=10.0, bounds=_DLA_BOUNDS)
+    rng = np.random.default_rng(31 + n_knots)
+    pieces = []
+    for tn in _DLA_METALS:
+        lam0 = float(CATALOG.lookup(tn).lam0_aa)
+        vdom = (-300.0, 1500.0) if (edge_piece and tn == "SiII_5") else (-300.0, 300.0)
+        coefs = tuple(1.0 + 0.03 * rng.standard_normal(n_knots + 2))
+        pieces.append(_piece_at(wave, coefs, lam0, 0.0, vdom=vdom, n_knots=n_knots))
+    cont = ContinuumMosaic(pieces=tuple(pieces))
+    pipe = AbsorptionPipeline(absorbers=(hi, met), continuum=cont, lsf=lsf)
+    spec = _spectrum_for(pipe, wave, 41 + n_knots)
+    prob = build_problem(pipe, spec, windows, marginalize_continuum=True,
+                         continuum_prior=ContinuumPrior(sigma_frac=0.08))
+    return prob, pipe, spec, windows
+
+
+_CGM_Z = 0.35
+_CGM_WAVE = np.linspace(1300.0, 1410.0, 4401)
+# one continuum piece per window except C II 1036, whose window overlaps O VI 1037's
+_CGM_PIECES = ("LyB", "LyD", "CIII", "NIII", "OVI_1", "OVI_2")
+
+
+def _cgm_case(n_knots, pad, edge_piece=False):
+    """(problem, pipeline, spectrum, windows) for a COS-like CGM metal-line system.
+
+    Two components (low ions + H I at -35 km/s; H I + C III + O VI at +40 km/s), an
+    H I Ly-alpha interloper at z = 0.1401 inside the Ly-beta window, G130M-like and
+    G160M-like Gaussian kernels split at 1350 A. ``edge_piece`` stretches the N III
+    piece past its chunk's last pixel (edge-fill term)."""
+    wave = _CGM_WAVE
+    tn_h = ["LyB", "LyD"]
+    tn_m = ["CIII", "NIII", "OVI_1", "OVI_2", "CII_2"]
+    w_h = LineWindowSet.uniform(tempnames=tn_h, z=_CGM_Z, vmin=-400.0, vmax=400.0)
+    w_m = LineWindowSet.uniform(tempnames=tn_m, z=_CGM_Z, vmin=-300.0, vmax=300.0)
+    windows = LineWindowSet(windows=tuple(w_h.windows) + tuple(w_m.windows))
+    obs = {t: CATALOG.lookup(t).lam0_aa * (1 + _CGM_Z) for t in tn_h + tn_m}
+    blue = [t for t in tn_h + tn_m if obs[t] < 1350.0]
+    red = [t for t in tn_h + tn_m if obs[t] >= 1350.0]
+    sub = lambda ts: LineWindowSet(windows=tuple(w for w in windows.windows
+                                                 if w.tempname in ts))
+    lsf = combine_instrument_lsfs(
+        build_gaussian_lsf(wave, sub(blue), fwhm_kms=16.0, grouping_delta_aa=2.0,
+                           pad_mode=pad),
+        build_gaussian_lsf(wave, sub(red), fwhm_kms=20.0, grouping_delta_aa=2.0,
+                           pad_mode=pad))
+    tf = lambda b: {"kind": "turb_frac", "b_ref_initial": b, "f_turb_initial": 0.5}
+    c0 = build_voigt_absorber(
+        line_tempnames=["LyB", "LyD", "CIII", "NIII", "CII_2"], z=_CGM_Z,
+        broadening_spec=tf(18.0), v_initial=-35.0, bounds=_DLA_BOUNDS,
+        N_initial={"HI": 10.0 ** 15.2, "CIII": 10.0 ** 13.3, "NIII": 10.0 ** 13.4,
+                   "CII": 10.0 ** 13.5})
+    c1 = build_voigt_absorber(
+        line_tempnames=["LyB", "LyD", "CIII", "OVI_1", "OVI_2"], z=_CGM_Z,
+        broadening_spec=tf(30.0), v_initial=40.0, bounds=_DLA_BOUNDS,
+        N_initial={"HI": 10.0 ** 14.3, "CIII": 10.0 ** 12.8, "OVI": 10.0 ** 14.0})
+    fg = build_voigt_absorber(
+        line_tempnames=["LyA"], z=0.1401, broadening_spec=tf(25.0), v_initial=0.0,
+        N_initial={"HI": 10.0 ** 13.6}, bounds=_DLA_BOUNDS)
+    rng = np.random.default_rng(61 + n_knots)
+    pieces = []
+    for tn in _CGM_PIECES:
+        vdom = (-300.0, 1500.0) if (edge_piece and tn == "NIII") else (-300.0, 300.0)
+        coefs = tuple(1.0 + 0.03 * rng.standard_normal(n_knots + 2))
+        pieces.append(_piece_at(wave, coefs, float(CATALOG.lookup(tn).lam0_aa), _CGM_Z,
+                                vdom=vdom, n_knots=n_knots))
+    pipe = AbsorptionPipeline(absorbers=(c0, c1, fg),
+                              continuum=ContinuumMosaic(pieces=tuple(pieces)), lsf=lsf)
+    spec = _spectrum_for(pipe, wave, 71 + n_knots)
+    prob = build_problem(pipe, spec, windows, ordering=[VelocityOrder([0, 1])],
+                         marginalize_continuum=True,
+                         continuum_prior=ContinuumPrior(sigma_frac=0.08))
+    return prob, pipe, spec, windows
+
+
+_RESTRICTED_CASES = {
+    "cgm_knots0_constant": lambda: _cgm_case(0, "constant"),
+    "cgm_knots0_edge": lambda: _cgm_case(0, "edge", edge_piece=True),
+    "cgm_knots2_constant": lambda: _cgm_case(2, "constant"),
+    "cgm_knots2_edge": lambda: _cgm_case(2, "edge", edge_piece=True),
+    "dla_knots0_constant": lambda: _dla_like_case(0, "constant"),
+    "dla_knots0_edge": lambda: _dla_like_case(0, "edge", edge_piece=True),
+    "dla_knots3_constant": lambda: _dla_like_case(3, "constant"),
+    "dla_knots3_edge": lambda: _dla_like_case(3, "edge", edge_piece=True),
+    **{c: (lambda c=c: _parity_case(c)) for c in (
+        "chunked_marg_constant", "chunked_marg_edge", "chunked_end_of_grid",
+        "chunked_end_of_grid_edge", "chunked_grouped_thermal")},
+}
+
+
+def _expand_rows(twin, M_compact):
+    """The plan's compact design matrix on every likelihood row (zeros elsewhere)."""
+    full = np.zeros((twin.s.sel_full.shape[0], M_compact.shape[1]))
+    full[twin._col_plan.rows] = M_compact
+    return full
+
+
+def _jax_columns(pipe, fspec, e, B):
+    """M_k = LSF(S0(e ⊙ B_k)) − LSF(0) at the likelihood pixels, computed by the JAX
+    operator exactly as linear_marginal.model_affine_parts does (input scattered at
+    LSF-chunk pixels only), from the twin's own e and B so no Voigt error enters."""
+    n = fspec.n_wave
+    chunk_px = np.zeros(n, bool)
+    chunk_px[np.asarray(pipe.lsf.chunk_indices_flat)] = True
+    base = np.asarray(pipe.lsf(jnp.zeros(n)))
+    cols = []
+    for k in range(B.shape[1]):
+        z = np.zeros(n)
+        z[fspec.eval_idx] = e * B[:, k]
+        z[~chunk_px] = 0.0
+        cols.append((np.asarray(pipe.lsf(jnp.asarray(z))) - base)[fspec.sel_full])
+    return np.stack(cols, axis=1)
+
+
+@pytest.mark.parametrize("case", list(_RESTRICTED_CASES))
+def test_restricted_columns_match_full_grid_reference(case):
+    """Old (full-grid) vs new (restricted-support) marginal columns and log-likelihood.
+
+    The new path must reproduce the reference to rounding, at random points that move
+    absorbers AND sampled knot locations: the design matrix to 1e-13 (entries are O(1)),
+    the log-likelihood to 1e-10 + 1e-14 * quad0. quad0 = Σ r0² W is the size of the two
+    terms the marginal likelihood is the difference of (m0 is zero inside every piece
+    domain, so r0 there is the data itself: quad0 ~ 1e6-1e7 on these cases while the
+    log-likelihood is ~1e3), so ~eps * quad0 is the floor that ANY reordering of the same
+    sums reaches; measured |Δ| / quad0 ~ 1e-16."""
+    prob, pipe, spec, windows = _RESTRICTED_CASES[case]()
+    fspec = freeze_model_spec(prob, pipe, spec, windows, verify=True)
+    new = NumpyLogPosterior(fspec)
+    old = NumpyLogPosterior(fspec, restrict_columns=False)
+    assert new._col_plan is not None, "restricted plan declined a standard chunk layout"
+    assert old._col_plan is None
+
+    if case.startswith(("dla_", "cgm_")):
+        # the geometry is the point of these cases -- prove it is what it claims
+        starts, L, n = fspec.chunk_starts, fspec.max_chunk_len, fspec.n_wave
+        lens = fspec.chunk_stops - starts
+        n_pieces = len(_DLA_METALS if case.startswith("dla_") else _CGM_PIECES)
+        assert len(starts) >= 4, "need several chunks"
+        assert len({int(k) for k in pipe.lsf.kernel_lengths}) > 1
+        assert len(fspec.continuum.pieces) == n_pieces
+        assert sum(len(p[2]) for p in new._col_plan.pieces) >= n_pieces
+        if case.startswith("dla_"):
+            assert lens.min() < L // 2, "need a wide chunk + narrow ones"
+            assert int(starts.max()) + L > n, "need a chunk overrunning the grid end"
+        n_knots = int(case.split("knots")[1][0])
+        assert all(sum(k == "x" for k, _ in p.loc_src) == n_knots
+                   for p in fspec.continuum.pieces), "interior knot locations not sampled"
+        if case.endswith("edge"):
+            assert any(blk.fill_pos is not None
+                       for p in new._col_plan.pieces for blk in p[2]), (
+                "no piece reaches its chunk's last pixel: the edge-fill term is untested")
+
+    rng = np.random.default_rng(13)
+    ys = prob.y_init[None, :] + 0.4 * rng.standard_normal((12, prob.n_params))
+    for y in ys:
+        x, _ = new._y_to_x_and_logjac(y)
+        e = new._absorption(x)
+        M_old = old._marginal_columns_full(e, x)
+        M_new = _expand_rows(new, new._marginal_columns_restricted(e, x))
+        np.testing.assert_allclose(M_new, M_old, rtol=0, atol=1e-13)
+        full = np.ones(fspec.n_wave)
+        full[fspec.eval_idx] = e * fspec.continuum.c0_eval
+        r0 = fspec.flux_sel - new._lsf_apply(full)[fspec.sel_full]
+        tol = 1e-10 + 1e-14 * float(np.sum(r0 * r0 * fspec.inv_var_sel))
+        ll_new, ll_old = new.loglike_from_x(x), old.loglike_from_x(x)
+        assert np.isfinite(ll_new)
+        assert abs(ll_new - ll_old) <= tol, (ll_new, ll_old, ll_new - ll_old, tol)
+        assert abs(new(y) - old(y)) <= tol
+
+
+@pytest.mark.parametrize("case", ["dla_knots0_constant", "dla_knots3_edge",
+                                  "cgm_knots0_constant", "cgm_knots2_edge",
+                                  "chunked_end_of_grid_edge"])
+def test_restricted_columns_match_jax_operator(case):
+    """The restricted columns equal the JAX operator's LSF(S0(e ⊙ B_k)) − LSF(0)
+    pixel-for-pixel (1e-12), on the twin's own e and B -- a Voigt-free check that the
+    per-chunk reduction is the chunked LSF, overrun and edge fill included."""
+    prob, pipe, spec, windows = _RESTRICTED_CASES[case]()
+    fspec = freeze_model_spec(prob, pipe, spec, windows, verify=False)
+    twin = NumpyLogPosterior(fspec)
+    rng = np.random.default_rng(17)
+    for y in prob.y_init[None, :] + 0.4 * rng.standard_normal((3, prob.n_params)):
+        x, _ = twin._y_to_x_and_logjac(y)
+        e = twin._absorption(x)
+        _, B, _ = twin._continuum_parts(x)
+        M_new = _expand_rows(twin, twin._marginal_columns_restricted(e, x))
+        np.testing.assert_allclose(M_new, _jax_columns(pipe, fspec, e, B),
+                                   rtol=0, atol=1e-12)
+
+
+def _piece_free_chunk_tail_case():
+    """A piece-free SHORT chunk whose last pixels are likelihood pixels, inside the
+    max_chunk_len slice of a chunk that carries a piece (L set by a third, wide chunk).
+
+    In "constant" mode LSF(0) is nonzero over the short chunk's last kernel half-width
+    (the 1.0 over-read fill). The full-grid reference copies its piece chunk's whole
+    slice from a SUBSET convolution in which the short chunk was never convolved, so
+    there it returns 0 − LSF(0) instead of the true 0. The JAX operator, and the
+    restricted plan, give 0."""
+    wave = np.linspace(1185.0, 1250.0, 2601)
+    w_a = LineWindowSet.uniform(tempnames=["SiII_6"], z=0.0, vmin=-250.0, vmax=250.0)
+    w_b = LineWindowSet.uniform(tempnames=["SiIII"], z=0.0, vmin=-300.0, vmax=300.0)
+    w_c = LineWindowSet.uniform(tempnames=["NV_1"], z=0.0, vmin=-300.0, vmax=300.0)
+    windows = LineWindowSet(windows=tuple(w_a.windows) + tuple(w_b.windows)
+                            + tuple(w_c.windows))
+    lsf = combine_instrument_lsfs(
+        build_gaussian_lsf(wave, w_a, fwhm_kms=20.0, grouping_delta_aa=1.0),
+        # chunk = line +- 0.5 A, narrower than its +-1.2 A window
+        build_gaussian_lsf(wave, w_b, fwhm_kms=20.0, grouping_delta_aa=0.25),
+        build_gaussian_lsf(wave, w_c, fwhm_kms=20.0, grouping_delta_aa=6.0))
+    met = build_voigt_absorber(
+        line_tempnames=["SiII_6", "SiIII", "NV_1"], z=0.0,
+        broadening_spec={"kind": "turb_frac", "b_ref_initial": 14.0, "f_turb_initial": 0.6},
+        N_initial={"SiII": 10.0 ** 13.3, "SiIII": 10.0 ** 12.8, "NV": 10.0 ** 13.2},
+        v_initial=5.0, bounds=_DLA_BOUNDS)
+    cont = ContinuumMosaic(pieces=(_piece_at(wave, (1.02, 0.98), 1193.2897, 0.0,
+                                             vdom=(-250.0, 250.0), n_knots=0),))
+    pipe = AbsorptionPipeline(absorbers=(met,), continuum=cont, lsf=lsf)
+    spec = _spectrum_for(pipe, wave, 53)
+    prob = build_problem(pipe, spec, windows, marginalize_continuum=True,
+                         continuum_prior=ContinuumPrior(sigma_frac=0.08))
+    return prob, pipe, spec, windows
+
+
+def test_restricted_columns_piece_free_chunk_tail():
+    """Where the reference's subset convolution is wrong, the plan follows JAX."""
+    prob, pipe, spec, windows = _piece_free_chunk_tail_case()
+    fspec = freeze_model_spec(prob, pipe, spec, windows, verify=False)
+    starts, stops, L = fspec.chunk_starts, fspec.chunk_stops, fspec.max_chunk_len
+    assert len(starts) == 3
+    # the short chunk's tail is inside the piece chunk's slice and holds likelihood px
+    k2 = fspec.kernels.shape[1] // 2
+    tail = np.arange(stops[1] - k2, stops[1])
+    assert starts[0] + L > stops[1] and np.isin(tail, fspec.sel_full).any()
+    assert np.max(np.abs(fspec.continuum.lsf_base_full[tail])) > 1e-3
+
+    new = NumpyLogPosterior(fspec)
+    old = NumpyLogPosterior(fspec, restrict_columns=False)
+    x, _ = new._y_to_x_and_logjac(np.asarray(prob.y_init))
+    e = new._absorption(x)
+    _, B, _ = new._continuum_parts(x)
+    M_jax = _jax_columns(pipe, fspec, e, B)
+    M_new = _expand_rows(new, new._marginal_columns_restricted(e, x))
+    np.testing.assert_allclose(M_new, M_jax, rtol=0, atol=1e-12)
+    # the reference deviates exactly there (documented, not a contract)
+    M_old = old._marginal_columns_full(e, x)
+    bad = np.flatnonzero(np.any(np.abs(M_old - M_jax) > 1e-12, axis=1))
+    assert np.all(np.isin(fspec.sel_full[bad], tail))
