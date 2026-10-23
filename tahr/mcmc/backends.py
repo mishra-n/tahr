@@ -40,6 +40,8 @@ _VERIFY_ATOL = 2.0
 # The twin's restricted marginal-column plan vs its full-grid chunked LSF (random O(1)
 # inputs, entries O(1)): rounding is ~1e-16, so anything above this is a plan bug.
 _COLUMN_PLAN_ATOL = 1e-12
+# Same scale for the LSF of the model at the likelihood rows (_SelLSF) vs the full operator.
+_SEL_LSF_ATOL = 1e-12
 
 
 class JitVmapBackend:
@@ -375,6 +377,7 @@ def freeze_model_spec(problem, pipeline, spectrum, windows, *, verify=True,
         meta={"n_absorbers": len(absorbers), "consumed": frozenset(consumed)})
 
     _check_column_plan(spec)
+    _check_sel_lsf(spec)
     _check_fused_tau(spec, problem.y_init)
     if verify:
         from ..fastlike.model import NumpyLogPosterior
@@ -403,7 +406,7 @@ def _check_column_plan(spec):
     workers included) and a RuntimeWarning says so; the verify then checks that path.
     Records the deviation in ``spec.meta["column_plan_check"]``."""
     from ..fastlike.model import NumpyLogPosterior
-    twin = NumpyLogPosterior(spec, restrict_columns=True)
+    twin = NumpyLogPosterior(spec, restrict_columns=True, fused_tau=False, sel_lsf=False)
     if twin._col_plan is None:
         return
     dev = twin.check_column_plan()
@@ -414,6 +417,29 @@ def _check_column_plan(spec):
             f"fastlike: the restricted marginal-column plan disagrees with the full-grid "
             f"LSF by {dev:.3g} (> {_COLUMN_PLAN_ATOL}) on this spec; falling back to the "
             "full-grid column path (correct, slower). Please report this geometry.",
+            RuntimeWarning, stacklevel=3)
+
+
+def _check_sel_lsf(spec):
+    """One-time self-check of the twin's LSF-at-the-likelihood-rows operator (m0 on the
+    marginal path, the whole model otherwise) against the full chunked LSF
+    (``NumpyLogPosterior.check_sel_lsf``: random O(1) eval-pixel values, exact to
+    rounding). On a mismatch the spec is pinned to the full operator
+    (``spec.meta["sel_lsf"] = False``, read by every twin built from it, pool workers
+    included) with a RuntimeWarning; the verify then checks that path. Records
+    ``spec.meta["sel_lsf_check"]``."""
+    from ..fastlike.model import NumpyLogPosterior
+    twin = NumpyLogPosterior(spec, restrict_columns=False, fused_tau=False, sel_lsf=True)
+    if twin._sel_lsf is None:
+        return
+    dev = twin.check_sel_lsf()
+    spec.meta["sel_lsf_check"] = dev
+    if not dev <= _SEL_LSF_ATOL:                          # NaN fails too
+        spec.meta["sel_lsf"] = False
+        warnings.warn(
+            f"fastlike: the LSF at the likelihood rows disagrees with the full chunked LSF "
+            f"by {dev:.3g} (> {_SEL_LSF_ATOL}) on this spec; falling back to the full "
+            "operator (correct, slower). Please report this geometry.",
             RuntimeWarning, stacklevel=3)
 
 
@@ -430,7 +456,7 @@ def _check_fused_tau(spec, y_init, n_jitter=2, seed=0):
     from ..fastlike.voigt import FUSED_TAU_ATOL, fused_tau_available
     if not fused_tau_available():
         return
-    twin = NumpyLogPosterior(spec, restrict_columns=False, fused_tau=True)
+    twin = NumpyLogPosterior(spec, restrict_columns=False, fused_tau=True, sel_lsf=False)
     y0 = np.asarray(y_init, np.float64)
     rng = np.random.default_rng(seed)
     dev = 0.0

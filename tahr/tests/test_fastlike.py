@@ -650,7 +650,7 @@ def test_restricted_columns_match_jax_operator(case):
                                    rtol=0, atol=1e-12)
 
 
-def _piece_free_chunk_tail_case():
+def _piece_free_chunk_tail_case(pad="constant"):
     """A piece-free SHORT chunk whose last pixels are likelihood pixels, inside the
     max_chunk_len slice of a chunk that carries a piece (L set by a third, wide chunk).
 
@@ -666,10 +666,10 @@ def _piece_free_chunk_tail_case():
     windows = LineWindowSet(windows=tuple(w_a.windows) + tuple(w_b.windows)
                             + tuple(w_c.windows))
     lsf = combine_instrument_lsfs(
-        build_gaussian_lsf(wave, w_a, fwhm_kms=20.0, grouping_delta_aa=1.0),
+        build_gaussian_lsf(wave, w_a, fwhm_kms=20.0, grouping_delta_aa=1.0, pad_mode=pad),
         # chunk = line +- 0.5 A, narrower than its +-1.2 A window
-        build_gaussian_lsf(wave, w_b, fwhm_kms=20.0, grouping_delta_aa=0.25),
-        build_gaussian_lsf(wave, w_c, fwhm_kms=20.0, grouping_delta_aa=6.0))
+        build_gaussian_lsf(wave, w_b, fwhm_kms=20.0, grouping_delta_aa=0.25, pad_mode=pad),
+        build_gaussian_lsf(wave, w_c, fwhm_kms=20.0, grouping_delta_aa=6.0, pad_mode=pad))
     met = build_voigt_absorber(
         line_tempnames=["SiII_6", "SiIII", "NV_1"], z=0.0,
         broadening_spec={"kind": "turb_frac", "b_ref_initial": 14.0, "f_turb_initial": 0.6},
@@ -961,3 +961,133 @@ def test_fused_tau_kernel_self_check():
     _needs_fused()
     from tahr.fastlike.voigt import _fused_self_check
     assert _fused_self_check(atol=1e-14)
+
+
+# ---------------------------------------------------------------------------
+# The LSF of the model at the likelihood rows only (_SelLSF)
+#
+# m0 = LSF(e * c0) on the marginal path, and the whole model on the fixed-continuum and
+# sampled-coefficient paths, as LSF(f_s)[sel] (static, precomputed) + the in-chunk
+# response of the moving pixels, evaluated only at likelihood rows within the kernel's
+# nonzero reach. Contract: the full chunked operator to rounding (1e-14 on O(1) inputs),
+# the JAX operator to 1e-12, the log-posterior to the marginal rounding floor.
+# ---------------------------------------------------------------------------
+_SEL_CASES = list(_RESTRICTED_CASES) + ["chunked_mixed_kinds", "chunked_sampledcont",
+                                        "chunked_derived_prior"]
+
+
+def _model_at_eval(twin, x, e):
+    """What the likelihood convolves at the eval pixels on this spec's path."""
+    cont = twin.s.continuum
+    if cont is None:
+        return e
+    if cont.marginal:
+        return e * cont.c0_eval
+    c0, B, _ = twin._continuum_parts(x)
+    return e * (c0 + B @ twin._coef_values(x))
+
+
+@pytest.mark.parametrize("case", _SEL_CASES)
+def test_sel_lsf_matches_full_operator(case):
+    mk = _RESTRICTED_CASES.get(case) or (lambda: _parity_case(case))
+    prob, pipe, spec, windows = mk()
+    fs = freeze_model_spec(prob, pipe, spec, windows, verify=True)
+    assert fs.meta["sel_lsf_check"] <= 1e-13
+    assert fs.meta.get("sel_lsf", True)
+    new, ref = NumpyLogPosterior(fs), NumpyLogPosterior(fs, sel_lsf=False)
+    assert new._sel_lsf is not None and ref._sel_lsf is None
+    if fs.continuum is not None and fs.continuum.marginal:
+        # every continuum-piece pixel is a static zero: only the rest moves
+        assert new._sel_lsf.n_q == int(np.sum(fs.continuum.c0_eval != 0.0))
+    rng = np.random.default_rng(13)
+    ys = prob.y_init[None, :] + 0.4 * rng.standard_normal((12, prob.n_params))
+    for y in ys:
+        x, _ = new._y_to_x_and_logjac(y)
+        vals = _model_at_eval(new, x, new._absorption(x))
+        np.testing.assert_allclose(new._m_sel(vals), ref._m_sel(vals), rtol=0, atol=1e-14)
+    np.testing.assert_allclose(new(ys), ref(ys), rtol=0, atol=_ll_tol(fs))
+
+
+@pytest.mark.parametrize("case", ["dla_knots0_edge", "cgm_knots2_edge",
+                                  "chunked_end_of_grid", "chunked_mixed_kinds",
+                                  "chunked_sampledcont"])
+def test_sel_lsf_matches_jax_operator(case):
+    """Voigt-free: the twin's model at the likelihood rows vs the JAX InstrumentLSF on
+    the same full-grid input (the twin's own e and continuum)."""
+    mk = _RESTRICTED_CASES.get(case) or (lambda: _parity_case(case))
+    prob, pipe, spec, windows = mk()
+    fs = freeze_model_spec(prob, pipe, spec, windows, verify=False)
+    twin = NumpyLogPosterior(fs)
+    rng = np.random.default_rng(17)
+    for y in prob.y_init[None, :] + 0.4 * rng.standard_normal((3, prob.n_params)):
+        x, _ = twin._y_to_x_and_logjac(y)
+        vals = _model_at_eval(twin, x, twin._absorption(x))
+        full = np.ones(fs.n_wave)
+        full[fs.eval_idx] = vals
+        want = np.asarray(pipe.lsf(jnp.asarray(full)))[fs.sel_full]
+        np.testing.assert_allclose(twin._m_sel(vals), want, rtol=0, atol=1e-12)
+
+
+@pytest.mark.parametrize("eval_set", ["reach", "hull"])
+@pytest.mark.parametrize("case", ["chunked_end_of_grid", "chunked_end_of_grid_edge",
+                                  "dla_knots3_edge", "cgm_knots0_edge", "chunk_tail_edge"])
+def test_sel_lsf_operator_paths(case, eval_set):
+    """The operator vs the full chunked LSF on the marginal spec AND on the same spec with
+    the continuum dropped (Q = every eval pixel), on both eval sets (the legacy one keeps
+    whole windows of overrunning chunks). "chunk_tail_edge" has likelihood rows within the
+    kernel half-width of a chunk's end in "edge" mode: the fill term T_c(i) d[stop - 1]
+    is nonzero there (everywhere else the windows sit well inside their chunks)."""
+    import dataclasses
+    mk = (_RESTRICTED_CASES[case] if case in _RESTRICTED_CASES
+          else (lambda: _piece_free_chunk_tail_case(pad="edge")))
+    prob, pipe, spec, windows = mk()
+    fs = freeze_model_spec(prob, pipe, spec, windows, verify=False, eval_set=eval_set)
+    for sp in (fs, dataclasses.replace(fs, continuum=None)):
+        twin = NumpyLogPosterior(sp)
+        assert twin._sel_lsf is not None
+        assert twin.check_sel_lsf() <= 1e-13
+        if case == "chunk_tail_edge":
+            assert twin._sel_lsf.fills, "edge fill term not exercised"
+
+
+def test_sel_lsf_pass_through_rows():
+    """A likelihood row in no chunk that is also a moving pixel passes through (the full
+    operator's tail restore). No builder makes one, so it is planted by hand."""
+    import dataclasses
+    prob, pipe, spec, windows = _RESTRICTED_CASES["dla_knots0_constant"]()
+    fs = freeze_model_spec(prob, pipe, spec, windows, verify=False)
+    in_chunk = np.zeros(fs.n_wave, bool)
+    for st, sp in zip(fs.chunk_starts, fs.chunk_stops):
+        in_chunk[st:sp] = True
+    extra = np.flatnonzero(~in_chunk)[[0, -1]]
+    assert not np.isin(extra, fs.sel_full).any()
+    sel = np.sort(np.concatenate([fs.sel_full, extra]))
+    ev = np.sort(np.concatenate([fs.eval_idx, extra]))
+    pos = np.searchsorted(sel, fs.sel_full)
+    flux, ivar = np.ones(sel.shape[0]), np.full(sel.shape[0], 1e4)
+    flux[pos], ivar[pos] = fs.flux_sel, fs.inv_var_sel
+    sp = dataclasses.replace(fs, continuum=None, sel_full=sel, eval_idx=ev,
+                             wave_eval=np.asarray(spec.wave_aa, np.float64)[ev],
+                             flux_sel=flux, inv_var_sel=ivar)
+    twin = NumpyLogPosterior(sp)
+    assert twin._sel_lsf.pt_rows.shape[0] == 2
+    assert twin.check_sel_lsf() <= 1e-13
+
+
+def test_sel_lsf_freeze_time_check_falls_back(monkeypatch):
+    """A wrong operator is caught once at freeze time: the spec is pinned to the full
+    chunked LSF with a warning, for every twin built from it (pool workers included)."""
+    import tahr.fastlike.model as fm
+
+    call = fm._SelLSF.__call__
+    monkeypatch.setattr(fm._SelLSF, "__call__", lambda self, d: call(self, d) + 1e-6)
+    prob, pipe, spec, windows = _RESTRICTED_CASES["dla_knots0_constant"]()
+    with pytest.warns(RuntimeWarning, match="LSF at the likelihood rows disagrees"):
+        fs = freeze_model_spec(prob, pipe, spec, windows, verify=True)
+    assert fs.meta["sel_lsf"] is False and fs.meta["sel_lsf_check"] > 1e-8
+    assert NumpyLogPosterior(fs)._sel_lsf is None
+    monkeypatch.undo()
+    ys = prob.y_init[None, :] + 0.3 * np.random.default_rng(3).standard_normal(
+        (4, prob.n_params))
+    with NumpyPoolBackend(fs, n_processes=2) as pool:
+        np.testing.assert_array_equal(pool(ys), NumpyLogPosterior(fs, sel_lsf=False)(ys))

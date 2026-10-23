@@ -246,6 +246,116 @@ class _ColumnPlan:
         self.pieces = pieces
 
 
+class _SelLSF:
+    """The chunked LSF of the model, evaluated only at the likelihood rows.
+
+    The input the twin convolves is a STATIC full-grid vector ``f_s`` (1.0 off the
+    eval pixels; also 0.0 where the marginal path's ``c0`` is 0) except at a static
+    pixel set Q, where it is ``f_s + d``. For sorted, disjoint chunks (the column
+    plan's precondition) the operator is affine with a STATIC offset, so
+
+        LSF(f_s + scatter_Q(d))[sel] = LSF(f_s)[sel] + R(d),
+
+    ``LSF(f_s)[sel]`` precomputed once with :meth:`NumpyLogPosterior._lsf_apply`, and
+    ``R`` the in-chunk linear response: for chunk ``c`` and output pixel ``p``,
+    ``sum_t k_c[t] d[p + h - t]`` over the kernel's NONZERO taps and the Q pixels inside
+    the chunk (a 'valid' convolution of a zero-padded dense Q segment over runs of
+    likelihood rows), plus in "edge" mode ``T_c(i) d[stop - 1]`` when the chunk's last
+    pixel is in Q (the fill: ``T_c(i) = sum_{chunk_len <= j < max_chunk_len}
+    k_c[i + h - j]``; in "constant" mode the 1.0 fill is part of ``LSF(f_s)``), plus
+    pass-through for a Q pixel that is a likelihood row in no chunk. Only rows within
+    the nonzero reach of Q are touched; the rest keep the static value. Equal to the
+    full operator to rounding (it adds ``R(d)`` to ``LSF(f_s)`` instead of convolving
+    ``f_s + d``); checked once per spec at freeze time
+    (:meth:`NumpyLogPosterior.check_sel_lsf`)."""
+
+    def __init__(self, twin, q_pix, f_s, merge_gap=24):
+        s = twin.s
+        kernels = twin._kernels
+        sel = np.asarray(s.sel_full, np.int64)
+        q_pix = np.asarray(q_pix, np.int64)
+        n, L = int(s.n_wave), int(s.max_chunk_len)
+        K = int(kernels.shape[1])
+        h = (K - 1) // 2
+        edge = s.pad_mode == "edge"
+        starts = np.asarray(s.chunk_starts, np.int64)
+        stops = np.asarray(s.chunk_stops, np.int64)
+        self.base = np.ascontiguousarray(twin._lsf_apply(f_s)[sel])
+        self.n_q = int(q_pix.shape[0])
+
+        cid = np.full(n, -1, np.int64)
+        for c in range(starts.shape[0]):
+            cid[starts[c]:stops[c]] = c
+        q_out = np.flatnonzero(cid[q_pix] < 0)          # Q pixels in no chunk
+        r = np.searchsorted(sel, q_pix[q_out])
+        hit = (r < sel.shape[0]) & (sel[np.minimum(r, sel.shape[0] - 1)] == q_pix[q_out])
+        self.pt_rows, self.pt_q = r[hit], q_out[hit]
+
+        self.blocks, self.fills = [], []
+        for c in range(starts.shape[0]):
+            st, sp = int(starts[c]), int(stops[c])
+            q0, q1 = (int(v) for v in np.searchsorted(q_pix, [st, sp]))
+            if q1 <= q0:
+                continue
+            k = kernels[c]
+            nz = np.flatnonzero(k != 0.0)
+            if nz.size == 0:
+                continue
+            if edge and int(q_pix[q1 - 1]) == sp - 1:
+                rr = np.arange(*np.searchsorted(sel, [st, sp]))
+                T = np.zeros(rr.shape[0])
+                for j, ii in enumerate(sel[rr] - st):
+                    t_lo = max(0, int(ii) + h - L + 1)
+                    t_hi = min(K - 1, int(ii) + h - (sp - st))
+                    if t_hi >= t_lo:
+                        T[j] = float(np.sum(k[t_lo:t_hi + 1]))
+                keep = T != 0.0
+                if np.any(keep):
+                    self.fills.append((rr[keep], T[keep], q1 - 1))
+            t_lo, t_hi = int(nz[0]), int(nz[-1])
+            kern = np.ascontiguousarray(k[t_lo:t_hi + 1])
+            Kp = kern.shape[0]
+            a, b = int(q_pix[q0]), int(q_pix[q1 - 1]) + 1
+            # rows p whose nonzero reach [p + h - t_hi, p + h - t_lo] meets [a, b)
+            lo, hi = max(st, a - h + t_lo), min(sp, b - h + t_hi)
+            r_lo, r_hi = (int(v) for v in np.searchsorted(sel, [lo, hi]))
+            if r_hi <= r_lo:
+                continue
+            rows = np.arange(r_lo, r_hi, dtype=np.int64)
+            p = sel[rows]
+            # buffer = zeros(Kp - 1) ++ dense Q segment [a, b) ++ zeros(Kp - 1); the
+            # 'valid' output 0 of a run starting at pixel p0 reads buffer[p0 - a + h - t_lo:]
+            brk = np.flatnonzero(np.diff(p) > merge_gap)
+            runs = []
+            for u0, u1 in zip(np.r_[0, brk + 1], np.r_[brk + 1, p.shape[0]]):
+                p0, p1 = int(p[u0]), int(p[u1 - 1]) + 1
+                s0 = p0 - a + h - t_lo
+                g = p[u0:u1] - p0
+                runs.append((s0, s0 + (p1 - p0) + Kp - 1,
+                             slice(int(rows[u0]), int(rows[u1 - 1]) + 1),
+                             None if g.shape[0] == p1 - p0 else g))
+            off = q_pix[q0:q1] - a
+            self.blocks.append((q0, q1, None if off[-1] == q1 - q0 - 1 else Kp - 1 + off,
+                                Kp - 1, np.zeros(b - a + 2 * (Kp - 1)), kern, tuple(runs)))
+
+    def __call__(self, d):
+        """``d`` (len(Q),): the input minus ``f_s`` at Q. Returns the LSF at the rows."""
+        out = self.base.copy()
+        for q0, q1, pos, a0, buf, kern, runs in self.blocks:
+            if pos is None:
+                buf[a0:a0 + q1 - q0] = d[q0:q1]
+            else:
+                buf[pos] = d[q0:q1]
+            for s0, s1, rsl, g in runs:
+                v = np.convolve(buf[s0:s1], kern, mode="valid")
+                out[rsl] += v if g is None else v[g]
+        for rows, T, ql in self.fills:
+            out[rows] += T * d[ql]
+        if self.pt_rows.shape[0]:
+            out[self.pt_rows] += d[self.pt_q]
+        return out
+
+
 class NumpyLogPosterior:
     """Callable ``(n,) -> float`` and ``(B, n) -> (B,)`` log-posterior.
 
@@ -263,10 +373,17 @@ class NumpyLogPosterior:
     = on when :func:`.voigt.fused_tau_available` (numba backend, kernel self-check
     passed) unless ``spec.meta["fused_tau"]`` is False (set by the freeze-time check
     in ``freeze_model_spec`` on a mismatch); True requires it.
+
+    ``sel_lsf`` evaluates the LSF of the model (m0 on the marginal path, the whole
+    model on the fixed-continuum and sampled-coefficient paths) only at the likelihood
+    rows (:class:`_SelLSF`) instead of the full chunked operator. None (default)
+    follows ``spec.meta["sel_lsf"]`` (True when absent; the freeze-time
+    :meth:`check_sel_lsf` sets it False on a mismatch); it applies to sorted, disjoint
+    chunks only, like the column plan.
     """
 
     def __init__(self, spec: FrozenModelSpec, *, restrict_columns: bool | None = None,
-                 fused_tau: bool | None = None):
+                 fused_tau: bool | None = None, sel_lsf: bool | None = None):
         self.s = spec
         self._basis_cache: dict = {}     # per-piece basis when locations frozen
         # normalize kernels once (JAX renormalizes per call; sums are static)
@@ -291,6 +408,9 @@ class NumpyLogPosterior:
             w = np.asarray(spec.wave_eval, np.float64)
             # the bisection needs non-decreasing wavelengths; offsets are re-checked per call
             self._wave_monotone = bool(np.all(w[1:] >= w[:-1]))
+        if sel_lsf is None:
+            sel_lsf = bool(spec.meta.get("sel_lsf", True))
+        self._sel_lsf = self._build_sel_lsf() if sel_lsf else None
 
     # ------------------------------------------------------------------ public
     def __call__(self, y):
@@ -700,6 +820,79 @@ class NumpyLogPosterior:
         got[plan.rows] = M
         return float(np.max(np.abs(got - ref))) if ref.size else 0.0
 
+    # ------------------------------------------------ LSF at the likelihood rows
+    def _chunk_layout_ok(self):
+        """Sorted, disjoint, non-empty, in-grid chunks and strictly increasing
+        likelihood / eval pixels: the layout the exact per-chunk reductions assume."""
+        s = self.s
+        if s.mode != "chunked" or self._kernels is None or len(s.chunk_starts) == 0:
+            return False
+        starts = np.asarray(s.chunk_starts, np.int64)
+        stops = np.asarray(s.chunk_stops, np.int64)
+        n, L = int(s.n_wave), int(s.max_chunk_len)
+        return not (np.any(starts < 0) or np.any(stops > n) or np.any(stops <= starts)
+                    or np.any(stops - starts > L) or np.any(starts[1:] < stops[:-1])
+                    or np.any(np.diff(np.asarray(s.sel_full)) <= 0)
+                    or np.any(np.diff(np.asarray(s.eval_idx)) <= 0))
+
+    def _build_sel_lsf(self):
+        """:class:`_SelLSF` for this spec's likelihood path, or None (full operator).
+
+        Q and the static input: the marginal path convolves ``e * c0``, which is an
+        exact 0.0 wherever ``c0`` is (every continuum-piece pixel), so Q is the eval
+        pixels with ``c0 != 0``, ``f_s`` is 0 at the others and 1.0 off the eval set;
+        the fixed-continuum and sampled-coefficient paths have Q = every eval pixel,
+        ``f_s`` = 1. ``self._sel_q`` / ``self._sel_c0`` select and scale ``e`` on the
+        marginal path (None: all eval pixels, unscaled)."""
+        s = self.s
+        if not self._chunk_layout_ok():
+            return None
+        ev = np.asarray(s.eval_idx, np.int64)
+        f_s = np.ones(s.n_wave)
+        cont = s.continuum
+        self._sel_q = self._sel_c0 = None
+        if cont is not None and cont.marginal:
+            c0 = np.asarray(cont.c0_eval, np.float64)
+            q = np.flatnonzero(c0 != 0.0)
+            f_s[ev[c0 == 0.0]] = 0.0
+            self._sel_q, self._sel_c0 = q, c0[q]
+            return _SelLSF(self, ev[q], f_s)
+        return _SelLSF(self, ev, f_s)
+
+    def _m_sel(self, values):
+        """The LSF of the model at the likelihood rows, given the model at the eval
+        pixels (``e * c0`` on the marginal path, ``e`` or ``e * cont`` otherwise)."""
+        s = self.s
+        if self._sel_lsf is None:
+            full = np.ones(s.n_wave)
+            full[s.eval_idx] = values
+            return self._lsf_apply(full)[s.sel_full]
+        if self._sel_q is not None:
+            values = values[self._sel_q]
+        return self._sel_lsf(values - 1.0)
+
+    def check_sel_lsf(self, *, seed=0):
+        """Max |:class:`_SelLSF` - full operator| at the likelihood rows over random O(1)
+        eval-pixel values (the marginal path's static zeros kept); 0.0 when unused.
+        The reference is :meth:`_lsf_apply` on the full grid, exactly the input the
+        likelihood would build. Run once per spec at freeze time."""
+        if self._sel_lsf is None:
+            return 0.0
+        s = self.s
+        rng = np.random.default_rng(seed)
+        dev = 0.0
+        for _ in range(3):
+            vals = rng.uniform(0.0, 1.2, s.eval_idx.shape[0])
+            if self._sel_q is not None:
+                c0 = np.asarray(s.continuum.c0_eval, np.float64)
+                vals = vals * c0
+            full = np.ones(s.n_wave)
+            full[s.eval_idx] = vals
+            ref = self._lsf_apply(full)[s.sel_full]
+            got = self._m_sel(vals)
+            dev = max(dev, float(np.max(np.abs(got - ref))) if ref.size else 0.0)
+        return dev
+
     def _marginal_columns_full(self, e, x):
         """Full-grid reference for the design matrix, ``(len(sel_full), n_c)``.
 
@@ -762,9 +955,7 @@ class NumpyLogPosterior:
         if cont is None:
             if s.mode == "identity":
                 return self._gauss_ll(e)
-            full = np.ones(s.n_wave)
-            full[s.eval_idx] = e
-            return self._gauss_ll(self._lsf_apply(full)[s.sel_full])
+            return self._gauss_ll(self._m_sel(e))
 
         if not cont.marginal:
             # sampled coefficients: plain Gaussian likelihood at the full model
@@ -773,17 +964,13 @@ class NumpyLogPosterior:
             cont_eval = c0 + B @ cvals
             if s.mode == "identity":
                 return self._gauss_ll(e * cont_eval)
-            full = np.ones(s.n_wave)
-            full[s.eval_idx] = e * cont_eval
-            return self._gauss_ll(self._lsf_apply(full)[s.sel_full])
+            return self._gauss_ll(self._m_sel(e * cont_eval))
 
         if s.mode == "identity":
             c0, B, _ = self._continuum_parts(x)
             return self._marginal_ll(e * c0, e[:, None] * B)
 
-        full = np.ones(s.n_wave)
-        full[s.eval_idx] = e * cont.c0_eval
-        m0_sel = self._lsf_apply(full)[s.sel_full]
+        m0_sel = self._m_sel(e * cont.c0_eval)
         if self._col_plan is None:
             return self._marginal_ll(m0_sel, self._marginal_columns_full(e, x))
         return self._marginal_ll(m0_sel, self._marginal_columns_restricted(e, x),
