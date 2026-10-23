@@ -13,8 +13,8 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-__all__ = ["FrozenModelSpec", "AbsorberSpec", "ContinuumSpec", "PieceSpec",
-           "MarginalContinuumSpec"]
+__all__ = ["FrozenModelSpec", "JointFrozenSpec", "AbsorberSpec", "ContinuumSpec",
+           "PieceSpec", "MarginalContinuumSpec", "WaveOffsetSpec"]
 
 
 # A parameter source: ("x", i) reads sampled-axis entry i (physical = 10**x[i]
@@ -32,8 +32,27 @@ class AbsorberSpec:
     ion_idx: np.ndarray          # (n_lines,) int
     N_src: tuple                 # per distinct ion: Source (axis is log10 N)
     v_src: Source                # km/s (linear axis)
-    broadening_kind: str         # thermal | turb_frac | per_ion_total | frozen
-    broadening: dict             # kind-specific Sources / constants
+    broadening_kind: str         # thermal | grouped_thermal | turb_frac | per_ion_total | frozen
+    # kind-specific Sources / constants. grouped_thermal: ``T_srcs`` (one Source per ion group,
+    # log axis), ``b_other_src`` and ``ion_to_group`` (int array: distinct-ion index -> group)
+    broadening: dict
+
+
+@dataclass(frozen=True)
+class WaveOffsetSpec:
+    """One fitted wavelength offset, pre-resolved against the eval grid.
+
+    Mirrors :class:`tahr.waveoffset.WaveOffset`. The range test in
+    ``waveoffset.factor`` is on the OBSERVED wavelength, which is static here, so
+    the whole geometry collapses to one boolean mask over ``wave_eval`` computed
+    once at freeze time — the twin then only multiplies ``(1 + dv/c)`` under it.
+
+    ``mask`` uses the same inclusive ``lo <= lam <= hi`` test as the JAX side, and
+    overlapping offsets compose multiplicatively, also matching it.
+    """
+
+    dv_src: Source               # km/s (linear axis)
+    mask: np.ndarray             # (n_eval,) bool: pixels this offset shifts
 
 
 @dataclass(frozen=True)
@@ -110,9 +129,36 @@ class FrozenModelSpec:
     # --- model ---
     absorbers: tuple             # AbsorberSpec, ...
     continuum: ContinuumSpec | None
+    # Applied to the OPTICAL-DEPTH wavelengths only, never to the continuum or the
+    # LSF — mirroring tahr/pipeline.py. Empty for pipelines without offsets.
+    wave_offsets: tuple = ()     # WaveOffsetSpec, ...
+
+    # --- priors stated on derived quantities ---
+    # DerivedBroadeningPrior terms (see fastlike/broadening_prior.py): priors on
+    # (T, b_NT) applied while sampling (b_ref, f_turb). Plain picklable data, and
+    # the SAME objects the JAX side uses -- one kernel, so the two cannot drift.
+    derived_broadening: tuple = ()
 
     meta: dict = field(default_factory=dict)
 
     def __post_init__(self):
         assert self.mode in ("chunked", "identity")
         assert len(self.param_names) == self.n_params
+
+
+@dataclass(frozen=True)
+class JointFrozenSpec:
+    """Twin of a :class:`tahr.JointPipeline` problem: one :class:`FrozenModelSpec`
+    per dataset, all reading the SAME global parameter vector. Their sampled-space
+    transforms and priors are problem-level and identical, so the joint
+    log-posterior is ``specs[0]``'s transform terms + the SUM of the per-dataset
+    log-likelihoods (:class:`tahr.fastlike.model.JointNumpyLogPosterior`)."""
+
+    specs: tuple                 # FrozenModelSpec, ... (dataset order)
+    n_params: int
+    labels: tuple = ()
+    meta: dict = field(default_factory=dict)
+
+    def __post_init__(self):
+        assert self.specs, "JointFrozenSpec needs at least one dataset spec"
+        assert all(s.n_params == self.n_params for s in self.specs)

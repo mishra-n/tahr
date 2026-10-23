@@ -28,7 +28,8 @@ from ..broadening import (
 )
 from ..lsf import InstrumentLSF
 
-__all__ = ["JitVmapBackend", "freeze_model_spec", "make_pool_backend"]
+__all__ = ["JitVmapBackend", "freeze_model_spec", "freeze_joint_model_spec",
+           "make_pool_backend"]
 
 # wofz-vs-rewofz tolerance for the build-time parity check (measured ~0.1-0.2
 # on the 22-param GTO log-posterior; generous margin, still far below any
@@ -74,22 +75,38 @@ def _phys(spec_raw, lo, hi, uses_log):
     return float(b(jnp.asarray(spec_raw), lo, hi))
 
 
-def freeze_model_spec(problem, pipeline, spectrum, windows, *, verify=True):
+def freeze_model_spec(problem, pipeline, spectrum, windows, *, verify=True,
+                      piece_offset=0, marginal="problem", require_all=True):
     """Build a :class:`tahr.fastlike.FrozenModelSpec` twin of ``problem``.
 
     ``problem`` must be the ``SamplingProblem`` built from ``pipeline`` (same
-    priors/ordering/marginalization flags). Raises ``NotImplementedError`` for
-    shapes the twin does not cover: GroupedThermalBroadening, a non-marginalized
-    continuum, or sampled knot locations.
+    priors/ordering/marginalization flags). Raises ``NotImplementedError`` when a
+    sampled parameter is not represented in the twin. Every continuum shape is
+    covered (marginalized or sampled coefficients, frozen or sampled knot
+    locations). GroupedThermalBroadening is covered (one T per ion group, shared
+    b_other), sampled in its native (log T, b_other) coordinates.
+
+    ``piece_offset``, ``marginal`` and ``require_all`` serve
+    :func:`freeze_joint_model_spec`, which freezes one dataset VIEW of a
+    :class:`tahr.JointPipeline` at a time: the view's pieces carry global numbers
+    starting at ``piece_offset``, ``marginal`` is that dataset's own marginal
+    block (or None), and the all-parameters-consumed check moves to the union.
+
+    Fitted wavelength offsets ARE covered: each collapses to a static boolean mask
+    over the eval grid (the range test is on observed wavelength) plus one scalar,
+    so they cost the twin nothing per step.
     """
-    from ..fastlike.spec import AbsorberSpec, FrozenModelSpec, MarginalContinuumSpec
+    from ..fastlike.spec import (AbsorberSpec, FrozenModelSpec,
+                                 MarginalContinuumSpec, WaveOffsetSpec)
 
     names = problem.param_names
     name_to_idx = {nm: i for i, nm in enumerate(names)}
+    consumed: set[str] = set()
 
     def src(name, frozen_physical):
         i = name_to_idx.get(name)
         if i is not None:
+            consumed.add(name)
             return ("x", int(i))
         return ("const", float(frozen_physical))
 
@@ -113,7 +130,7 @@ def freeze_model_spec(problem, pipeline, spectrum, windows, *, verify=True):
                 "b_ref_src": src(f"absorber_{i}_b_ref",
                                  _phys(br.b_ref_raw, br.b_ref_lo, br.b_ref_hi, False)),
                 "f_turb_src": src(f"absorber_{i}_f_turb",
-                                  _phys(br.f_turb_raw, 0.0, 1.0, False)),
+                                  _phys(br.f_turb_raw, br.f_turb_lo, br.f_turb_hi, False)),
                 "ref_mass_amu": float(br.ref_mass_amu),
             }
         elif isinstance(br, PerIonTotalBroadening):
@@ -127,9 +144,15 @@ def freeze_model_spec(problem, pipeline, spectrum, windows, *, verify=True):
         elif isinstance(br, FrozenBroadening):
             bk, bd = "frozen", {"b_kms": float(br.b_kms)}
         elif isinstance(br, GroupedThermalBroadening):
-            raise NotImplementedError(
-                "fastlike: GroupedThermalBroadening is not supported yet "
-                "(use backend='jax' for this pipeline)")
+            bk, bd = "grouped_thermal", {
+                "T_srcs": tuple(
+                    src(f"absorber_{i}_T_group{k}",
+                        _phys(br.T_raw_per_group[k], br.T_lo_per_group[k], br.T_hi_per_group[k], True))
+                    for k in range(len(br.T_lo_per_group))),
+                "b_other_src": src(f"absorber_{i}_b_other",
+                                   _phys(br.b_other_raw, br.b_other_lo, br.b_other_hi, False)),
+                "ion_to_group": np.asarray(br.ion_to_group_idx, np.int64),
+            }
         else:
             raise NotImplementedError(f"fastlike: unknown broadening {type(br).__name__}")
         absorbers.append(AbsorberSpec(
@@ -144,12 +167,12 @@ def freeze_model_spec(problem, pipeline, spectrum, windows, *, verify=True):
     # --- data / geometry -----------------------------------------------------
     wave = np.asarray(spectrum.wave_aa, np.float64)
     n_wave = int(wave.shape[0])
-    mask = np.asarray(windows.to_pixel_mask(spectrum.wave_aa), bool)
+    # same pixel selection as the JAX likelihood: in a window AND finite sigma > 0
+    from .problem import likelihood_pixel_mask
+    mask = likelihood_pixel_mask(spectrum, windows)
     sel = np.flatnonzero(mask)
-    sigma = np.asarray(spectrum.sigma, np.float64)
-    sigma_clean = np.where(np.isfinite(sigma) & (sigma > 0), sigma, 1.0)
     flux_sel = np.asarray(spectrum.flux, np.float64)[sel]
-    inv_var_sel = 1.0 / sigma_clean[sel] ** 2
+    inv_var_sel = 1.0 / np.asarray(spectrum.sigma, np.float64)[sel] ** 2
 
     use_chunked = isinstance(pipeline.lsf, InstrumentLSF)
     if use_chunked:
@@ -200,7 +223,7 @@ def freeze_model_spec(problem, pipeline, spectrum, windows, *, verify=True):
 
     # --- continuum (general: marginalized or sampled coefficients; locations
     # sampled — as ordered-group PHYSICAL positions in x — or frozen) ----------
-    marg = problem.extras.get("marginal")
+    marg = problem.extras.get("marginal") if marginal == "problem" else marginal
     cont_spec = None
     if pipeline.continuum is not None:
         from ..bijectors import monotone_increasing
@@ -212,13 +235,14 @@ def freeze_model_spec(problem, pipeline, spectrum, windows, *, verify=True):
             dom_lo, dom_hi = (float(v) for v in piece._domain_aa())
             positions = np.asarray(monotone_increasing(
                 piece.knot_loc_raw, dom_lo, dom_hi, anchor_edges=False))
-            loc_src = tuple(src(f"continuum_{pi}_loc{k}", positions[k])
+            gpi = piece_offset + pi                 # global piece number
+            loc_src = tuple(src(f"continuum_{gpi}_loc{k}", positions[k])
                             for k in range(len(piece.knot_loc_raw)))
             if marg is None:
                 coef_vals = np.asarray(bounded(
                     piece.knot_coef_raw, float(piece.coef_bounds[0]),
                     float(piece.coef_bounds[1])))
-                coef_src = tuple(src(f"continuum_{pi}_coef{k}", coef_vals[k])
+                coef_src = tuple(src(f"continuum_{gpi}_coef{k}", coef_vals[k])
                                  for k in range(len(piece.knot_coef_raw)))
             else:
                 coef_src = None
@@ -245,6 +269,28 @@ def freeze_model_spec(problem, pipeline, spectrum, windows, *, verify=True):
             lsf_base_full=lsf_base_full,
             coef_names=tuple(marg["coef_names"]) if marg else ())
 
+    # --- wave offsets --------------------------------------------------------
+    # The range test is on the OBSERVED wavelength, which is static, so resolve each
+    # offset to a boolean mask over the eval grid once, here. Inclusive bounds and
+    # multiplicative composition both mirror tahr/waveoffset.py.
+    wave_offset_specs = []
+    for i, off in enumerate(getattr(pipeline, "wave_offsets", ()) or ()):
+        dv_src = src(off.name, _phys(off.dv_raw, off.dv_lo, off.dv_hi, False))
+        mask = (wave_eval >= float(off.lo_aa)) & (wave_eval <= float(off.hi_aa))
+        wave_offset_specs.append(WaveOffsetSpec(dv_src=dv_src, mask=mask))
+
+    # Every sampled parameter must be wired into the twin. Without this check a
+    # component the freezer does not know about is silently ignored: the twin's
+    # y-vector still has the right length, the build-time verify passes because it
+    # only probes y_init (where a new parameter is typically at its no-op value),
+    # and the sampler then explores a coordinate that does not affect the likelihood.
+    missing = [nm for nm in names if nm not in consumed]
+    if missing and require_all:
+        raise NotImplementedError(
+            f"fastlike: {len(missing)} sampled parameter(s) are not represented in "
+            f"the twin: {missing[:6]}{'...' if len(missing) > 6 else ''}. "
+            "Use backend='jax' for this pipeline.")
+
     from ..fastlike.spec import FrozenModelSpec as _FMS
     spec = _FMS(
         n_params=int(problem.n_params), param_names=tuple(names),
@@ -255,12 +301,14 @@ def freeze_model_spec(problem, pipeline, spectrum, windows, *, verify=True):
         ordered_groups=tuple(
             (np.asarray(g.indices, np.int64), float(g.lo), float(g.hi))
             for g in problem.ordered_groups),
+        wave_offsets=tuple(wave_offset_specs),
         mode=mode, n_wave=n_wave, wave_eval=wave_eval, eval_idx=eval_idx,
         sel_full=sel, flux_sel=flux_sel, inv_var_sel=inv_var_sel,
         kernels=kernels, chunk_starts=chunk_starts, chunk_stops=chunk_stops,
         max_chunk_len=max_chunk_len, pad_mode=pad_mode,
         absorbers=tuple(absorbers), continuum=cont_spec,
-        meta={"n_absorbers": len(absorbers)})
+        derived_broadening=tuple(getattr(problem, "derived_broadening", ())),
+        meta={"n_absorbers": len(absorbers), "consumed": frozenset(consumed)})
 
     if verify:
         from ..fastlike.model import NumpyLogPosterior
@@ -278,9 +326,56 @@ def freeze_model_spec(problem, pipeline, spectrum, windows, *, verify=True):
     return spec
 
 
+def freeze_joint_model_spec(problem, pipeline, spectra, windows_list, *, verify=True):
+    """NumPy twin of a :class:`tahr.JointPipeline` problem: one frozen spec per
+    dataset view, summed by :class:`tahr.fastlike.model.JointNumpyLogPosterior`.
+
+    Every view shares the problem's parameter vector, so each per-dataset spec
+    reads the GLOBAL x (absorbers, its own continuum pieces, its offsets) with no
+    gather step; the transforms/priors are problem-level and identical across
+    specs. Verified against the joint JAX log-posterior at ``y_init``."""
+    from ..fastlike.spec import JointFrozenSpec
+
+    marg = problem.extras.get("marginal")
+    per = (marg or {}).get("per_dataset") or [None] * pipeline.n_datasets
+    offs = pipeline.piece_offsets()
+    specs, consumed = [], set()
+    for k in range(pipeline.n_datasets):
+        sk = freeze_model_spec(problem, pipeline.view(k), spectra[k], windows_list[k],
+                               verify=False, piece_offset=offs[k], marginal=per[k],
+                               require_all=False)
+        consumed |= set(sk.meta["consumed"])
+        specs.append(sk)
+    missing = [nm for nm in problem.param_names if nm not in consumed]
+    if missing:
+        raise NotImplementedError(
+            f"fastlike: {len(missing)} sampled parameter(s) are not represented in "
+            f"the joint twin: {missing[:6]}{'...' if len(missing) > 6 else ''}. "
+            "Use backend='jax' for this pipeline.")
+    spec = JointFrozenSpec(specs=tuple(specs), n_params=int(problem.n_params),
+                           labels=tuple(pipeline.labels))
+    if verify:
+        from ..fastlike.model import JointNumpyLogPosterior
+        y0 = np.asarray(problem.y_init, np.float64)
+        lp_np = float(JointNumpyLogPosterior(spec)(y0))
+        lp_jax = float(problem.log_posterior_from_y(jnp.asarray(y0)))
+        if not np.isfinite(lp_np) or abs(lp_np - lp_jax) > _VERIFY_ATOL:
+            raise RuntimeError(
+                f"freeze_joint_model_spec: twin/JAX mismatch at y_init "
+                f"({lp_np:.6f} vs {lp_jax:.6f}, |Δ|={abs(lp_np - lp_jax):.3g} "
+                f"> {_VERIFY_ATOL}); use backend='jax' and report this")
+        spec.meta["verify_abs_diff"] = abs(lp_np - lp_jax)
+    return spec
+
+
 def make_pool_backend(problem, pipeline, spectrum, windows, *,
                       n_processes=None, verify=True):
     """freeze + pool in one call; raises NotImplementedError for unsupported shapes."""
     from ..fastlike.pool import NumpyPoolBackend
-    spec = freeze_model_spec(problem, pipeline, spectrum, windows, verify=verify)
+    from ..joint import as_dataset_lists, is_joint
+    if is_joint(pipeline):
+        spectra, wins = as_dataset_lists(pipeline, spectrum, windows)
+        spec = freeze_joint_model_spec(problem, pipeline, spectra, wins, verify=verify)
+    else:
+        spec = freeze_model_spec(problem, pipeline, spectrum, windows, verify=verify)
     return NumpyPoolBackend(spec, n_processes=n_processes)

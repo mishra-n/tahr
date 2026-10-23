@@ -11,6 +11,8 @@ Locks three invariants:
 
 from __future__ import annotations
 
+import pytest
+
 import equinox as eqx
 import jax
 import jax.numpy as jnp
@@ -136,3 +138,104 @@ def test_turbfrac_explicit_init_form():
     np.testing.assert_allclose(float(bounded(br.b_ref_raw, br.b_ref_lo, br.b_ref_hi)),
                                22.0, rtol=1e-9)
     np.testing.assert_allclose(float(bounded(br.f_turb_raw, 0.0, 1.0)), 0.4, rtol=1e-9)
+
+
+# --- thermal -> turb_frac converter (LM descends in Cartesian, MCMC samples in polar) ---
+
+def _thermal_pipe(specs, bounds=None):
+    """(T, b_other, v) triples -> a 3-ion pipeline using ThermalBroadening."""
+    from tahr import AbsorptionPipeline, IdentityLSF, build_voigt_absorber
+    bounds = bounds or {"T": (1e3, 1e6), "b_other": (0.0, 30.0), "v": (-100.0, 100.0)}
+    lines = ["LyA", "OI_1", "FeII_15", "NaI_1"]
+    n_init = {"HI": 1e18, "OI": 1e14, "FeII": 1e14, "NaI": 1e11}
+    absorbers = tuple(
+        build_voigt_absorber(
+            line_tempnames=lines, z=0.0,
+            broadening_spec={"kind": "thermal", "T_initial": T, "b_other_initial": b},
+            N_initial=n_init, v_initial=v, bounds=bounds)
+        for T, b, v in specs)
+    return AbsorptionPipeline(absorbers=absorbers, continuum=None, lsf=IdentityLSF())
+
+
+def test_pipeline_to_turbfrac_preserves_the_model_exactly():
+    """The whole point: it is a change of COORDINATES, not of model."""
+    import numpy as np
+    import jax.numpy as jnp
+    from tahr.broadening import TurbFractionBroadening, pipeline_to_turbfrac
+
+    pipe = _thermal_pipe([(2.6e4, 15.2, 7.9), (1.9e4, 25.0, 34.1), (1.1e4, 7.1, 44.0)])
+    conv = pipeline_to_turbfrac(pipe, T_bounds=(1e3, 1e6), b_NT_bounds=(0.0, 30.0))
+
+    for a, b in zip(pipe.absorbers, conv.absorbers):
+        assert isinstance(b.broadening, TurbFractionBroadening)
+        for mass in (1.008, 15.999, 22.990, 55.845):
+            ma, idx = jnp.asarray([mass]), jnp.asarray([0])
+            got = float(b.broadening.b_per_line(ma, idx)[0])
+            want = float(a.broadening.b_per_line(ma, idx)[0])
+            assert got == pytest.approx(want, rel=1e-14)
+
+    wave = jnp.asarray(np.linspace(1210.0, 1620.0, 3000))
+    assert np.max(np.abs(np.asarray(pipe(wave)) - np.asarray(conv(wave)))) < 1e-12
+
+
+def test_pipeline_to_turbfrac_recovers_T_and_b_NT():
+    from tahr.bijectors import bounded
+    from tahr.broadening import (pipeline_to_turbfrac, turbfrac_to_b_turb,
+                                 turbfrac_to_T)
+    specs = [(2.6e4, 15.2, 7.9), (5.0e4, 3.0, 20.0)]
+    conv = pipeline_to_turbfrac(_thermal_pipe(specs),
+                                T_bounds=(1e3, 1e6), b_NT_bounds=(0.0, 30.0))
+    for (T, b_nt, _), a in zip(specs, conv.absorbers):
+        br = a.broadening
+        b_ref = float(bounded(br.b_ref_raw, br.b_ref_lo, br.b_ref_hi))
+        f = float(bounded(br.f_turb_raw, br.f_turb_lo, br.f_turb_hi))
+        assert float(turbfrac_to_T(b_ref, f, br.ref_mass_amu)) == pytest.approx(T, rel=1e-9)
+        assert float(turbfrac_to_b_turb(b_ref, f)) == pytest.approx(b_nt, rel=1e-9)
+
+
+def test_pipeline_to_turbfrac_flat_order_is_unchanged():
+    """Both classes contribute two array leaves in the same slot, so the sampled
+    vector keeps its length and index positions -- only names/uses_log differ."""
+    from tahr._params import walk_param_specs
+    from tahr.broadening import pipeline_to_turbfrac
+    pipe = _thermal_pipe([(2.6e4, 15.2, 7.9), (1.9e4, 25.0, 34.1)])
+    conv = pipeline_to_turbfrac(pipe, T_bounds=(1e3, 1e6), b_NT_bounds=(0.0, 30.0))
+    before, after = walk_param_specs(pipe), walk_param_specs(conv)
+    assert len(before) == len(after)
+    assert [s.name for s in before if not s.name.endswith(("_T", "_b_other"))] == \
+           [s.name for s in after if not s.name.endswith(("_b_ref", "_f_turb"))]
+    assert [s.name for s in after if s.name.endswith(("_b_ref", "_f_turb"))] == \
+           ["absorber_0_b_ref", "absorber_0_f_turb",
+            "absorber_1_b_ref", "absorber_1_f_turb"]
+
+
+def test_pipeline_to_turbfrac_refuses_a_frozen_broadening():
+    """freeze keys are not equivalent across parametrizations ('T' is a no-op under
+    turb_frac; 'b' kills both of its parameters), so refuse rather than reinterpret."""
+    from tahr import AbsorptionPipeline, IdentityLSF, build_voigt_absorber
+    from tahr.broadening import pipeline_to_turbfrac
+    a = build_voigt_absorber(
+        line_tempnames=["LyA", "OI_1"], z=0.0,
+        broadening_spec={"kind": "thermal", "T_initial": 1e4, "b_other_initial": 10.0},
+        N_initial={"HI": 1e18, "OI": 1e14}, v_initial=0.0,
+        bounds={"T": (1e3, 1e6), "b_other": (0.0, 30.0)}, freeze=("T",))
+    pipe = AbsorptionPipeline(absorbers=(a,), continuum=None, lsf=IdentityLSF())
+    with pytest.raises(ValueError, match="freeze"):
+        pipeline_to_turbfrac(pipe, T_bounds=(1e3, 1e6), b_NT_bounds=(0.0, 30.0))
+
+
+def test_pipeline_to_turbfrac_passes_through_turbfrac_absorbers():
+    from tahr import AbsorptionPipeline, IdentityLSF, build_voigt_absorber
+    from tahr.broadening import pipeline_to_turbfrac
+    a = build_voigt_absorber(
+        line_tempnames=["LyA", "OI_1"], z=0.0,
+        broadening_spec={"kind": "turb_frac", "b_ref_initial": 15.0, "f_turb_initial": 0.3},
+        N_initial={"HI": 1e18, "OI": 1e14}, v_initial=0.0)
+    pipe = AbsorptionPipeline(absorbers=(a,), continuum=None, lsf=IdentityLSF())
+    out = pipeline_to_turbfrac(pipe, T_bounds=(1e3, 1e6), b_NT_bounds=(0.0, 30.0))
+    # eqx.tree_at rebuilds the container, so compare values rather than identity
+    before, after = pipe.absorbers[0].broadening, out.absorbers[0].broadening
+    assert type(after) is type(before)
+    assert float(after.b_ref_raw) == float(before.b_ref_raw)
+    assert float(after.f_turb_raw) == float(before.f_turb_raw)
+    assert (after.b_ref_lo, after.b_ref_hi) == (before.b_ref_lo, before.b_ref_hi)

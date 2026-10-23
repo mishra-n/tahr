@@ -138,3 +138,60 @@ def test_component_colors_distinct_from_total():
     assert "tab:red" not in _COMPONENT_COLORS
     assert "red" not in _COMPONENT_COLORS
     assert len(_COMPONENT_COLORS) == len(set(_COMPONENT_COLORS))  # all distinct
+
+
+def test_bin_by_leaves_model_curves_on_the_full_grid():
+    """Binning must affect the DATA only.
+
+    Overwriting the velocity axis with the binned one breaks the model curves
+    ('x and y must have same first dimension'), so exercise a panel with both
+    show_components and a callable bin_by.
+    """
+    import matplotlib
+    matplotlib.use("Agg")
+
+    wave = np.linspace(1210.0, 1222.0, 1200)
+    absorber = build_voigt_absorber(
+        line_tempnames=["LyA"], z=0.0,
+        broadening_spec={"kind": "thermal", "T_initial": 1e4, "b_other_initial": 15.0},
+        N_initial={"HI": 1e14}, v_initial=0.0,
+    )
+    pipeline = AbsorptionPipeline(absorbers=(absorber,), continuum=None,
+                                  lsf=IdentityLSF())
+    flux = np.asarray(pipeline(jnp.asarray(wave)))
+    spectrum = Spectrum.from_arrays(wave, flux, 0.05 * np.ones_like(wave))
+    windows = LineWindowSet.uniform(tempnames=["LyA"], z=0.0, vmin=-300.0, vmax=300.0)
+
+    for bin_by in (4, lambda lam: 5 if lam < 1300.0 else 1):
+        fig = plot_ion_panels(pipeline, spectrum, windows, show_components=True,
+                              bin_by=bin_by)
+        assert fig is not None
+        import matplotlib.pyplot as plt; plt.close(fig)
+
+
+def test_masked_pixels_are_drawn_not_hidden():
+    """sigma=inf marks a pixel excluded from the fit; the panel must flag it."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    wave = np.linspace(1210.0, 1222.0, 800)
+    absorber = build_voigt_absorber(
+        line_tempnames=["LyA"], z=0.0,
+        broadening_spec={"kind": "thermal", "T_initial": 1e4, "b_other_initial": 15.0},
+        N_initial={"HI": 1e14}, v_initial=0.0,
+    )
+    pipeline = AbsorptionPipeline(absorbers=(absorber,), continuum=None,
+                                  lsf=IdentityLSF())
+    flux = np.asarray(pipeline(jnp.asarray(wave)))
+    sigma = 0.05 * np.ones_like(wave)
+    sigma[400] = np.inf                     # one masked pixel, mid-line
+    spectrum = Spectrum.from_arrays(wave, flux, sigma)
+    windows = LineWindowSet.uniform(tempnames=["LyA"], z=0.0, vmin=-300.0, vmax=300.0)
+
+    for bin_by in (1, 4):
+        fig = plot_ion_panels(pipeline, spectrum, windows, bin_by=bin_by)
+        # axes[0] is a section header; scan every axis for the marker
+        marked = any(ln.get_marker() == "x" for ax in fig.axes for ln in ax.lines)
+        assert marked, f"masked pixel not marked (bin_by={bin_by})"
+        plt.close(fig)

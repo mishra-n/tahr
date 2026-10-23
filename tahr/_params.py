@@ -14,7 +14,9 @@ trainable pytree (see :func:`tahr.fit._flatten_trainable`), because the covarian
 matrix and the MCMC sample vector are indexed by it. The order is, per absorber:
 all column densities (one per ion) → ``v`` → the broadening parameters in the
 broadening module's own field-declaration order; then, per continuum piece: the
-knot locations → the knot coefficients. Each component's ``param_specs`` reproduces
+knot locations → the knot coefficients; then the wave offsets. For a
+:class:`tahr.JointPipeline` the continuum block is every dataset's mosaic in dataset
+order, pieces numbered globally. Each component's ``param_specs`` reproduces
 exactly this, so the two stay aligned.
 """
 
@@ -77,6 +79,21 @@ def walk_param_specs(pipeline) -> list[ParamSpec]:
     specs: list[ParamSpec] = []
     for i, absorber in enumerate(pipeline.absorbers):
         specs += absorber.param_specs(index=i)
-    if pipeline.continuum is not None:
-        specs += pipeline.continuum.param_specs(select_mosaic=lambda p: p.continuum)
+    continua = getattr(pipeline, "continua", None)
+    if continua is None:
+        if pipeline.continuum is not None:
+            specs += pipeline.continuum.param_specs(select_mosaic=lambda p: p.continuum)
+    else:
+        # tahr.JointPipeline: one mosaic per dataset, pieces numbered globally so
+        # every name-based consumer (registry, priors, NumPy twin) is unchanged.
+        offset = 0
+        for k, mosaic in enumerate(continua):
+            if mosaic is None:
+                continue
+            specs += mosaic.param_specs(select_mosaic=lambda p, k=k: p.continua[k],
+                                        piece_offset=offset)
+            offset += len(mosaic.pieces)
+    # LAST, matching the declaration order of AbsorptionPipeline.wave_offsets.
+    for i, off in enumerate(getattr(pipeline, "wave_offsets", ()) or ()):
+        specs += off.param_specs(index=i)
     return specs

@@ -153,3 +153,32 @@ def test_freezing_v_via_filter_fn():
     # Not a tight assertion; mostly checks the call works
     assert np.isfinite(new_v_raw)
     assert np.isfinite(init_v_raw)
+
+
+def test_straight_line_continuum_piece_fits():
+    """n_interior_knots=0 gives 2 knots (a line) and an EMPTY knot_loc_raw leaf.
+
+    The LM's gradient-norm reduction used to choke on that zero-size leaf
+    ('zero-size array to reduction operation max'). A component contributing no
+    free parameters is legitimate and must not break the fit.
+    """
+    from tahr import ContinuumPrior, mosaic_from_windows
+
+    spectrum, _ = _synthetic_lya(N=1e14, b_other=15.0, v=-25.0, noise=0.02)
+    windows = LineWindowSet.uniform(tempnames=["LyA"], z=0.0, vmin=-300.0, vmax=300.0)
+    absorber = build_voigt_absorber(
+        line_tempnames=["LyA"], z=0.0,
+        broadening_spec={"kind": "thermal", "T_initial": 1e4, "b_other_initial": 10.0},
+        N_initial={"HI": 1e13}, v_initial=0.0,
+    )
+    cont = mosaic_from_windows(spectrum, windows, scale="unity", n_interior_knots=0,
+                               init="unity", bc_type="natural")
+    assert len(cont.pieces[0].knot_coef_raw) == 2
+    assert len(cont.pieces[0].knot_loc_raw) == 0          # the empty leaf
+
+    pipeline = AbsorptionPipeline(absorbers=(absorber,), continuum=cont,
+                                  lsf=IdentityLSF())
+    result = least_squares_fit(pipeline, spectrum, windows, max_steps=100,
+                               marginalize_continuum=True,
+                               continuum_prior=ContinuumPrior(sigma_frac=0.08))
+    assert np.isfinite(result.final_loss)

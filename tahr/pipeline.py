@@ -14,6 +14,7 @@ import jax.numpy as jnp
 from .absorber import VoigtAbsorber
 from .continuum import ContinuumMosaic
 from .lsf import IdentityLSF, InstrumentLSF
+from .waveoffset import apply_wave_offsets
 
 __all__ = ["AbsorptionPipeline"]
 
@@ -25,9 +26,15 @@ class AbsorptionPipeline(eqx.Module):
 
     .. code-block:: text
 
-        tau    = Σ_i absorber_i.tau(λ)
+        λ_τ    = λ · Π_j (1 + dv_j/c)           (wave_offsets, 1 outside their range)
+        tau    = Σ_i absorber_i.tau(λ_τ)
         flux_0 = exp(-tau) * continuum(λ)      (continuum = 1 if None)
         flux   = LSF(flux_0)
+
+    ``wave_offsets`` are fitted wavelength-calibration corrections (see
+    :mod:`tahr.waveoffset`). They shift only the optical depth: the continuum and
+    the LSF stay on the observed wavelengths, because a wavecal error is in the
+    wavelength assigned to a pixel, not in the throughput or the resolution.
 
     Each absorber and the continuum mosaic carries its own trainable parameters; the
     LSF is purely static. Use :func:`tahr.least_squares_fit` to fit the pipeline to a
@@ -37,11 +44,15 @@ class AbsorptionPipeline(eqx.Module):
     absorbers: tuple
     continuum: ContinuumMosaic | None
     lsf: InstrumentLSF | IdentityLSF
+    # Declared LAST so equinox's leaf-flattening order matches the order in which
+    # walk_param_specs() appends these specs. See tahr/_params.py.
+    wave_offsets: tuple = ()
 
     def __call__(self, wavelengths_aa: jax.Array) -> jax.Array:
-        tau = jnp.zeros_like(wavelengths_aa)
+        wave_tau = apply_wave_offsets(wavelengths_aa, self.wave_offsets)
+        tau = jnp.zeros_like(wave_tau)
         for a in self.absorbers:
-            tau = tau + a.tau(wavelengths_aa)
+            tau = tau + a.tau(wave_tau)
         if self.continuum is not None:
             cont = self.continuum(wavelengths_aa)
         else:
@@ -65,10 +76,11 @@ class AbsorptionPipeline(eqx.Module):
             return self(wavelengths_aa)
         chunk_indices = jnp.asarray(self.lsf.chunk_indices_flat)
         wave_at_chunks = wavelengths_aa[chunk_indices]
+        wave_tau = apply_wave_offsets(wave_at_chunks, self.wave_offsets)
 
-        tau = jnp.zeros_like(wave_at_chunks)
+        tau = jnp.zeros_like(wave_tau)
         for a in self.absorbers:
-            tau = tau + a.tau(wave_at_chunks)
+            tau = tau + a.tau(wave_tau)
         if self.continuum is not None:
             cont = self.continuum(wave_at_chunks)
         else:

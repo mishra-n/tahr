@@ -24,7 +24,7 @@ import jax.numpy as jnp
 
 from ._constants import THERMAL_B_COEF
 from ._params import ParamSpec
-from .bijectors import bounded, log_bounded
+from .bijectors import bounded, bounded_inv, log_bounded
 
 __all__ = [
     "Broadening",
@@ -35,6 +35,8 @@ __all__ = [
     "FrozenBroadening",
     "turbfrac_to_T",
     "turbfrac_to_b_turb",
+    "physical_to_turbfrac_box",
+    "pipeline_to_turbfrac",
 ]
 
 
@@ -50,6 +52,111 @@ def turbfrac_to_T(b_ref, f_turb, ref_mass_amu):
 def turbfrac_to_b_turb(b_ref, f_turb):
     """Non-thermal (turbulent) Doppler ``b`` (km/s) implied by ``(b_ref, f_turb)``."""
     return b_ref * f_turb**0.5
+
+
+def physical_to_turbfrac_box(T_bounds, b_NT_bounds, ref_mass_amu):
+    """Smallest ``(b_ref, f_turb)`` box enclosing a ``(T, b_NT)`` rectangle.
+
+    Returns ``((b_ref_lo, b_ref_hi), (f_turb_lo, f_turb_hi))``.
+
+    ``b_ref² = C²T/m + b_NT²`` is monotone increasing in both arguments, so it is
+    bracketed by the corner values. ``f = b_NT²/b_ref²`` is largest at
+    ``(b_NT_hi, b_ref_lo)`` and smallest at ``(b_NT_lo, b_ref_hi)``.
+
+    The result is a strict ENCLOSURE, not an equivalent: those corners are not
+    jointly attainable, so the box is larger than the rectangle (typically 17-57%
+    of it is live). A box cannot represent the rectangle exactly — in
+    ``(b_th, b_NT)`` Cartesian coordinates the target is a rectangle while
+    ``(b_ref, f_turb)`` is polar. Bounds get the enclosure; the exact edge is the
+    job of ``PriorSpec(broadening=...)``, which is zero outside the rectangle.
+    """
+    T_lo, T_hi = float(T_bounds[0]), float(T_bounds[1])
+    b_lo, b_hi = float(b_NT_bounds[0]), float(b_NT_bounds[1])
+    m = float(ref_mass_amu)
+    if not T_lo < T_hi:
+        raise ValueError(f"T bounds must satisfy lo < hi, got ({T_lo}, {T_hi})")
+    if not b_lo < b_hi:
+        raise ValueError(f"b_NT bounds must satisfy lo < hi, got ({b_lo}, {b_hi})")
+    if T_lo < 0.0 or b_lo < 0.0:
+        raise ValueError(f"T and b_NT bounds must be >= 0, got T_lo={T_lo}, b_NT_lo={b_lo}")
+    c2 = THERMAL_B_COEF * THERMAL_B_COEF
+    b_ref_lo = (c2 * T_lo / m + b_lo * b_lo) ** 0.5
+    b_ref_hi = (c2 * T_hi / m + b_hi * b_hi) ** 0.5
+    if b_ref_lo <= 0.0:
+        raise ValueError(
+            "T bounds and b_NT bounds cannot both start at 0 (b_ref_lo would be 0, "
+            "and f_turb = b_NT²/b_ref² is then undefined); set T_lo > 0")
+    f_lo = min(max(b_lo * b_lo / (b_ref_hi * b_ref_hi), 0.0), 1.0)
+    f_hi = min(max(b_hi * b_hi / (b_ref_lo * b_ref_lo), 0.0), 1.0)
+    if f_hi - f_lo < 1e-9:
+        f_hi = min(1.0, f_lo + 1e-9)
+    return (b_ref_lo, b_ref_hi), (f_lo, f_hi)
+
+
+def pipeline_to_turbfrac(pipeline, *, T_bounds, b_NT_bounds):
+    """Rebuild a fitted ``ThermalBroadening`` pipeline in ``(b_ref, f_turb)``.
+
+    The optimizer and the sampler want different coordinates for the SAME model.
+    In ``(T, b_other)`` a physical ``(T, b_NT)`` rectangle is exactly the parameter
+    box — independent bijectors, no enclosure slop — which is what a least-squares
+    fit needs, since it has no priors and would otherwise be free to stop anywhere
+    inside a merely-enclosing box. In ``(b_ref, f_turb)`` that same rectangle is a
+    curved wedge, but the geometry mixes: R-hat 1.04 / ESS 2906 against 1.30 / 500
+    on a dwarf-galaxy test system fit. So: descend in Cartesian, sample in polar.
+
+    The value map is exact (it is the inverse of :func:`turbfrac_to_T` /
+    :func:`turbfrac_to_b_turb`) and the flat parameter ORDER is unchanged — both
+    broadening classes contribute exactly two array leaves in the same slot and
+    bounds are statics, not leaves. Only the parameter names and their ``uses_log``
+    flags differ.
+
+    Returns a bare pipeline rather than a ``FitResult`` on purpose: ``cov_raw`` is
+    ``pinv(JᵀJ)`` in the OLD raw coordinates and would need a push-forward to stay
+    meaningful. Report the least-squares result BEFORE converting, then convert
+    only to seed the sampler.
+
+    The returned ``(b_ref, f_turb)`` box is the enclosure of the rectangle, which is
+    strictly larger; pair it with ``PriorSpec(broadening=BroadeningPrior(...))`` on
+    the same ranges so the sampler still sees the exact edge.
+    """
+    import equinox as eqx
+
+    absorbers = []
+    for i, a in enumerate(pipeline.absorbers):
+        br = a.broadening
+        if isinstance(br, TurbFractionBroadening):
+            absorbers.append(a)
+            continue
+        if not isinstance(br, ThermalBroadening):
+            raise TypeError(
+                f"pipeline_to_turbfrac: absorber {i} uses {type(br).__name__}; only "
+                f"ThermalBroadening (and pass-through TurbFractionBroadening) are "
+                f"supported.")
+        if "b" in a.frozen_params or "T" in a.frozen_params:
+            # freeze keys mean different things in the two parametrizations
+            # ('T' is a no-op under turb_frac, 'b' kills BOTH of its parameters),
+            # so converting a frozen broadening would silently change what is held.
+            raise ValueError(
+                f"pipeline_to_turbfrac: absorber {i} freezes {sorted(a.frozen_params)}; "
+                f"broadening freeze keys are not equivalent across parametrizations. "
+                f"Convert an unfrozen fit, or build the pipeline as turb_frac directly.")
+
+        m = min(a.line_mass_amu)          # same default the turb_frac factory uses
+        T = float(log_bounded(br.T_raw, br.T_lo, br.T_hi))
+        b_NT = float(bounded(br.b_other_raw, br.b_other_lo, br.b_other_hi))
+        b_ref = (THERMAL_B_COEF * THERMAL_B_COEF * T / m + b_NT * b_NT) ** 0.5
+        f_turb = (b_NT * b_NT) / (b_ref * b_ref)
+
+        (b_lo, b_hi), (f_lo, f_hi) = physical_to_turbfrac_box(T_bounds, b_NT_bounds, m)
+        b_ref = min(max(b_ref, b_lo), b_hi)
+        f_turb = min(max(f_turb, f_lo), f_hi)
+        new_br = TurbFractionBroadening(
+            b_ref_raw=bounded_inv(b_ref, b_lo, b_hi),
+            b_ref_lo=b_lo, b_ref_hi=b_hi,
+            f_turb_raw=bounded_inv(f_turb, f_lo, f_hi),
+            ref_mass_amu=float(m), f_turb_lo=f_lo, f_turb_hi=f_hi)
+        absorbers.append(eqx.tree_at(lambda q: q.broadening, a, replace=new_br))
+    return eqx.tree_at(lambda q: q.absorbers, pipeline, replace=tuple(absorbers))
 
 
 class Broadening(eqx.Module):
@@ -137,9 +244,13 @@ class TurbFractionBroadening(Broadening):
     railing anything.
 
     Notes: the implied prior differs from ``ThermalBroadening`` (flat in
-    ``b_ref × f_turb`` is NOT log-uniform ``T`` × uniform ``b_NT``), and there
-    is no direct ``T`` bound — pick ``ThermalBroadening`` when a hard
-    temperature range is scientifically required. ``freeze=("b",)`` freezes the
+    ``b_ref × f_turb`` is NOT log-uniform ``T`` × uniform ``b_NT``). Both a hard
+    ``T`` box and a matching prior density are available WITHOUT giving up this
+    geometry: pass ``bounds={"T": ..., "b_NT": ...}`` to
+    :func:`tahr.build_voigt_absorber` (see :func:`physical_to_turbfrac_box`) and
+    ``PriorSpec(broadening=BroadeningPrior(...))`` for the density, applied with
+    the exact change-of-variables Jacobian. ``ThermalBroadening`` is no longer
+    needed merely to bound ``T``. ``freeze=("b",)`` freezes the
     whole module (both parameters); ``freeze=("T",)`` has no effect here.
     ``ref_mass_amu`` defaults (in the factory) to the lightest ion in the
     absorber, so ``b_ref`` reads as "the b of the widest line" and its bounds
@@ -151,10 +262,16 @@ class TurbFractionBroadening(Broadening):
     b_ref_hi: float = eqx.field(static=True)
     f_turb_raw: jax.Array
     ref_mass_amu: float = eqx.field(static=True)
+    # Defaults keep every existing construction valid. Statics are not pytree
+    # leaves, so adding them does not disturb the flat parameter order that
+    # tahr/_params.py depends on. Narrowed only when the caller states T and
+    # b_NT bounds (see physical_to_turbfrac_box).
+    f_turb_lo: float = eqx.field(static=True, default=0.0)
+    f_turb_hi: float = eqx.field(static=True, default=1.0)
 
     def b_per_line(self, line_mass_amu: jax.Array, line_ion_idx: jax.Array) -> jax.Array:
         b_ref = bounded(self.b_ref_raw, self.b_ref_lo, self.b_ref_hi)
-        f = bounded(self.f_turb_raw, 0.0, 1.0)
+        f = bounded(self.f_turb_raw, self.f_turb_lo, self.f_turb_hi)
         return b_ref * jnp.sqrt(f + (1.0 - f) * self.ref_mass_amu / line_mass_amu)
 
     def param_specs(self, *, prefix, frozen, distinct_ions, select_broadening,
@@ -167,7 +284,8 @@ class TurbFractionBroadening(Broadening):
                 uses_log=False, kind="absorber", logical_kind="b", freeze_key="b",
                 select=lambda p: select_broadening(p).b_ref_raw))
             specs.append(ParamSpec(
-                f"{prefix}_f_turb", float(self.f_turb_raw), 0.0, 1.0,
+                f"{prefix}_f_turb", float(self.f_turb_raw),
+                float(self.f_turb_lo), float(self.f_turb_hi),
                 uses_log=False, kind="absorber", logical_kind="fturb", freeze_key="b",
                 select=lambda p: select_broadening(p).f_turb_raw))
         return specs

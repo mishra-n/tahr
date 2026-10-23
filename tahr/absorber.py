@@ -32,6 +32,7 @@ from .broadening import (
     PerIonTotalBroadening,
     ThermalBroadening,
     TurbFractionBroadening,
+    physical_to_turbfrac_box,
 )
 
 __all__ = ["VoigtAbsorber", "build_voigt_absorber", "build_absorber_components"]
@@ -282,7 +283,6 @@ def _coerce_broadening(
         # turbulent variance fraction. Geometry-friendly twin of "thermal" — see
         # TurbFractionBroadening. Init accepts either {b_ref_initial, f_turb_initial}
         # or the legacy {T_initial, b_other_initial} (converted exactly).
-        b_lo, b_hi = _resolve_bound(bounds, "b_ref", _DEFAULT_B_BOUNDS, u.km / u.s)
         ref_mass = spec.get("ref_mass_amu")
         if ref_mass is None:
             if not line_mass_amu:
@@ -290,6 +290,36 @@ def _coerce_broadening(
                     "'turb_frac' needs 'ref_mass_amu' when line masses are unavailable")
             ref_mass = min(line_mass_amu)
         ref_mass = float(ref_mass)
+        # The box may be stated either in sampling coordinates ("b_ref") or in
+        # physical ones ("T" + "b_NT"). The physical spelling is preferred: it is
+        # meaningful, and it TRACKS ref_mass_amu, which defaults to the lightest
+        # ion and so changes silently when the ion list does — the trap that
+        # turned a b_ref ceiling of 30 km/s from a 7.6e5 K prior into a 5.5e4 K
+        # one when H I was added to a metal-line fit.
+        # "b_NT" is the trigger, not "T": callers routinely pass ONE bounds dict
+        # covering several broadening kinds, in which "T" is meant for
+        # ThermalBroadening and has always been ignored here. "b_NT" is a new key
+        # with no other meaning, so keying off it is unambiguous and keeps every
+        # existing config working untouched.
+        has_bNT = bounds is not None and "b_NT" in bounds
+        if has_bNT and "T" not in bounds:
+            raise ValueError(
+                "'turb_frac' bounds: 'b_NT' was given without 'T'. The (b_ref, "
+                "f_turb) box is derived from all four numbers, so both are required "
+                "(or neither, to bound 'b_ref' directly).")
+        if has_bNT and "b_ref" in bounds:
+            raise ValueError(
+                "'turb_frac' bounds: give either ('T', 'b_NT') or 'b_ref', not both — "
+                "they are two spellings of the same box and there is no sane precedence. "
+                "Drop 'b_ref'; it is derived from the physical bounds.")
+        if has_bNT:
+            T_bounds = _strip_bound(bounds["T"], u.K)
+            bNT_bounds = _strip_bound(bounds["b_NT"], u.km / u.s)
+            (b_lo, b_hi), (f_lo, f_hi) = physical_to_turbfrac_box(
+                T_bounds, bNT_bounds, ref_mass)
+        else:
+            b_lo, b_hi = _resolve_bound(bounds, "b_ref", _DEFAULT_B_BOUNDS, u.km / u.s)
+            f_lo, f_hi = 0.0, 1.0
         if "b_ref_initial" in spec or "f_turb_initial" in spec:
             b_ref_init = float(spec.get("b_ref_initial", 15.0))
             f_init = float(spec.get("f_turb_initial", 0.8))
@@ -301,12 +331,19 @@ def _coerce_broadening(
             f_init = b_other * b_other / (b_other * b_other + b_th2)
         else:
             b_ref_init, f_init = 15.0, 0.8
+        # A derived box can be much narrower than the defaults, and the legacy
+        # {T_initial, b_other_initial} path above computes an init with no
+        # knowledge of it; clip so bounded_inv never sees an out-of-range value.
+        b_ref_init = min(max(b_ref_init, b_lo), b_hi)
+        f_init = min(max(f_init, f_lo), f_hi)
         return TurbFractionBroadening(
             b_ref_raw=bounded_inv(b_ref_init, b_lo, b_hi),
             b_ref_lo=b_lo,
             b_ref_hi=b_hi,
-            f_turb_raw=bounded_inv(f_init, 0.0, 1.0),
+            f_turb_raw=bounded_inv(f_init, f_lo, f_hi),
             ref_mass_amu=ref_mass,
+            f_turb_lo=f_lo,
+            f_turb_hi=f_hi,
         )
 
     if kind == "per_ion_total":
@@ -369,8 +406,17 @@ def build_voigt_absorber(
         Per-parameter bounds. Keys: ``"N_<ion>"``, ``"v"``, ``"b_other"``, ``"T"``,
         ``"T_<group>"``, ``"b_<ion>"``, ``"b_ref"`` (turb_frac). Values are
         ``(lo, hi)`` tuples in the unit from the spec table (cm⁻², km/s, K).
-        Astropy Quantities are accepted and stripped. (``f_turb`` is hard-bounded
-        to (0, 1); restrict it further per-run via ``PriorSpec`` bounds.)
+        Astropy Quantities are accepted and stripped.
+
+        For ``turb_frac`` you may instead give the box physically as ``"T"`` (K)
+        **and** ``"b_NT"`` (km/s) — both or neither, and not alongside
+        ``"b_ref"``. The enclosing ``(b_ref, f_turb)`` box is then derived at the
+        absorber's reference mass, so it tracks ``ref_mass_amu`` instead of
+        silently changing meaning when the ion list does. Note the derived box
+        is a strict enclosure (a rectangle in ``(T, b_NT)`` is not a box in the
+        sampling coordinates); pair it with
+        ``PriorSpec(broadening=BroadeningPrior(...))`` for the exact edge.
+        Otherwise ``f_turb`` stays hard-bounded to (0, 1).
     catalog : LineCatalog, default CATALOG
         Atomic line catalog.
     freeze : sequence of str, optional

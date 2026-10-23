@@ -61,25 +61,39 @@ def save_fit_result(
 
     ``extra`` is merged into the JSON (e.g. ``{"elapsed_seconds": ...}``). Returns the
     JSON dict.
+
+    For a :class:`tahr.JointPipeline` result pass the sequences of spectra and window
+    sets: one ``<prefix>_<label>_model.npz`` is written per dataset, and the JSON
+    gains a ``datasets`` table (pixels per dataset).
     """
+    from .joint import as_dataset_lists, is_joint
+
     os.makedirs(out_dir, exist_ok=True)
     summary = physical_summary(result)
-    pixel_mask = windows.to_pixel_mask(spectrum.wave_aa)
-    model = np.asarray(result.pipeline(jnp.asarray(spectrum.wave_aa)), dtype=np.float64)
-
-    np.savez(
-        os.path.join(out_dir, f"{prefix}_model.npz"),
-        wave=spectrum.wave_aa,
-        flux=spectrum.flux,
-        sigma=spectrum.sigma,
-        model=model,
-        mask=pixel_mask.astype(bool),
-    )
+    if is_joint(result.pipeline):
+        spectra, wins = as_dataset_lists(result.pipeline, spectrum, windows)
+        items = [(f"{prefix}_{lab}_model.npz", result.pipeline.view(k), spectra[k], wins[k])
+                 for k, lab in enumerate(result.pipeline.labels)]
+    else:
+        items = [(f"{prefix}_model.npz", result.pipeline, spectrum, windows)]
+    n_px = {}
+    for fname, pipe_k, spec_k, win_k in items:
+        pixel_mask = win_k.to_pixel_mask(spec_k.wave_aa)
+        model = np.asarray(pipe_k(jnp.asarray(spec_k.wave_aa)), dtype=np.float64)
+        np.savez(
+            os.path.join(out_dir, fname),
+            wave=spec_k.wave_aa,
+            flux=spec_k.flux,
+            sigma=spec_k.sigma,
+            model=model,
+            mask=pixel_mask.astype(bool),
+        )
+        n_px[fname] = int(pixel_mask.sum())
 
     n_params = int(result.cov_raw.shape[0]) if getattr(result.cov_raw, "size", 0) else 0
     out = {
         "n_free_params": n_params,
-        "n_pixels_in_mask": int(pixel_mask.sum()),
+        "n_pixels_in_mask": int(sum(n_px.values())),
         "converged": bool(result.converged),
         "termination_reason": result.termination_reason,
         "n_steps": int(result.n_steps),
@@ -89,6 +103,9 @@ def save_fit_result(
             for k, v in summary.items()
         },
     }
+    if len(items) > 1:
+        out["datasets"] = {lab: {"n_pixels_in_mask": n_px[f"{prefix}_{lab}_model.npz"]}
+                           for lab in result.pipeline.labels}
     if extra:
         out.update(_jsonable(dict(extra)))
     with open(os.path.join(out_dir, f"{prefix}.json"), "w") as fh:

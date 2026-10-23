@@ -8,6 +8,7 @@ exposes the JAX log-posterior the sampler walks.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Any, Callable
 
@@ -55,18 +56,65 @@ class SamplingProblem:
     y_to_x_full: Callable
     init_pipeline: AbsorptionPipeline
     extras: dict[str, Any]
+    # DerivedBroadeningPrior terms, if PriorSpec.broadening was given. Empty for
+    # every pre-existing configuration.
+    derived_broadening: tuple = ()
+    # Exposed so the prior can be sampled WITHOUT the likelihood (the test that
+    # actually validates the change-of-variables Jacobian) and so nested.py can
+    # refuse what it cannot represent.
+    log_jacobian_from_y: Callable | None = None
+    log_prior_from_x: Callable | None = None
+
+
+def _clip_inward(v, lo, hi, use_log, frac=1e-3):
+    """Clip into (lo, hi) leaving a small margin, so the point is strictly inside.
+
+    Exactly on the edge is legal for the prior (the support check is inclusive)
+    but leaves no room for the walker jitter that follows.
+    """
+    if use_log:
+        llo, lhi = math.log(lo), math.log(hi)
+        pad = frac * (lhi - llo)
+        return math.exp(min(max(math.log(max(v, 1e-300)), llo + pad), lhi - pad))
+    pad = frac * (hi - lo)
+    return min(max(v, lo + pad), hi - pad)
+
+
+def _project_into_support(b_ref, f_turb, term):
+    """Move (b_ref, f_turb) into a DerivedBroadeningPrior's (T, b_NT) rectangle.
+
+    Via the exact inverse map, so a point already inside is returned unchanged
+    (to round-off) and a point outside lands just inside the nearest edge.
+    """
+    c2 = term.thermal_b_coef * term.thermal_b_coef
+    T = (1.0 - f_turb) * b_ref * b_ref * term.ref_mass_amu / c2
+    b_NT = b_ref * math.sqrt(max(f_turb, 0.0))
+    T = _clip_inward(T, term.T_lo, term.T_hi, term.T_log)
+    b_NT = _clip_inward(b_NT, term.bNT_lo, term.bNT_hi, term.bNT_log)
+    b2 = c2 * T / term.ref_mass_amu + b_NT * b_NT
+    return math.sqrt(b2), b_NT * b_NT / b2
 
 
 def build_problem(pipeline, spectrum, windows, *, priors=None, ordering=None,
                   sample_continuum_loc=True, filter_fn=None,
                   marginalize_continuum=False, continuum_prior=None) -> SamplingProblem:
-    if marginalize_continuum and pipeline.continuum is None:
+    """Log-posterior + transforms for ``pipeline`` on ``spectrum`` over ``windows``.
+
+    For a :class:`tahr.JointPipeline` pass sequences of spectra and window sets (one
+    per dataset); the log-likelihood is the sum over datasets, each evaluated on
+    ``pipeline.view(k)``. Everything downstream consumes the returned
+    :class:`SamplingProblem` and is unaffected."""
+    from ..joint import as_dataset_lists, has_continuum, is_joint
+    joint = is_joint(pipeline)
+    if joint:
+        spectra, windows_list = as_dataset_lists(pipeline, spectrum, windows)
+    if marginalize_continuum and not has_continuum(pipeline):
         raise ValueError("marginalize_continuum=True requires a pipeline with a continuum")
     registry = build_registry(pipeline, sample_continuum_loc=sample_continuum_loc,
                               exclude_continuum_coef=marginalize_continuum)
     if registry.n_sampled == 0:
         raise ValueError("build_problem: no free parameters to sample.")
-    resolved = (priors or PriorSpec()).resolve(registry)
+    resolved = (priors or PriorSpec()).resolve(registry, pipeline)
 
     # pipeline (hard) bounds drive axis<->raw; resolved bounds define the sampling box
     pipe_lo = registry.lo_phys
@@ -122,31 +170,6 @@ def build_problem(pipeline, spectrum, windows, *, priors=None, ordering=None,
         raise RuntimeError(
             f"flat/registry mismatch: flat={init_full.size}, entries={len(registry.entries)}")
 
-    use_chunked = isinstance(pipeline.lsf, InstrumentLSF)
-    wave_jax = jnp.asarray(np.asarray(spectrum.wave_aa, np.float64))
-    flux_jax = jnp.asarray(np.asarray(spectrum.flux, np.float64))
-    sigma_np = np.asarray(spectrum.sigma, np.float64)
-    sigma_clean = np.where(np.isfinite(sigma_np) & (sigma_np > 0), sigma_np, 1.0)
-    sigma_jax = jnp.asarray(sigma_clean)
-    mask_np = np.asarray(windows.to_pixel_mask(spectrum.wave_aa), dtype=bool)
-    mask_jax = jnp.asarray(mask_np)
-
-    # Windowed likelihood: with no LSF convolution (IdentityLSF) the model is per-pixel,
-    # so the likelihood only needs the in-window pixels — evaluate the (expensive) Voigt
-    # there instead of over the whole spectrum (off-window pixels contribute 0 to the
-    # masked sum anyway, so the value is identical). InstrumentLSF already restricts work
-    # to its chunks via `_call_chunked`, so this only helps the no-LSF path; it's a no-op
-    # when the mask covers all (or no) pixels.
-    window_eval = bool(
-        isinstance(pipeline.lsf, IdentityLSF) and mask_np.any() and not mask_np.all()
-    )
-    if window_eval:
-        _sel = np.flatnonzero(mask_np)
-        wave_eval = jnp.asarray(spectrum.wave_aa[_sel].astype(np.float64))
-        flux_eval = jnp.asarray(spectrum.flux[_sel].astype(np.float64))
-        sigma_eval = jnp.asarray(sigma_clean[_sel])
-    _HALF_LN_2PI = 0.5 * float(np.log(2 * np.pi))
-
     pipe_lo_j, pipe_hi_j = jnp.asarray(pipe_lo), jnp.asarray(pipe_hi)
     axis_log_j = jnp.asarray(axis_log)
     prior_log_j = jnp.asarray(prior_log)
@@ -186,87 +209,104 @@ def build_problem(pipeline, spectrum, windows, *, priors=None, ordering=None,
         raws_full = init_full_j.at[sampled_idx_j].set(sampled_raws)
         return eqx.combine(_unflatten_trainable(raws_full, trainable_template), static)
 
-    marginal_extras = None
-    if not marginalize_continuum:
+    if not joint:
+        dl = _dataset_likelihood(spectrum, windows, pipeline.lsf, pipeline.continuum,
+                                 marginalize_continuum=marginalize_continuum,
+                                 continuum_prior=continuum_prior)
+
         def forward_from_x(x_sampled):
-            # Public forward model over the FULL spectrum grid (for plotting/diagnostics).
-            m = _build_model(x_sampled)
-            return m._call_chunked(wave_jax) if use_chunked else m(wave_jax)
+            # Public forward model over the FULL spectrum grid (for plotting/diagnostics;
+            # in marginal mode with the conditional-MEAN continuum plugged in).
+            return dl["forward"](_build_model(x_sampled))
 
         @jax.jit
         def log_likelihood_from_x(x_sampled):
-            m = _build_model(x_sampled)
-            if window_eval:
-                model = m(wave_eval)  # Voigt evaluated only at in-window pixels
-                ll = -0.5 * ((model - flux_eval) / sigma_eval) ** 2 - jnp.log(sigma_eval) - _HALF_LN_2PI
-                return jnp.sum(ll)
-            model = m._call_chunked(wave_jax) if use_chunked else m(wave_jax)
-            ll = -0.5 * ((model - flux_jax) / sigma_jax) ** 2 - jnp.log(sigma_jax) - _HALF_LN_2PI
-            return jnp.sum(jnp.where(mask_jax, ll, 0.0))
+            return dl["loglike"](_build_model(x_sampled))
+
+        marginal_extras = None
+        if marginalize_continuum:
+            from ..linear_marginal import draw_conditional_c
+
+            @jax.jit
+            def conditional_c_from_x(x_sampled):
+                """(ĉ, chol_L) of the exact conditional posterior c | data, θ."""
+                return dl["cond_c"](_build_model(x_sampled))
+
+            def draw_c_from_x(x_sampled, z_normal):
+                chat, L = conditional_c_from_x(x_sampled)
+                return draw_conditional_c(chat, L, z_normal)
+
+            marginal_extras = {
+                "coef_names": dl["coef_names"],
+                "mu": dl["mu"],
+                "sigma_c": dl["sigma_c"],
+                "conditional_c_from_x": conditional_c_from_x,
+                "draw_c_from_x": draw_c_from_x,
+                # (m0_S, M_S) on the masked pixels: model(θ, c)_S = m0_S + M_S @ c.
+                # Used by tests (joint-vs-marginal agreement) and backend parity.
+                "masked_parts_from_x": jax.jit(
+                    lambda x_sampled: dl["masked_parts"](_build_model(x_sampled))),
+            }
     else:
-        # --- exact continuum-coefficient marginalization (see tahr.linear_marginal) ---
-        from ..linear_marginal import (
-            ContinuumPrior, continuum_prior_arrays, draw_conditional_c,
-            marginal_loglike, model_affine_parts,
-        )
+        # tahr.JointPipeline: one likelihood per dataset on its view, SUMMED. The
+        # marginal is block-diagonal across datasets (each continuum touches only its
+        # own pixels), so per-dataset marginalization is exact.
+        piece_offs = pipeline.piece_offsets()
+        dls = [
+            _dataset_likelihood(
+                spectra[k], windows_list[k], pipeline.lsfs[k], pipeline.continua[k],
+                marginalize_continuum=bool(marginalize_continuum
+                                           and pipeline.continua[k] is not None),
+                continuum_prior=continuum_prior, piece_offset=piece_offs[k])
+            for k in range(pipeline.n_datasets)]
 
-        mu_np, sigma_c_np, coef_names = continuum_prior_arrays(
-            pipeline.continuum, continuum_prior or ContinuumPrior())
-        mu_j, sigma_c_j = jnp.asarray(mu_np), jnp.asarray(sigma_c_np)
-        sel_np = np.flatnonzero(mask_np)
-        sel_j = jnp.asarray(sel_np)
-        flux_S = jnp.asarray(np.asarray(spectrum.flux, np.float64)[sel_np])
-        inv_var_S = jnp.asarray(1.0 / sigma_clean[sel_np] ** 2)
-        n_wave = int(len(spectrum.wave_aa))
-        chunk_idx_j = jnp.asarray(pipeline.lsf.chunk_indices_flat) if use_chunked else None
-        # LSF affine constant: LSF(0) — θ-independent (pad-fill contribution only).
-        lsf_base = jnp.asarray(pipeline.lsf(jnp.zeros(n_wave, dtype=jnp.float64)))
-
-        def _marginal_parts_full(m):
-            return model_affine_parts(m, wave_jax, chunk_idx=chunk_idx_j,
-                                      lsf_base=lsf_base)
-
-        def _masked_parts(x_sampled):
+        def forward_from_x(x_sampled):
+            """Per-dataset full-grid models (a list, in dataset order)."""
             m = _build_model(x_sampled)
-            m0_full, M_rows = _marginal_parts_full(m)
-            return m0_full[sel_j], M_rows[:, sel_j].T    # (m,), (m, n_c)
+            return [dl["forward"](m.view(k)) for k, dl in enumerate(dls)]
 
         @jax.jit
         def log_likelihood_from_x(x_sampled):
-            m0_S, M_S = _masked_parts(x_sampled)
-            ll, _, _ = marginal_loglike(flux_S - m0_S, M_S, inv_var_S, mu_j, sigma_c_j)
-            return ll
-
-        @jax.jit
-        def conditional_c_from_x(x_sampled):
-            """(ĉ, chol_L) of the exact conditional posterior c | data, θ."""
-            m0_S, M_S = _masked_parts(x_sampled)
-            _, chat, L = marginal_loglike(flux_S - m0_S, M_S, inv_var_S, mu_j, sigma_c_j)
-            return chat, L
-
-        def draw_c_from_x(x_sampled, z_normal):
-            chat, L = conditional_c_from_x(x_sampled)
-            return draw_conditional_c(chat, L, z_normal)
-
-        def forward_from_x(x_sampled):
-            # Full-grid model with the conditional-MEAN continuum coefficients
-            # plugged in (the natural point model for plotting in marginal mode).
             m = _build_model(x_sampled)
-            m0_full, M_rows = _marginal_parts_full(m)
-            _, chat, _ = marginal_loglike(
-                flux_S - m0_full[sel_j], M_rows[:, sel_j].T, inv_var_S, mu_j, sigma_c_j)
-            return m0_full + M_rows.T @ chat
+            total = 0.0
+            for k, dl in enumerate(dls):
+                total = total + dl["loglike"](m.view(k))
+            return total
 
-        marginal_extras = {
-            "coef_names": coef_names,
-            "mu": mu_np,
-            "sigma_c": sigma_c_np,
-            "conditional_c_from_x": conditional_c_from_x,
-            "draw_c_from_x": draw_c_from_x,
-            # (m0_S, M_S) on the masked pixels: model(θ, c)_S = m0_S + M_S @ c.
-            # Used by tests (joint-vs-marginal agreement) and backend parity.
-            "masked_parts_from_x": jax.jit(_masked_parts),
-        }
+        marginal_extras = None
+        marg_k = [k for k, dl in enumerate(dls) if dl["marginal"]]
+        if marginalize_continuum and marg_k:
+            from ..linear_marginal import draw_conditional_c
+
+            @jax.jit
+            def conditional_c_from_x(x_sampled):
+                """Concatenated ĉ and the BLOCK-DIAGONAL Cholesky factor (exact: the
+                datasets' continua are independent given θ)."""
+                m = _build_model(x_sampled)
+                hats, Ls = [], []
+                for k in marg_k:
+                    chat_k, L_k = dls[k]["cond_c"](m.view(k))
+                    hats.append(chat_k)
+                    Ls.append(L_k)
+                return jnp.concatenate(hats), jax.scipy.linalg.block_diag(*Ls)
+
+            def draw_c_from_x(x_sampled, z_normal):
+                chat, L = conditional_c_from_x(x_sampled)
+                return draw_conditional_c(chat, L, z_normal)
+
+            marginal_extras = {
+                "coef_names": tuple(nm for k in marg_k for nm in dls[k]["coef_names"]),
+                "mu": np.concatenate([dls[k]["mu"] for k in marg_k]),
+                "sigma_c": np.concatenate([dls[k]["sigma_c"] for k in marg_k]),
+                "conditional_c_from_x": conditional_c_from_x,
+                "draw_c_from_x": draw_c_from_x,
+                # per dataset (None where that dataset has no marginalized continuum);
+                # what the NumPy twin freezes dataset by dataset
+                "per_dataset": [
+                    ({"mu": dl["mu"], "sigma_c": dl["sigma_c"],
+                      "coef_names": dl["coef_names"]} if dl["marginal"] else None)
+                    for dl in dls],
+            }
 
     def y_to_x_full(y):
         x = y_to_x(y, lo_axis_j, hi_axis_j)
@@ -286,10 +326,33 @@ def build_problem(pipeline, spectrum, windows, *, priors=None, ordering=None,
         log_on_lin = jnp.where((~axis_log_j) & prior_log_j, -jnp.log(jnp.abs(x) + 1e-300), 0.0)
         return jnp.sum(lin_on_log + log_on_lin)
 
+    # Priors stated on the derived (T, b_NT); see fastlike/broadening_prior.py.
+    # Nothing to subtract from the baseline: b_ref and f_turb are flat on a linear
+    # axis (prior_log is forced False for them in priors.resolve), so their
+    # baseline contribution to _prior_correction is identically zero and this
+    # term simply IS their prior.
+    _derived = resolved.derived_broadening
+    if _derived:
+        from ..fastlike.broadening_prior import derived_log_prior as _dlp
+
+        def _derived_prior(x):
+            return _dlp(_derived, x, jnp)
+    else:
+        def _derived_prior(x):
+            return 0.0
+
+    def _log_prior_from_x(x):
+        return _prior_correction(x) + _derived_prior(x)
+
     @jax.jit
     def log_posterior_from_y(y):
         x = y_to_x_full(y)
-        return log_likelihood_from_x(x) + _logjac_full(y) + _prior_correction(x)
+        dp = _derived_prior(x)
+        base = log_likelihood_from_x(x) + _logjac_full(y) + _prior_correction(x)
+        # -inf must WIN over whatever the likelihood returns. The numpy twin
+        # short-circuits the Voigt in the dead region, so a NaN from the model
+        # there (nan + -inf = nan) would silently break backend parity.
+        return jnp.where(jnp.isfinite(dp), base + dp, -jnp.inf)
 
     # --- init from the pipeline (axis space), feasible w.r.t. ordering ---
     x_init = raw_to_axis(init_full[sampled_idx], pipe_lo, pipe_hi, axis_log)
@@ -302,6 +365,13 @@ def build_problem(pipeline, spectrum, windows, *, priors=None, ordering=None,
     for g in ordered_groups:
         idx = list(g.indices)
         x_init[idx] = np.sort(x_init[idx])     # ascending -> feasible for the ordered transform
+    # A derived (T, b_NT) prior is exactly zero outside its rectangle, and the
+    # sampling box is a strict ENCLOSURE of that rectangle -- so a least-squares
+    # optimum can sit legally in the box yet at -inf prior. Project it back in,
+    # or every walker seeded from it starts dead (sampler.py asserts on this).
+    for _t in resolved.derived_broadening:
+        x_init[[_t.i_b_ref, _t.i_f_turb]] = _project_into_support(
+            x_init[_t.i_b_ref], x_init[_t.i_f_turb], _t)
     y_init = np.array(x_to_y(jnp.asarray(x_init), lo_axis_j, hi_axis_j), float)
     for g in ordered_groups:
         idx = list(g.indices)
@@ -317,4 +387,119 @@ def build_problem(pipeline, spectrum, windows, *, priors=None, ordering=None,
         init_pipeline=pipeline,
         extras={"pipe_lo": pipe_lo, "pipe_hi": pipe_hi, "sampled_idx": sampled_idx,
                 "marginal": marginal_extras},
+        derived_broadening=resolved.derived_broadening,
+        log_jacobian_from_y=_logjac_full, log_prior_from_x=_log_prior_from_x,
     )
+
+
+def likelihood_pixel_mask(spectrum, windows) -> np.ndarray:
+    """Pixels that enter the MCMC log-likelihood: inside a fit window AND with a finite
+    sigma > 0.
+
+    A pixel with a non-finite or non-positive sigma is excluded outright, exactly as
+    :func:`tahr.least_squares_fit` gives it weight 0. (Until 2026-10-09 such pixels
+    stayed in the likelihood with sigma = 1.0, which pulled the model toward whatever
+    flux the loader left there.) Shared by the JAX likelihood and the fastlike twin
+    (:func:`tahr.mcmc.backends.freeze_model_spec`) so the two cannot drift apart."""
+    sigma = np.asarray(spectrum.sigma, np.float64)
+    good = np.isfinite(sigma) & (sigma > 0)
+    return np.asarray(windows.to_pixel_mask(spectrum.wave_aa), dtype=bool) & good
+
+
+def _dataset_likelihood(spectrum, windows, lsf, continuum, *, marginalize_continuum,
+                        continuum_prior, piece_offset=0) -> dict:
+    """Log-likelihood closures for ONE dataset, as functions of a built pipeline ``m``
+    (an :class:`AbsorptionPipeline`, or a :class:`tahr.JointPipeline` view).
+
+    Returns ``{"loglike", "forward", "marginal"}`` plus, in marginal mode,
+    ``"cond_c"``, ``"masked_parts"``, ``"mu"``, ``"sigma_c"``, ``"coef_names"``.
+    The closures are not jitted: the caller jits the composition over x."""
+    use_chunked = isinstance(lsf, InstrumentLSF)
+    wave_jax = jnp.asarray(np.asarray(spectrum.wave_aa, np.float64))
+    sigma_np = np.asarray(spectrum.sigma, np.float64)
+    # Bad-sigma pixels are dropped by the mask; the placeholders (sigma 1.0, flux 0.0
+    # outside the mask) only keep the discarded entries of the full-grid branch finite,
+    # so a NaN there cannot leak into a gradient through jnp.where.
+    sigma_clean = np.where(np.isfinite(sigma_np) & (sigma_np > 0), sigma_np, 1.0)
+    sigma_jax = jnp.asarray(sigma_clean)
+    mask_np = likelihood_pixel_mask(spectrum, windows)
+    mask_jax = jnp.asarray(mask_np)
+    flux_jax = jnp.asarray(np.where(mask_np, np.asarray(spectrum.flux, np.float64), 0.0))
+
+    # Windowed likelihood: with no LSF convolution (IdentityLSF) the model is per-pixel,
+    # so the likelihood only needs the in-window pixels — evaluate the (expensive) Voigt
+    # there instead of over the whole spectrum (off-window pixels contribute 0 to the
+    # masked sum anyway, so the value is identical). InstrumentLSF already restricts work
+    # to its chunks via `_call_chunked`, so this only helps the no-LSF path; it's a no-op
+    # when the mask covers all (or no) pixels.
+    window_eval = bool(
+        isinstance(lsf, IdentityLSF) and mask_np.any() and not mask_np.all()
+    )
+    if window_eval:
+        _sel = np.flatnonzero(mask_np)
+        wave_eval = jnp.asarray(spectrum.wave_aa[_sel].astype(np.float64))
+        flux_eval = jnp.asarray(spectrum.flux[_sel].astype(np.float64))
+        sigma_eval = jnp.asarray(sigma_clean[_sel])
+    _HALF_LN_2PI = 0.5 * float(np.log(2 * np.pi))
+
+    if not marginalize_continuum:
+        def forward(m):
+            return m._call_chunked(wave_jax) if use_chunked else m(wave_jax)
+
+        def loglike(m):
+            if window_eval:
+                model = m(wave_eval)  # Voigt evaluated only at in-window pixels
+                ll = -0.5 * ((model - flux_eval) / sigma_eval) ** 2 - jnp.log(sigma_eval) - _HALF_LN_2PI
+                return jnp.sum(ll)
+            model = m._call_chunked(wave_jax) if use_chunked else m(wave_jax)
+            ll = -0.5 * ((model - flux_jax) / sigma_jax) ** 2 - jnp.log(sigma_jax) - _HALF_LN_2PI
+            return jnp.sum(jnp.where(mask_jax, ll, 0.0))
+
+        return {"loglike": loglike, "forward": forward, "marginal": False}
+
+    # --- exact continuum-coefficient marginalization (see tahr.linear_marginal) ---
+    from ..linear_marginal import (
+        ContinuumPrior, continuum_prior_arrays, marginal_loglike, model_affine_parts,
+    )
+
+    mu_np, sigma_c_np, coef_names = continuum_prior_arrays(
+        continuum, continuum_prior or ContinuumPrior(), piece_offset=piece_offset)
+    mu_j, sigma_c_j = jnp.asarray(mu_np), jnp.asarray(sigma_c_np)
+    sel_np = np.flatnonzero(mask_np)
+    sel_j = jnp.asarray(sel_np)
+    flux_S = jnp.asarray(np.asarray(spectrum.flux, np.float64)[sel_np])
+    inv_var_S = jnp.asarray(1.0 / sigma_clean[sel_np] ** 2)
+    n_wave = int(len(spectrum.wave_aa))
+    chunk_idx_j = jnp.asarray(lsf.chunk_indices_flat) if use_chunked else None
+    # LSF affine constant: LSF(0) — θ-independent (pad-fill contribution only).
+    lsf_base = jnp.asarray(lsf(jnp.zeros(n_wave, dtype=jnp.float64)))
+
+    def _marginal_parts_full(m):
+        return model_affine_parts(m, wave_jax, chunk_idx=chunk_idx_j,
+                                  lsf_base=lsf_base)
+
+    def masked_parts(m):
+        m0_full, M_rows = _marginal_parts_full(m)
+        return m0_full[sel_j], M_rows[:, sel_j].T    # (m,), (m, n_c)
+
+    def loglike(m):
+        m0_S, M_S = masked_parts(m)
+        ll, _, _ = marginal_loglike(flux_S - m0_S, M_S, inv_var_S, mu_j, sigma_c_j)
+        return ll
+
+    def cond_c(m):
+        m0_S, M_S = masked_parts(m)
+        _, chat, L = marginal_loglike(flux_S - m0_S, M_S, inv_var_S, mu_j, sigma_c_j)
+        return chat, L
+
+    def forward(m):
+        # Full-grid model with the conditional-MEAN continuum coefficients
+        # plugged in (the natural point model for plotting in marginal mode).
+        m0_full, M_rows = _marginal_parts_full(m)
+        _, chat, _ = marginal_loglike(
+            flux_S - m0_full[sel_j], M_rows[:, sel_j].T, inv_var_S, mu_j, sigma_c_j)
+        return m0_full + M_rows.T @ chat
+
+    return {"loglike": loglike, "forward": forward, "marginal": True,
+            "cond_c": cond_c, "masked_parts": masked_parts,
+            "mu": mu_np, "sigma_c": sigma_c_np, "coef_names": coef_names}

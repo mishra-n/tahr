@@ -41,6 +41,9 @@ class MCMCResult:
     # (analytically integrated-out) continuum coefficients, over a thinned subset
     # of the chain. dict name -> (n_draws,); None when not marginalizing.
     continuum_samples: dict[str, np.ndarray] | None = None
+    # final ensemble state in y-space (n_walkers, n_params): pass it back as mcmc_fit's
+    # ``init_y`` (with ``init_y_names=free_param_names``) to continue the chain
+    final_y: np.ndarray | None = None
 
 
 def physical_samples_summary(result: MCMCResult, *, q=(0.16, 0.5, 0.84)) -> dict[str, dict]:

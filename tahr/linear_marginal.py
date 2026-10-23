@@ -48,6 +48,7 @@ import numpy as np
 
 from .bijectors import monotone_increasing
 from .continuum import ContinuumMosaic, _cubic_spline_eval
+from .waveoffset import apply_wave_offsets
 
 __all__ = [
     "ContinuumPrior",
@@ -70,35 +71,50 @@ class ContinuumPrior:
     pieces, 1.0 for unity-normalized pieces. ``sigma_frac`` sets
     ``sigma_k = sigma_frac · |mean_k|`` (default 0.1: the old ±15% sigmoid box
     sits at 1.5σ); ``sigma_abs`` overrides with an absolute value.
+
+    ``sigma_rel_box`` overrides both with ``sigma_k = sigma_rel_box · (hi−lo)/2``
+    of that piece's own ``coef_bounds``. Use it when the mosaic carries per-line
+    boxes of different widths: ``sigma_frac`` is keyed to the box CENTRE, which is
+    1.0 for every unity-normalized piece however wide the box, so one global
+    ``sigma_frac`` would hand a deliberately-wide piece and a deliberately-tight
+    one the same prior and undo the point of setting them apart.
     """
 
     mean: float | None = None
     sigma_frac: float = 0.1
     sigma_abs: float | None = None
+    sigma_rel_box: float | None = None
 
 
 def continuum_prior_arrays(
-    mosaic: ContinuumMosaic, prior: ContinuumPrior | None = None
+    mosaic: ContinuumMosaic, prior: ContinuumPrior | None = None, *, piece_offset: int = 0
 ) -> tuple[np.ndarray, np.ndarray, tuple[str, ...]]:
     """Resolve the prior to per-coefficient ``(mu, sigma, names)`` arrays.
 
     Names follow the registry convention ``continuum_{pi}_coef{k}`` in flat
     (piece, knot) order — the same order :func:`continuum_affine_parts` stacks
-    basis columns in.
+    basis columns in. ``piece_offset`` shifts ``pi`` to the global piece number of
+    a :class:`tahr.JointPipeline` dataset.
     """
     prior = prior or ContinuumPrior()
     mu, sigma, names = [], [], []
     for pi, piece in enumerate(mosaic.pieces):
-        center = 0.5 * (float(piece.coef_bounds[0]) + float(piece.coef_bounds[1]))
+        lo_b, hi_b = float(piece.coef_bounds[0]), float(piece.coef_bounds[1])
+        center = 0.5 * (lo_b + hi_b)
+        half_width = 0.5 * (hi_b - lo_b)
         for k in range(len(piece.knot_coef_raw)):
             m_k = center if prior.mean is None else float(prior.mean)
-            s_k = (float(prior.sigma_abs) if prior.sigma_abs is not None
-                   else float(prior.sigma_frac) * abs(m_k))
+            if prior.sigma_rel_box is not None:
+                s_k = float(prior.sigma_rel_box) * half_width
+            elif prior.sigma_abs is not None:
+                s_k = float(prior.sigma_abs)
+            else:
+                s_k = float(prior.sigma_frac) * abs(m_k)
             if not s_k > 0:
                 raise ValueError(f"continuum prior sigma must be positive, got {s_k}")
             mu.append(m_k)
             sigma.append(s_k)
-            names.append(f"continuum_{pi}_coef{k}")
+            names.append(f"continuum_{piece_offset + pi}_coef{k}")
     return np.asarray(mu, float), np.asarray(sigma, float), tuple(names)
 
 
@@ -151,9 +167,14 @@ def model_affine_parts(model, wavelengths_aa, *, chunk_idx=None, lsf_base=None):
     if lsf_base is None:
         lsf_base = model.lsf(jnp.zeros(n_wave, dtype=dtype))
     wave_pts = wavelengths_aa[chunk_idx] if chunk_idx is not None else wavelengths_aa
-    tau = jnp.zeros_like(wave_pts)
+    # Wavecal offsets shift tau only; the continuum basis stays on observed lambda.
+    # This mirrors AbsorptionPipeline.__call__ — omitting it would make fitted
+    # offsets silently inert on the VarPro/marginalized path, which is the one the
+    # production LM actually uses.
+    wave_tau = apply_wave_offsets(wave_pts, getattr(model, "wave_offsets", ()))
+    tau = jnp.zeros_like(wave_tau)
     for a in model.absorbers:
-        tau = tau + a.tau(wave_pts)
+        tau = tau + a.tau(wave_tau)
     e = jnp.exp(-tau)
     c0, B = continuum_affine_parts(model.continuum, wave_pts)
     if chunk_idx is not None:

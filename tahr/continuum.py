@@ -335,12 +335,16 @@ class ContinuumMosaic(eqx.Module):
             accum = accum + jnp.where(in_window, vals, 0.0)
         return baseline + accum
 
-    def param_specs(self, *, select_mosaic):
-        """Concatenate each piece's param specs in piece order. See :mod:`tahr._params`."""
+    def param_specs(self, *, select_mosaic, piece_offset: int = 0):
+        """Concatenate each piece's param specs in piece order. See :mod:`tahr._params`.
+
+        ``piece_offset`` numbers the pieces globally (``continuum_{piece_offset+pi}``)
+        when several mosaics share one parameter vector (:class:`tahr.JointPipeline`);
+        0 reproduces the single-dataset names exactly."""
         specs = []
         for pi, piece in enumerate(self.pieces):
             specs += piece.param_specs(
-                prefix=f"continuum_{pi}",
+                prefix=f"continuum_{piece_offset + pi}",
                 select_piece=lambda p, j=pi: select_mosaic(p).pieces[j])
         return specs
 
@@ -415,13 +419,18 @@ def piece_from_spectrum(
         pixels are absorbed. ``"local_median"`` uses the in-window median and
         ``"local_mean"`` the in-window mean (both work for lightly-absorbed spectra
         but bias low when a knot sits near a strong line). ``"unity"`` initializes all
-        knots to 1.0. For raw (un-normalized) flux, the local-* options seed the knots
-        at the actual flux level — see :func:`mosaic_from_windows` with ``scale="local"``.
+        knots to 1.0, ``"constant"`` all knots to ``init_fallback``. For raw
+        (un-normalized) flux, the local-* options seed the knots at the actual flux
+        level — see :func:`mosaic_from_windows` with ``scale="local"``. At low S/N
+        per pixel the percentile and the median are set by the noise, not the
+        continuum (see ``level`` there), and ``"constant"`` at a mean level is the
+        unbiased seed.
     init_window_kms : float
         Half-width of the local-init window in velocity.
     init_fallback : float
-        Value used when no spectrum pixels fall inside the local window. Default
-        slightly below 1 so the fit has signal to grab.
+        Value used when no spectrum pixels fall inside the local window, and the
+        seed of every knot for ``init="constant"``. Default slightly below 1 so the
+        fit has signal to grab.
     init_upper_percentile : float
         For ``init="local_upper"``: percentile of in-window flux used as the knot
         init. 90 is a good default — robust to absorption covering up to ~half the
@@ -450,6 +459,11 @@ def piece_from_spectrum(
     # Knot value init.
     if init == "unity":
         coef_init = np.ones(n_total, dtype=np.float64)
+    elif init == "constant":
+        # box-relative margin: an absolute 1e-6 exceeds a raw flux-density box (~1e-15)
+        eps = 1e-6 * (coef_bounds[1] - coef_bounds[0])
+        val = max(coef_bounds[0] + eps, min(coef_bounds[1] - eps, float(init_fallback)))
+        coef_init = np.full(n_total, val, dtype=np.float64)
     elif init in ("local_upper", "local_median", "local_mean"):
         coef_init = np.full(n_total, init_fallback, dtype=np.float64)
         for i, lam in enumerate(lam_nominal):
@@ -485,14 +499,102 @@ def piece_from_spectrum(
     )
 
 
+def _per_line(value, tempname: str, what: str):
+    """Resolve a scalar-or-mapping per-line setting for one line.
+
+    A mapping may name a ``"default"``; without one, a line it does not cover is an
+    error rather than a silent fallback, because the failure mode otherwise is a
+    continuum piece that quietly carries the library default instead of the one the
+    caller thought they set.
+    """
+    if not isinstance(value, Mapping):
+        return value
+    if tempname in value:
+        return value[tempname]
+    if "default" in value:
+        return value["default"]
+    raise KeyError(
+        f"{what} mapping covers {sorted(k for k in value)} but not {tempname!r}; "
+        f'add it, or add a "default" key')
+
+
+def _widest(boxes):
+    """The union of several (lo, hi) coefficient boxes."""
+    los, his = zip(*((float(lo), float(hi)) for lo, hi in boxes))
+    return (min(los), max(his))
+
+
+def _level_pixels(spectrum, windows, core_kms, catalog) -> np.ndarray:
+    """Pixels the out-of-core mean level may use: usable (finite flux, finite σ > 0 —
+    the pixels the fit weights — and ``spectrum.mask``), outside every window's line
+    core, and outside the gaps between a window's velocity ranges (contamination
+    masks)."""
+    wave = spectrum.wave_aa
+    ok = np.isfinite(spectrum.flux) & np.isfinite(spectrum.sigma) & (spectrum.sigma > 0)
+    if spectrum.mask is not None:
+        ok &= spectrum.mask
+    for w in windows.windows:
+        lam_obs = float(catalog.lookup(w.tempname).lam0_aa) * (1.0 + w.z)
+
+        def _band(v_lo, v_hi):
+            return ((wave >= lam_obs * (1.0 + v_lo / C_KMS))
+                    & (wave <= lam_obs * (1.0 + v_hi / C_KMS)))
+
+        core = _per_line(core_kms, w.tempname, "level_core_kms")
+        c_lo, c_hi = ((-float(core), float(core)) if np.ndim(core) == 0
+                      else (float(core[0]), float(core[1])))
+        ok &= ~_band(c_lo, c_hi)
+        in_ranges = np.zeros_like(ok)
+        for v_lo, v_hi in w.velocity_ranges_kms:
+            in_ranges |= _band(v_lo, v_hi)
+        envelope = _band(min(r[0] for r in w.velocity_ranges_kms),
+                         max(r[1] for r in w.velocity_ranges_kms))
+        ok &= ~(envelope & ~in_ranges)
+    return ok
+
+
+def _piece_level(spectrum, in_domain, level_pixels, level, auto_snr, lo_aa, hi_aa):
+    """``(f_ref, used)`` for one ``scale="local"`` piece; ``used`` is ``"p90"`` or
+    ``"mean"`` (see ``level`` in :func:`mosaic_from_windows`)."""
+    flux = spectrum.flux
+    p90 = float(np.percentile(flux[in_domain], 90.0)) if np.any(in_domain) else 1.0
+    if level == "p90":
+        return p90, "p90"
+    use = in_domain & level_pixels
+    where = f"continuum piece {lo_aa:.2f}-{hi_aa:.2f} Å"
+    if not np.any(use):
+        if level == "mean":
+            raise ValueError(
+                f"{where}: no usable pixel outside the line cores for level='mean'; "
+                f"narrow level_core_kms or widen the domain")
+        warnings.warn(f"{where}: no usable pixel outside the line cores; "
+                      f"level='auto' falls back to the 90th percentile", stacklevel=3)
+        return p90, "p90"
+    snr = float(np.median(flux[use] / spectrum.sigma[use]))
+    if level == "auto" and snr >= auto_snr:
+        return p90, "p90"
+    f_ref = float(np.mean(flux[use]))
+    if not f_ref > 0.0:
+        raise ValueError(
+            f"{where}: out-of-core mean flux {f_ref:.3e} over {int(use.sum())} pixels "
+            f"is not positive, so no (lo, hi)·f_ref box exists")
+    _log.info("%s: level=mean %.4e over %d px (median S/N %.2f/px; the 90th "
+              "percentile would give %.4e, x%.2f)", where, f_ref, int(use.sum()), snr,
+              p90, p90 / f_ref)
+    return f_ref, "mean"
+
+
 def mosaic_from_windows(
     spectrum,
     windows,
     *,
     n_interior_knots: int | Mapping[str, int] = 3,
     scale: str = "unity",
-    coef_rel_bounds: tuple[float, float] = (0.7, 1.3),
-    init: str = "local_upper",
+    coef_rel_bounds: tuple[float, float] | Mapping[str, tuple[float, float]] = (0.7, 1.3),
+    init: str | None = None,
+    level: str = "p90",
+    level_core_kms: float | tuple[float, float] | Mapping = 150.0,
+    level_auto_snr: float = 5.0,
     velocity_domain_kms: tuple[float, float] | None = None,
     domain_pad_kms: float = 150.0,
     bc_type: str = "natural",
@@ -518,20 +620,53 @@ def mosaic_from_windows(
         the rest of the spectrum keeps the mosaic baseline of 1.0.
     n_interior_knots : int or {tempname: int}, default 3
         Number of fitted interior knots per piece. A dict sets it per line (the max
-        over a merged cluster is used).
+        over a merged cluster is used); it may carry a ``"default"`` key for every
+        line it does not name, and raises naming the line if it cannot resolve one.
     scale : {"unity", "local"}, default "unity"
         ``"unity"`` — knots near 1.0 with ``coef_bounds = coef_rel_bounds`` literally;
         for already-normalized data. ``"local"`` — for **raw, un-normalized** data: each
-        piece's local flux level ``f_ref`` (the 90th percentile in its domain) sets
+        piece's local flux level ``f_ref`` (see ``level``) sets
         ``coef_bounds = (coef_rel_bounds[0]·f_ref, coef_rel_bounds[1]·f_ref)`` and seeds
         the knots at the local flux, so the in-window continuum reaches the absolute
-        flux level (the spline's ``−1``/mosaic ``+1`` cancel in-window).
-    coef_rel_bounds : (float, float), default (0.7, 1.3)
+        flux level (the spline's ``−1``/mosaic ``+1`` cancel in-window). The box
+        centre is also where :class:`tahr.ContinuumPrior` centres its Gaussian.
+    coef_rel_bounds : (float, float) or {tempname: (float, float)}, default (0.7, 1.3)
         Multiplicative tolerance about the level (``scale="local"``) or the literal knot
-        bounds about 1.0 (``scale="unity"``).
-    init : str, default "local_upper"
+        bounds about 1.0 (``scale="unity"``). A dict sets it per line, with the same
+        ``"default"`` key convention as ``n_interior_knots``; over a merged cluster the
+        WIDEST named box wins, since a piece spans all of its lines and the tighter box
+        would silently constrain the other one. Per-line boxes are what let a window
+        whose up-front normalization is known to be wrong carry real freedom while the
+        clean windows next to it stay tight.
+    init : str, optional
         Knot seeding strategy, passed to :func:`piece_from_spectrum`
-        (``"local_upper"``/``"local_median"``/``"local_mean"``/``"unity"``).
+        (``"local_upper"``/``"local_median"``/``"local_mean"``/``"unity"``/
+        ``"constant"``). Default: ``"local_upper"``, except ``"constant"`` at
+        ``f_ref`` for a piece whose level is the mean — the local percentile seeds
+        carry the same noise bias as the 90th-percentile level.
+    level : {"p90", "mean", "auto"}, default "p90"
+        How ``scale="local"`` sets ``f_ref`` (ignored for ``scale="unity"``).
+        ``"p90"`` — the 90th percentile of all flux in the domain: an upper
+        envelope, robust to absorption over up to ~half the pixels, and right at
+        high S/N, but at photon-starved S/N it is set by the noise (on Gaussian
+        continuum noise it sits ~1.28/(S/N) high; at ~1 count/px with zero-count
+        pixels it was 1.8-4x the level on FUSE LiF data, so the (0.7, 1.3) box
+        excluded the continuum). A median is no fix: with many zero-count pixels
+        it was 25-33% LOW on the same data. ``"mean"`` — the mean flux over usable
+        pixels (finite flux, finite σ > 0, ``spectrum.mask``) outside every window's
+        line core (``level_core_kms``) and outside the gaps between a window's
+        velocity ranges: unbiased at any count rate, but pulled low by any
+        absorption the core mask misses (broad or offset components, interlopers).
+        ``"auto"`` — ``"mean"`` where the median S/N per pixel of those pixels is
+        below ``level_auto_snr``, else ``"p90"``. A pixel whose σ is 0 or
+        non-finite is dropped, so if a product gives zero-count pixels σ = 0 the
+        mean is biased high (as is the fit): give them a positive σ upstream.
+    level_core_kms : float, (float, float) or {tempname: ...}, default 150.0
+        Line-core exclusion for the mean level: ±value, or a (v_lo, v_hi) range,
+        about each window's line centre (``"default"`` key as for
+        ``n_interior_knots``). Widen it for broad or offset systems.
+    level_auto_snr : float, default 5.0
+        Median S/N per pixel below which ``level="auto"`` takes the mean.
     velocity_domain_kms : (float, float), optional
         Override the per-piece velocity domain. Default: each window's velocity envelope
         widened by ``domain_pad_kms`` on each side.
@@ -545,8 +680,12 @@ def mosaic_from_windows(
     """
     if scale not in ("unity", "local"):
         raise ValueError(f"scale must be 'unity' or 'local', got {scale!r}")
+    if level not in ("p90", "mean", "auto"):
+        raise ValueError(f"level must be 'p90', 'mean' or 'auto', got {level!r}")
     if catalog is None:
         from .atomic import CATALOG as catalog
+    level_pixels = (_level_pixels(spectrum, windows, level_core_kms, catalog)
+                    if scale == "local" and level != "p90" else None)
 
     # Per-window observed-frame domain [obs_lo, obs_hi].
     items: list[tuple[float, float, object]] = []
@@ -581,19 +720,31 @@ def mosaic_from_windows(
         vmin = (lo_aa / lam_c - 1.0) * C_KMS
         vmax = (hi_aa / lam_c - 1.0) * C_KMS
 
-        if isinstance(n_interior_knots, Mapping):
-            k = max(int(n_interior_knots[w.tempname]) for w in cl["ws"])
-        else:
-            k = int(n_interior_knots)
+        k = max(int(_per_line(n_interior_knots, w.tempname, "n_interior_knots"))
+                for w in cl["ws"])
+        rel = _widest(_per_line(coef_rel_bounds, w.tempname, "coef_rel_bounds")
+                      for w in cl["ws"])
 
+        used = None
         if scale == "local":
             m = (spectrum.wave_aa >= lo_aa) & (spectrum.wave_aa <= hi_aa)
-            f_ref = float(np.percentile(spectrum.flux[m], 90.0)) if np.any(m) else 1.0
-            cb = (coef_rel_bounds[0] * f_ref, coef_rel_bounds[1] * f_ref)
+            f_ref, used = _piece_level(spectrum, m, level_pixels, level, level_auto_snr,
+                                       lo_aa, hi_aa)
+            cb = (rel[0] * f_ref, rel[1] * f_ref)
             fb = f_ref
         else:
-            cb = (float(coef_rel_bounds[0]), float(coef_rel_bounds[1]))
+            cb = (float(rel[0]), float(rel[1]))
             fb = 0.999
+
+        piece_init = init
+        if piece_init is None:
+            piece_init = "constant" if used == "mean" else "local_upper"
+        elif used == "mean" and piece_init in ("local_upper", "local_median"):
+            warnings.warn(
+                f"continuum piece {lo_aa:.2f}-{hi_aa:.2f} Å: the level is the out-of-core "
+                f"mean, but init={piece_init!r} seeds the knots from a raw-flux "
+                f"percentile, which is noise-biased at low S/N; omit init to seed at the level",
+                stacklevel=2)
 
         pieces.append(
             piece_from_spectrum(
@@ -604,7 +755,7 @@ def mosaic_from_windows(
                 n_interior_knots=k,
                 coef_bounds=cb,
                 anchor_edges=anchor_edges,
-                init=init,
+                init=piece_init,
                 init_fallback=fb,
                 bc_type=bc_type,
             )

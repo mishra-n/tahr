@@ -27,6 +27,13 @@ import scipy.interpolate
 from ._constants import C_KMS
 from .windows import LineWindowSet
 
+# FUSE detector dispersion on NATIVE (unbinned) pixels, the grid the bundled
+# FUSE_LSF.csv kernel is tabulated on. Handbook Table 2.5-2: 6.7 mA/px for the LiF
+# channels, 6.2 mA/px for SiC — a 4% difference, negligible for a coadded product.
+# Cross-check: the CSV's 11.15 px FWHM x 6.7 mA = 0.0747 A = 21.7 km/s at 1030 A
+# (R = 13800), matching the standard 0.075 A FUSE LSF (R = 13700) to 0.4%.
+FUSE_NATIVE_AA_PER_PIX = 0.0067
+
 __all__ = [
     "InstrumentLSF",
     "IdentityLSF",
@@ -45,6 +52,27 @@ _log = logging.getLogger(__name__)
 #     (kernel_values: np.ndarray (n_pix,) normalized, pix_offsets: np.ndarray (n_pix,))
 # Resampling to integer pixel offsets is done by the consumer if needed.
 # ----------------------------------------------------------------------------
+
+
+# Default COS G130M/G160M kernel boundary. Correct for a standard coadd whose G130M
+# arm runs to ~1470 A. A coadd spliced somewhere else -- e.g. the HASP products for
+# HE1003+0149, where the G130M segment stops at 1405.85 A -- must pass its own value,
+# or the 1406-1480 A stretch is convolved with the wrong grating's kernel. Measured
+# cost of getting it wrong at 1470 A: the G130M kernel is 6.98 px FWHM against G160M's
+# 7.25 px, so a line comes out 0.7-1.8% too deep in normalized flux (equivalent width
+# is unaffected -- convolution preserves it).
+COS_GRATING_SPLIT_AA = 1480.0
+
+# Legacy STIS grating rule, kept ONLY so configs written before ``stis_grating`` existed
+# keep the code path they were validated against. It is wrong nearly everywhere it fires:
+# E230M (~1574-3111 A) and G230M (~1640-3100 A) OVERLAP, so no wavelength separates them
+# -- a STIS coadd is ONE grating, a property of the observation, not of lambda. Note that
+# the pixel-scale reference this module ships, data/lsf/stis/of8g59020_x1d.fits, is ITSELF
+# an E230M x1d (OPT_ELEM = E230M, APERTURE = 0.2X0.2, CENWAVE = 2415) spanning
+# 1984.8-2820.3 A -- i.e. the only regime in which the STIS stretch ratio is interpolated
+# rather than extrapolated is precisely the one this rule calls G230M. Pass
+# ``stis_grating=`` to state which grating the data actually is.
+STIS_GRATING_SPLIT_AA = 2800.0
 
 
 def _load_cos_kernel(grating: str, central_aa: int, lp: int) -> tuple[np.ndarray, np.ndarray, list[int]]:
@@ -110,12 +138,23 @@ def _pick_cos_central(grating: str, lp: int, lam_obs: float) -> int:
 
 
 def _load_fuse_kernel() -> tuple[np.ndarray, np.ndarray]:
-    """Return (kernel_values, pix_offsets) for FUSE on an integer-pixel grid in [-39, 40]."""
+    """Return (kernel_values, pix_offsets) for FUSE on NATIVE (unbinned) detector pixels.
+
+    The grid is symmetric, [-40, +40] (81 samples), matching the CSV's true support of
+    [-40.0, +40.09]. It MUST stay odd-length and centred: ``_assemble_instrument_lsf``
+    pads kernels symmetrically and ``convolve(..., mode="same")`` assumes the peak sits
+    at index ``len//2``. The previous ``np.arange(-39, 41)`` gave 80 samples with the
+    peak at index 39 of 80, one short of centre, which blueshifted every FUSE line by
+    one pixel (~3.8 km/s on a 0.013 A/px grid).
+
+    The kernel is on native pixels, NOT on the observed grid — callers must rescale
+    with ``_resample_kernel(..., stretch=FUSE_NATIVE_AA_PER_PIX / d_lambda_obs)``.
+    """
     path = files("tahr.data.lsf.fuse") / "FUSE_LSF.csv"
     data = np.loadtxt(str(path), delimiter=",")
     raw_pix = data[:, 0]
     raw_vals = data[:, 1]
-    integer_pix = np.arange(-39, 41)
+    integer_pix = np.arange(-40, 41)
     kernel = np.interp(integer_pix, raw_pix, raw_vals, left=0.0, right=0.0)
     kernel = kernel / kernel.sum()
     return kernel, integer_pix
@@ -322,6 +361,8 @@ def _build_chunks(
     instrument_breakpoints_aa: tuple[float, float],
     catalog,
     stis_observed_wave_aa: np.ndarray | None = None,
+    cos_grating_split_aa: float = COS_GRATING_SPLIT_AA,
+    stis_grating: str | None = None,
 ) -> list[_ChunkSpec]:
     """Decide which pixel ranges need which kernels."""
     if len(windows) == 0:
@@ -343,6 +384,7 @@ def _build_chunks(
     fuse_max, cos_max = instrument_breakpoints_aa
 
     chunks: list[_ChunkSpec] = []
+    warned_stis_grating = False
     needs_stis_ratio = any(g[0] >= cos_max for g in groups)
     ratio_fn = None
     if needs_stis_ratio:
@@ -380,9 +422,18 @@ def _build_chunks(
         # Pick kernel by wavelength regime
         if central < fuse_max:
             kernel, pix_offsets = _load_fuse_kernel()
-            kernel_resampled = _resample_kernel(kernel, pix_offsets)
+            # The FUSE kernel is tabulated on NATIVE (unbinned) detector pixels, so it
+            # must be rescaled to the observed grid — exactly as the STIS branch below
+            # does. Without this a CalFUSE product (0.013 A/px, i.e. 2x binned) gets a
+            # kernel ~2x too broad: FWHM 42 km/s, R~7100, below the handbook's
+            # R = 9000-23000. With it, FWHM = 11.15 px x 6.7 mA = 0.0747 A = 21.7 km/s
+            # at 1030 A, matching the standard 0.075 A FUSE LSF to 0.4%.
+            seg = spectrum_wave_aa[start:stop]
+            d_obs = float(np.median(np.diff(seg))) if len(seg) > 1 else 0.0
+            stretch = FUSE_NATIVE_AA_PER_PIX / d_obs if d_obs > 0 else 1.0
+            kernel_resampled = _resample_kernel(kernel, pix_offsets, stretch=stretch)
         elif central < cos_max:
-            grating = "G130M" if central < 1480.0 else "G160M"
+            grating = "G130M" if central < cos_grating_split_aa else "G160M"
             lp = cos_lifetime_position
             if lp == 1:
                 table, pix_offsets, column_aas = _load_cos_kernel(grating, 0, 1)
@@ -393,7 +444,18 @@ def _build_chunks(
                 kernel, pix_offsets = _cos_kernel_at(grating, cent_file, lp, central)
             kernel_resampled = _resample_kernel(kernel, pix_offsets)
         else:
-            grating = "G230M" if central < 2800.0 else "E230M"
+            if stis_grating is None:
+                grating = "G230M" if central < STIS_GRATING_SPLIT_AA else "E230M"
+                if not warned_stis_grating:
+                    _log.warning(
+                        "STIS chunk near %.1f A: no stis_grating given, falling back to "
+                        "the legacy '< %.0f A -> G230M' rule and picking %s. A STIS coadd "
+                        "is a single grating; pass stis_grating='E230M' or 'G230M'.",
+                        central, STIS_GRATING_SPLIT_AA, grating,
+                    )
+                    warned_stis_grating = True
+            else:
+                grating = str(stis_grating).upper()
             aperture = stis_aperture_g230m if grating == "G230M" else stis_aperture_e230m
             kernel, pix_offsets = _load_stis_kernel(grating, aperture)
             # ratio_fn returns scale_obs / scale_lsf at λ=central. For the resampler
@@ -477,6 +539,30 @@ class InstrumentLSF(eqx.Module):
         max_kernel_len = kernels.shape[1]
         pad_edge = self.pad_mode == "edge"
 
+        # ``lax.dynamic_slice`` CLAMPS an out-of-range start index, and
+        # ``lax.dynamic_update_slice`` clamps it identically — so a chunk with
+        # ``start + max_chunk_len > n_wave`` silently reads, convolves and writes back a
+        # DIFFERENT pixel range, and its own window comes out at infinite resolution. It
+        # bites whenever the reddest fit window sits within max_chunk_len pixels of the
+        # end of the grid, which is common: max_chunk_len is set by the WIDEST chunk.
+        # Measured on [private notes][system].py, whose Ly-alpha chunk starts
+        # 2037 px from the end of a 65626-px grid against max_chunk_len = 6614: the slice
+        # clamped to [59012, 65626) and convolved 1697-1721 A instead, leaving a delta at
+        # 1792.268 A completely unbroadened.
+        #
+        # Padding the WORKING array by exactly the overrun puts every slice back in range;
+        # the result is sliced off at the end. Chunks that already fit are bit-identical,
+        # and `overrun` is a static Python int (chunk_starts, max_chunk_len and n_wave are
+        # all static fields), so nothing extra is traced.
+        overrun = max(
+            0, int(max(self.chunk_starts)) + max_chunk_len - int(self.n_wave)
+        )
+        if overrun:
+            tail_fill = flux[-1] if pad_edge else jnp.asarray(1.0, flux.dtype)
+            work = jnp.concatenate([flux, jnp.broadcast_to(tail_fill, (overrun,))])
+        else:
+            work = flux
+
         def body(carry_flux, idx):
             start = chunk_starts[idx]
             stop = chunk_stops[idx]
@@ -502,13 +588,13 @@ class InstrumentLSF(eqx.Module):
 
             # Restore the over-read tail (pixels past chunk_stop are written back
             # untouched), then write the corrected chunk into the carry.
-            tail_orig = lax.dynamic_slice(flux, (start,), (max_chunk_len,))
+            tail_orig = lax.dynamic_slice(work, (start,), (max_chunk_len,))
             corrected = jnp.where(chunk_mask, convolved_full, tail_orig)
             updated = lax.dynamic_update_slice(carry_flux, corrected, (start,))
             return updated, None
 
-        out, _ = lax.scan(body, flux, jnp.arange(n_chunks))
-        return out
+        out, _ = lax.scan(body, work, jnp.arange(n_chunks))
+        return out[: flux.shape[0]] if overrun else out
 
 
 def _assemble_instrument_lsf(
@@ -574,6 +660,8 @@ def build_instrument_lsf(
     stis_aperture_g230m: str = "0.5",
     stis_aperture_e230m: str = "0.2x0.2",
     instrument_breakpoints_aa: tuple[float, float] = (1100.0, 2000.0),
+    cos_grating_split_aa: float = COS_GRATING_SPLIT_AA,
+    stis_grating: str | None = None,
     catalog=None,
     stis_observed_wave_aa: np.ndarray | None = None,
     pad_mode: str = "constant",
@@ -595,9 +683,25 @@ def build_instrument_lsf(
         Which COS lifetime position's kernels to use (1–4).
     stis_aperture_g230m, stis_aperture_e230m : str
         Aperture names for STIS gratings (used only if any STIS pixels are present).
+        The two vocabularies differ -- G230M takes "0.1"/"0.2"/"0.5"/"2.0", E230M takes
+        "0.1x0.03"/"0.2x0.06"/"0.2x0.2"/"6x0.2" -- so only the one matching the selected
+        grating is read, and a mismatch raises in :func:`_load_stis_kernel`.
+    stis_grating : {"E230M", "G230M"}, optional
+        Which STIS grating the data was taken with. ``None`` (default) falls back to the
+        legacy ``STIS_GRATING_SPLIT_AA`` rule and logs a warning. Unlike
+        ``cos_grating_split_aa`` this is NOT a wavelength: a STIS coadd is a single
+        grating, so there is nothing to split, and the two gratings' ranges overlap.
+        Getting it wrong on an E230M coadd sampled at 0.0326 A/px costs ~14% in kernel
+        FWHM (10.8 vs 9.5 km/s at 2055 A), not the 3x the two resolving powers suggest,
+        because the pixel-scale reference that stretches the kernel is itself an E230M.
     instrument_breakpoints_aa : (float, float), default (1100., 2000.)
         Wavelengths below the first → FUSE; between the two → COS; above the second →
         STIS.
+    cos_grating_split_aa : float, default 1480.0
+        Boundary between the COS G130M and G160M kernels. Override it when the coadd
+        being fitted hands over between the two gratings somewhere else — the kernel
+        is chosen from this number alone, not from the data's dispersion, so a coadd
+        spliced at (say) 1405.85 Å otherwise gets G130M kernels on G160M pixels.
     catalog : LineCatalog, optional
         Catalog for tempname → rest wavelength lookup. Defaults to module ``CATALOG``.
     stis_observed_wave_aa : ndarray, optional
@@ -626,6 +730,8 @@ def build_instrument_lsf(
         instrument_breakpoints_aa=instrument_breakpoints_aa,
         catalog=catalog,
         stis_observed_wave_aa=stis_observed_wave_aa,
+        cos_grating_split_aa=cos_grating_split_aa,
+        stis_grating=stis_grating,
     )
     return _assemble_instrument_lsf(chunks, len(spectrum_wave_aa), pad_mode=pad_mode)
 
