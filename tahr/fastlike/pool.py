@@ -19,7 +19,7 @@ import os
 
 import numpy as np
 
-from .model import NumpyLogPosterior
+from .model import make_log_posterior
 from .spec import FrozenModelSpec
 
 __all__ = ["NumpyPoolBackend"]
@@ -41,7 +41,7 @@ def _limit_worker_threads():
 def _init_worker(spec_or_none):
     _limit_worker_threads()
     if spec_or_none is not None:                      # spawn path
-        _G["f"] = NumpyLogPosterior(spec_or_none)
+        _G["f"] = make_log_posterior(spec_or_none)
     # fork path: _G["f"] arrived by copy-on-write from the parent
     # warm the (possibly numba-jitted) Voigt kernel; cache=True makes this a
     # disk-cache load after the first process ever compiled it
@@ -67,7 +67,7 @@ class NumpyPoolBackend:
         self.spec = spec
         self.n_processes = int(n_processes or (os.cpu_count() or 1))
         self.n_params = spec.n_params
-        self._serial = NumpyLogPosterior(spec)        # fallback + tiny batches
+        self._serial = make_log_posterior(spec)       # fallback + tiny batches
         self._pool = None
         self.start_method = None
 

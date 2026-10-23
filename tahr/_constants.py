@@ -37,4 +37,26 @@ Equals ``sqrt(2 k_B / m_u)`` in CGS (cm/s) converted to km/s. Numerically ≈ 0.
 SQRT_PI: float = float(np.sqrt(np.pi))
 """``sqrt(pi)``, precomputed."""
 
-__all__ = ["C_KMS", "C_AS", "PREFACTOR_TAU_CM2_HZ", "THERMAL_B_COEF", "SQRT_PI"]
+KPC_CM: float = float((1.0 * u.kpc).to(u.cm).value)
+"""One kiloparsec in cm (≈ 3.0857e21), for cloud sizes ``L = N_H / n_H``."""
+
+M_P_G: float = float(const.m_p.cgs.value)
+"""Proton mass in g."""
+
+M_SUN_G: float = float(const.M_sun.cgs.value)
+"""Solar mass in g."""
+
+K_B_ERG_K: float = float(const.k_B.cgs.value)
+"""Boltzmann constant in erg/K."""
+
+__all__ = [
+    "C_KMS",
+    "C_AS",
+    "PREFACTOR_TAU_CM2_HZ",
+    "THERMAL_B_COEF",
+    "SQRT_PI",
+    "KPC_CM",
+    "M_P_G",
+    "M_SUN_G",
+    "K_B_ERG_K",
+]

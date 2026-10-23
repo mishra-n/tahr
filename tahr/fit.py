@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
+from collections.abc import Sequence
 from typing import Callable
 
 import equinox as eqx
@@ -20,6 +21,7 @@ import optimistix as optx
 
 from ._params import walk_param_specs
 from .bijectors import bounded, bounded_inv, log_bounded
+from .joint import all_continuum_pieces, as_dataset_lists, has_continuum, is_joint
 from .pipeline import AbsorptionPipeline
 from .spectrum import Spectrum
 from .windows import LineWindowSet
@@ -37,10 +39,14 @@ class FitResult:
     ----------
     pipeline : AbsorptionPipeline
         The fitted pipeline (parameters substituted at the LM optimum).
-    jacobian : ndarray, shape ``(n_pixels, n_params)``
-        Forward-mode Jacobian of the *weighted* residual at the optimum. Rows
-        correspond to spectrum pixels (in the un-masked order), columns to the
-        flat raw-parameter vector.
+    jacobian : ndarray, shape ``(n_rows, n_params)``
+        Forward-mode Jacobian of the *weighted* residual at the optimum. The
+        first rows correspond to spectrum pixels (in the un-masked order) and
+        columns to the flat raw-parameter vector. Extra rows are APPENDED after
+        the pixels when the residual carries penalty terms: the Gaussian prior on
+        the continuum coefficients under ``marginalize_continuum=True``, and one
+        row per component pair for each entry of ``constraints=``. So ``n_rows``
+        equals the pixel count only for an unconstrained, non-VarPro fit.
     residuals : ndarray or None
         Final residuals (weighted).
     n_steps : int
@@ -193,6 +199,7 @@ def least_squares_fit(
     filter_fn=None,
     marginalize_continuum: bool = False,
     continuum_prior=None,
+    constraints: Sequence = (),
 ) -> FitResult:
     """Fit ``pipeline`` to ``spectrum`` over ``windows`` via Levenberg-Marquardt.
 
@@ -217,6 +224,11 @@ def least_squares_fit(
         Continuum-normalized observed spectrum with σ.
     windows : LineWindowSet
         Defines which pixels contribute to the loss (others get weight 0).
+
+        For a :class:`tahr.JointPipeline`, pass a SEQUENCE of spectra and a
+        sequence of window sets, one per dataset in label order. The residual is
+        the concatenation of every dataset's block (pixels, then -- under VarPro --
+        that dataset's continuum-prior rows), followed by the constraint rows once.
     solver : optimistix solver, optional
         If given, ``rtol``, ``atol``, and ``norm`` are ignored (the supplied
         solver's own tolerances apply). ``ftol``, ``gtol``, and the outer chunked
@@ -267,10 +279,14 @@ def least_squares_fit(
         filter_fn = jax.tree_util.tree_map(eqx.is_inexact_array, pipeline)
         filter_fn = _apply_absorber_freezes(filter_fn, pipeline)
 
+    joint = is_joint(pipeline)
+    if joint:
+        spectra, windows_list = as_dataset_lists(pipeline, spectrum, windows)
+
     if marginalize_continuum:
         # VarPro: continuum knot COEFFICIENTS leave the LM parameter vector (they
         # are solved exactly per iteration); knot LOCATIONS stay trainable.
-        if pipeline.continuum is None:
+        if not has_continuum(pipeline):
             raise ValueError("marginalize_continuum=True requires a pipeline with a continuum")
         # filter_fn may be a per-leaf predicate or a bool pytree matching the
         # pipeline (an eqx.Module pytree is itself callable, so test structure,
@@ -280,20 +296,31 @@ def least_squares_fit(
             filter_fn = jax.tree_util.tree_map(filter_fn, pipeline)
         filter_fn = _mask_continuum_coef_leaves(filter_fn, pipeline)
 
-    pixel_mask = windows.to_pixel_mask(spectrum.wave_aa)
-    # Match legacy semantics: pixels with σ ≤ 0 (or NaN / inf) get weight 0,
-    # *not* a huge weight from flooring σ. Legacy uses
-    #   np.nan_to_num(1 / σ, nan=0, posinf=0, neginf=0); we use the equivalent
-    # but more direct formulation.
-    safe_sigma = np.where(
-        np.isfinite(spectrum.sigma) & (spectrum.sigma > 0),
-        spectrum.sigma,
-        np.inf,
-    )
-    weights_np = pixel_mask.astype(np.float64) / safe_sigma
-    weights = jnp.asarray(weights_np)
-    flux_jax = jnp.asarray(spectrum.flux)
-    wave_jax = jnp.asarray(spectrum.wave_aa)
+    def _weights_for(spec_, wins_):
+        pixel_mask = wins_.to_pixel_mask(spec_.wave_aa)
+        # Match legacy semantics: pixels with σ ≤ 0 (or NaN / inf) get weight 0,
+        # *not* a huge weight from flooring σ. Legacy uses
+        #   np.nan_to_num(1 / σ, nan=0, posinf=0, neginf=0); we use the equivalent
+        # but more direct formulation.
+        safe_sigma = np.where(
+            np.isfinite(spec_.sigma) & (spec_.sigma > 0),
+            spec_.sigma,
+            np.inf,
+        )
+        return pixel_mask.astype(np.float64) / safe_sigma
+
+    if not joint:
+        weights_np = _weights_for(spectrum, windows)
+        weights = jnp.asarray(weights_np)
+        flux_jax = jnp.asarray(spectrum.flux)
+        wave_jax = jnp.asarray(spectrum.wave_aa)
+
+    # Reparameterizing constraints (ColumnRank) store SEEDS in the column leaves.
+    # Invert on the way in and apply on the way out, so callers only ever hand over
+    # and receive pipelines holding genuine column densities -- and a warm start
+    # from a previous FitResult round-trips exactly instead of being reinterpreted.
+    from .constraints import invert_reparameterizations as _invert_reparams
+    pipeline = _invert_reparams(constraints or (), pipeline)
 
     trainable, static = eqx.partition(pipeline, filter_fn)
     free_param_paths = _extract_paths(trainable)
@@ -303,16 +330,46 @@ def least_squares_fit(
     # for typical fit windows. The mask-weighted residuals are unchanged because the
     # skipped pixels have weight 0.
     from .lsf import InstrumentLSF
-    use_chunked = isinstance(pipeline.lsf, InstrumentLSF)
+    use_chunked = (not joint) and isinstance(pipeline.lsf, InstrumentLSF)
 
-    if not marginalize_continuum:
+    # Soft constraints ride as extra residual rows — the same mechanism the
+    # VarPro branch below already uses for the continuum-coefficient prior.
+    # Nothing downstream assumes len(residual) == n_pixels: _cost is
+    # 0.5*sum(r**2) and the Jacobian is jacfwd of the residual, both
+    # length-agnostic.
+    from .constraints import (apply_reparameterizations, binding_threshold,
+                              constraint_rows)
+    _cons = tuple(constraints or ())
+    # Penalty rows below this magnitude are invisible to LM's ftol test, so a
+    # `relative` strength is quoted as a multiple of it and self-calibrates per
+    # dataset instead of needing a hand-tuned constant.
+    if joint:
+        _ds = _joint_datasets(pipeline, spectra, windows_list, _weights_for,
+                              marginalize_continuum, continuum_prior)
+        _r_min = binding_threshold(sum(int(np.count_nonzero(d["w_np"])) for d in _ds), ftol)
+    else:
+        _r_min = binding_threshold(int(np.count_nonzero(weights_np)), ftol)
+
+    if joint:
         def residuals_fn(t, _aux):
-            model = eqx.combine(t, static)
+            model = apply_reparameterizations(_cons, eqx.combine(t, static))
+            parts = []
+            for d in _ds:
+                parts += _joint_dataset_rows(d, model.view(d["k"]))
+            if _cons:
+                parts.append(constraint_rows(_cons, model, _r_min))
+            return jnp.concatenate(parts)
+    elif not marginalize_continuum:
+        def residuals_fn(t, _aux):
+            model = apply_reparameterizations(_cons, eqx.combine(t, static))
             if use_chunked:
                 model_flux = model._call_chunked(wave_jax)
             else:
                 model_flux = model(wave_jax)
-            return weights * (model_flux - flux_jax)
+            resid_px = weights * (model_flux - flux_jax)
+            if not _cons:
+                return resid_px
+            return jnp.concatenate([resid_px, constraint_rows(_cons, model, _r_min)])
     else:
         # Variable projection: residual over MASKED pixels at the exactly-solved
         # conditional continuum ĉ(θ), plus the Gaussian-prior rows on ĉ. See
@@ -345,10 +402,11 @@ def least_squares_fit(
             return m0_S, M_S, chat, chol_L
 
         def residuals_fn(t, _aux):
-            model = eqx.combine(t, static)
+            model = apply_reparameterizations(_cons, eqx.combine(t, static))
             m0_S, M_S, chat, _ = _varpro_solve(model)
             resid_px = w_S * (m0_S + M_S @ chat - flux_S)
-            return jnp.concatenate([resid_px, (chat - mu_j) / sig_j])
+            return jnp.concatenate([resid_px, (chat - mu_j) / sig_j,
+                                    constraint_rows(_cons, model, _r_min)])
 
     if solver is None:
         # Default norm: rms_norm averages scaled per-element residuals instead of
@@ -388,7 +446,10 @@ def least_squares_fit(
 
     def _grad_max(state):
         grad = state.f_info.compute_grad()
-        leaves = jax.tree_util.tree_leaves(grad)
+        # Skip zero-size leaves: a component can legitimately contribute no free
+        # parameters (e.g. a continuum piece with n_interior_knots=0 has an empty
+        # knot_loc_raw), and jnp.max over an empty array has no identity.
+        leaves = [L for L in jax.tree_util.tree_leaves(grad) if np.size(L) > 0]
         if not leaves:
             return jnp.array(0.0)
         return jnp.max(jnp.stack([jnp.max(jnp.abs(L)) for L in leaves]))
@@ -479,7 +540,8 @@ def least_squares_fit(
         reason = _REASON_MAX_STEPS
 
     fitted_trainable = final_y
-    fitted_pipeline = eqx.combine(fitted_trainable, static)
+    fitted_pipeline = apply_reparameterizations(
+        _cons, eqx.combine(fitted_trainable, static))
     converged = reason != _REASON_MAX_STEPS
 
     # Compute Jacobian at the optimum.
@@ -500,6 +562,29 @@ def least_squares_fit(
             cov_raw = np.linalg.pinv(JtJ + ridge)
         except np.linalg.LinAlgError:
             cov_raw = np.full_like(JtJ, np.nan)
+        if any(hasattr(c, "apply") for c in _cons):
+            # The optimizer worked in SEED coordinates but `fitted_pipeline` holds
+            # real columns, so cov_raw must be pushed forward or every sigma on a
+            # ranked column would be quoted in the wrong coordinates. One
+            # jacfwd of the reparameterization at the optimum does it; downstream
+            # (physical_summary, io) then needs no knowledge of any of this.
+            #
+            # Flatten with the SAME filter that defined the trainable vector. Filtering
+            # by eqx.is_inexact_array instead also flattened the leaves held OUT of the
+            # LM -- the VarPro-solved continuum coefficients, frozen absorber leaves --
+            # so G gained extra rows, cov_raw grew past the parameter count, and every
+            # parameter flattened AFTER the first such leaf (continuum knot locations,
+            # wave offsets) read its sigma from the wrong row: measured sigma = 0 for a
+            # wave offset under VarPro + ColumnRank. Absorbers, flattened first, were
+            # unaffected, which is why ranked fits looked fine.
+            def _applied_flat(flat):
+                t = _unflatten_trainable(flat, flat_template)
+                return _flatten_trainable(
+                    eqx.filter(apply_reparameterizations(_cons, eqx.combine(t, static)),
+                               filter_fn))
+
+            G = np.asarray(jax.jacfwd(_applied_flat)(flat_vec))
+            cov_raw = G @ cov_raw @ G.T
     else:
         jac_np = np.zeros((0, 0))
         cov_raw = np.zeros((0, 0))
@@ -509,7 +594,10 @@ def least_squares_fit(
     marg_hat = None
     marg_cov = None
     marg_names: tuple = ()
-    if marginalize_continuum:
+    if marginalize_continuum and joint:
+        fitted_pipeline, marg_hat, marg_cov, marg_names = _joint_varpro_writeback(
+            fitted_pipeline, _ds)
+    elif marginalize_continuum:
         # Conditional continuum solution + covariance at the optimum, and write the
         # (clipped) ĉ back into the returned pipeline so plotting/forward calls see
         # the fitted continuum.
@@ -556,6 +644,114 @@ def least_squares_fit(
         continuum_coef_cov=marg_cov,
         continuum_coef_names=marg_names,
     )
+
+
+# ----------------------------------------------------------------------------
+# JointPipeline helpers: one residual block per dataset, VarPro per dataset
+# ----------------------------------------------------------------------------
+
+
+def _joint_datasets(pipeline, spectra, windows_list, weights_for,
+                    marginalize_continuum, continuum_prior) -> list[dict]:
+    """Static per-dataset arrays for the joint residual (see tahr.joint).
+
+    The VarPro marginal is block-diagonal across datasets (each dataset's continuum
+    coefficients touch only its own pixels), so solving it per dataset is exact."""
+    from .linear_marginal import ContinuumPrior, continuum_prior_arrays
+    from .lsf import InstrumentLSF
+
+    out = []
+    piece_offs = pipeline.piece_offsets()
+    for k in range(pipeline.n_datasets):
+        sp, lsf = spectra[k], pipeline.lsfs[k]
+        w_np = weights_for(sp, windows_list[k])
+        chunked = isinstance(lsf, InstrumentLSF)
+        d = {"k": k, "w_np": w_np, "w": jnp.asarray(w_np),
+             "flux": jnp.asarray(sp.flux), "wave": jnp.asarray(sp.wave_aa),
+             "chunked": chunked, "varpro": False}
+        if marginalize_continuum and pipeline.continua[k] is not None:
+            mu, sig, names = continuum_prior_arrays(
+                pipeline.continua[k], continuum_prior or ContinuumPrior(),
+                piece_offset=piece_offs[k])
+            sel = np.flatnonzero(w_np > 0)
+            n_wave = int(len(sp.wave_aa))
+            d.update(
+                varpro=True, mu=jnp.asarray(mu), sig=jnp.asarray(sig), names=names,
+                sel=jnp.asarray(sel), w_S=jnp.asarray(w_np[sel]),
+                flux_S=jnp.asarray(np.asarray(sp.flux, np.float64)[sel]),
+                chunk_idx=jnp.asarray(lsf.chunk_indices_flat) if chunked else None,
+                lsf_base=jnp.asarray(lsf(jnp.zeros(n_wave, dtype=jnp.float64))))
+            d["inv_var_S"] = d["w_S"] * d["w_S"]
+        out.append(d)
+    return out
+
+
+def _joint_varpro_solve(d, view):
+    from .linear_marginal import marginal_loglike, model_affine_parts
+    m0_full, M_rows = model_affine_parts(view, d["wave"], chunk_idx=d["chunk_idx"],
+                                         lsf_base=d["lsf_base"])
+    m0_S = m0_full[d["sel"]]
+    M_S = M_rows[:, d["sel"]].T
+    _, chat, chol_L = marginal_loglike(d["flux_S"] - m0_S, M_S, d["inv_var_S"],
+                                       d["mu"], d["sig"])
+    return m0_S, M_S, chat, chol_L
+
+
+def _joint_dataset_rows(d, view) -> list:
+    """This dataset's residual rows: weighted pixels (+ its VarPro prior rows)."""
+    if d["varpro"]:
+        m0_S, M_S, chat, _ = _joint_varpro_solve(d, view)
+        return [d["w_S"] * (m0_S + M_S @ chat - d["flux_S"]), (chat - d["mu"]) / d["sig"]]
+    model_flux = view._call_chunked(d["wave"]) if d["chunked"] else view(d["wave"])
+    return [d["w"] * (model_flux - d["flux"])]
+
+
+def _clipped_coef_pieces(pieces, vals):
+    """Write knot values into pieces, clipped into each piece's coef_bounds."""
+    new_pieces, idx0, clipped_any = [], 0, False
+    for piece in pieces:
+        nk = len(piece.knot_coef_raw)
+        v = vals[idx0:idx0 + nk]
+        idx0 += nk
+        lo_c, hi_c = float(piece.coef_bounds[0]), float(piece.coef_bounds[1])
+        if np.any(v < lo_c) or np.any(v > hi_c):
+            clipped_any = True
+        new_raw = bounded_inv(jnp.asarray(np.clip(v, lo_c, hi_c)), lo_c, hi_c)
+        new_pieces.append(eqx.tree_at(lambda p: p.knot_coef_raw, piece, jnp.asarray(new_raw)))
+    return tuple(new_pieces), clipped_any
+
+
+def _joint_varpro_writeback(fitted, datasets):
+    """Per-dataset conditional continuum at the optimum, written into the pipeline;
+    returns the GLOBAL (concatenated, block-diagonal) hat/cov/names."""
+    hats, covs, names = [], [], []
+    clipped = False
+    for d in datasets:
+        if not d["varpro"]:
+            continue
+        k = d["k"]
+        _, _, chat, chol_L = _joint_varpro_solve(d, fitted.view(k))
+        n_c = int(chat.shape[0])
+        Linv = jax.scipy.linalg.solve_triangular(chol_L, jnp.eye(n_c, dtype=chol_L.dtype),
+                                                 lower=True)
+        hat_k = np.asarray(chat)
+        hats.append(hat_k)
+        covs.append(np.asarray(Linv.T @ Linv))
+        names += list(d["names"])
+        new_pieces, c = _clipped_coef_pieces(fitted.continua[k].pieces, hat_k)
+        clipped |= c
+        fitted = eqx.tree_at(lambda p, k=k: p.continua[k].pieces, fitted, new_pieces)
+    if clipped:
+        _log.warning("VarPro: conditional continuum ĉ falls outside coef_bounds for some "
+                     "knots; the returned pipeline stores clipped values "
+                     "(FitResult.continuum_coef_hat keeps the unclipped solution).")
+    n_tot = sum(c.shape[0] for c in covs)
+    cov = np.zeros((n_tot, n_tot))
+    i0 = 0
+    for c in covs:
+        cov[i0:i0 + c.shape[0], i0:i0 + c.shape[0]] = c
+        i0 += c.shape[0]
+    return fitted, np.concatenate(hats) if hats else np.zeros(0), cov, tuple(names)
 
 
 # ----------------------------------------------------------------------------
@@ -650,11 +846,9 @@ def physical_summary(fit_result: FitResult) -> dict[str, dict]:
         hat = fit_result.continuum_coef_hat
         covc = fit_result.continuum_coef_cov
         bounds_list: list[tuple[float, float]] = []
-        cont = fit_result.pipeline.continuum
-        if cont is not None:
-            for piece in cont.pieces:
-                bounds_list += [(float(piece.coef_bounds[0]),
-                                 float(piece.coef_bounds[1]))] * len(piece.knot_coef_raw)
+        for piece in all_continuum_pieces(fit_result.pipeline):
+            bounds_list += [(float(piece.coef_bounds[0]),
+                             float(piece.coef_bounds[1]))] * len(piece.knot_coef_raw)
         for i, name in enumerate(fit_result.continuum_coef_names):
             lo_c, hi_c = bounds_list[i] if i < len(bounds_list) else (float("nan"), float("nan"))
             sig = (float(np.sqrt(max(float(covc[i, i]), 0.0)))

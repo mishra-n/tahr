@@ -431,3 +431,130 @@ def test_pad_mode_edge_matches_constant_on_normalized_data():
     fc = np.asarray(g_const(jnp.asarray(flux)))
     fe = np.asarray(g_edge(jnp.asarray(flux)))
     np.testing.assert_allclose(fc, fe, atol=1e-9)
+
+
+def _kernel_fwhm_px(kernel):
+    """FWHM in pixels by linear interpolation on both flanks."""
+    k = np.asarray(kernel, float)
+    half = k.max() / 2.0
+    above = np.where(k >= half)[0]
+    left = np.interp(half, [k[above[0] - 1], k[above[0]]], [above[0] - 1, above[0]])
+    right = np.interp(half, [k[above[-1] + 1], k[above[-1]]], [above[-1] + 1, above[-1]])
+    return float(right - left)
+
+
+def test_kernels_are_centred():
+    """convolve(mode='same') puts the kernel centre at len//2.
+
+    An off-centre kernel translates the whole model. The FUSE grid was previously
+    np.arange(-39, 41) — 80 samples with the peak at index 39 — which blueshifted
+    every FUSE line by one pixel (~3.8 km/s on a 0.013 A/px grid).
+    """
+    from tahr.lsf import _load_fuse_kernel
+
+    k, _ = _load_fuse_kernel()
+    assert len(k) % 2 == 1, "FUSE kernel must be odd-length to be centrable"
+    assert int(np.argmax(k)) == len(k) // 2
+
+    # and the kernels actually assembled into an InstrumentLSF, per regime
+    for tempname, lo, hi, step in (("LyB", 1000.0, 1060.0, 0.013),     # FUSE
+                                   ("LyA", 1195.0, 1240.0, 0.01),      # COS
+                                   ("FeII_1", 2580.0, 2620.0, 0.02)):  # STIS
+        wave = np.arange(lo, hi, step)
+        windows = LineWindowSet.uniform(tempnames=[tempname], z=0.0,
+                                        vmin=-400.0, vmax=400.0)
+        lsf = build_instrument_lsf(wave, windows)
+        if isinstance(lsf, IdentityLSF):
+            continue
+        for i, klen in enumerate(lsf.kernel_lengths):
+            kern = np.asarray(lsf.kernels[i])[:klen]
+            assert int(np.argmax(kern)) == len(kern) // 2, f"{tempname} kernel off-centre"
+
+
+def test_fuse_kernel_width_is_grid_independent():
+    """The FUSE kernel is tabulated on NATIVE pixels, so it must be rescaled.
+
+    Without the stretch, a CalFUSE product (0.013 A/px) gets a kernel ~2x too broad
+    (R ~ 7100, below the handbook's 9000-23000). With it, every grid yields the same
+    physical width: 11.15 px x 6.7 mA = 0.0747 A = 21.7 km/s at 1030 A, matching the
+    standard 0.075 A FUSE LSF to 0.4%.
+    """
+    from tahr._constants import C_KMS
+
+    widths = []
+    for disp in (0.0065, 0.013, 0.02):
+        wave = np.arange(1000.0, 1060.0, disp)
+        windows = LineWindowSet.uniform(tempnames=["LyB"], z=0.0, vmin=-500.0, vmax=500.0)
+        lsf = build_instrument_lsf(wave, windows)
+        kern = np.asarray(lsf.kernels[0])[: lsf.kernel_lengths[0]]
+        assert int(np.argmax(kern)) == len(kern) // 2, f"off-centre at {disp} A/px"
+        widths.append(_kernel_fwhm_px(kern) * disp / 1025.7223 * C_KMS)
+
+    for w in widths:
+        assert 20.7 < w < 22.7, f"FUSE FWHM {w:.1f} km/s outside 21.7 +/- 1"
+    assert max(widths) - min(widths) < 0.5      # grid-independent
+
+
+def test_chunk_at_end_of_grid_is_convolved():
+    """A chunk starting within max_chunk_len of the end of the grid must still convolve.
+
+    ``lax.dynamic_slice`` CLAMPS an out-of-range start index and
+    ``lax.dynamic_update_slice`` clamps it identically, so before the padding fix such a
+    chunk read, convolved and wrote back a DIFFERENT pixel range and its own window came
+    out at infinite resolution. Found on [private notes][system].py, whose
+    Ly-alpha chunk starts 2037 px from the end of a 65626-px grid against
+    max_chunk_len = 6614: a delta at 1792.268 A came back completely unbroadened while
+    1697-1721 A was convolved instead.
+    """
+    wave = np.arange(1200.0, 1320.0, 0.01)
+    z_wide = 1250.0 / 1215.6701 - 1.0     # a wide chunk, which sets max_chunk_len
+    z_edge = 1319.0 / 1215.6701 - 1.0     # a narrow chunk hard against the red end
+    windows = (LineWindowSet.uniform(tempnames=["LyA"], z=z_wide, vmin=-900.0, vmax=900.0)
+               + LineWindowSet.uniform(tempnames=["LyA"], z=z_edge, vmin=-100.0, vmax=100.0))
+    lsf = build_instrument_lsf(wave, windows)
+    assert max(lsf.chunk_starts) + lsf.max_chunk_len > lsf.n_wave, "not the pathological case"
+
+    i = int(np.argmin(np.abs(wave - 1319.0)))
+    flux = np.ones_like(wave)
+    flux[i] = 0.0
+    out = np.asarray(lsf(jnp.asarray(flux)))
+    assert out.shape == wave.shape
+    assert out[i] > 0.2, "delta in the end-of-grid chunk came back unconvolved"
+    assert int(np.sum(np.abs(out[i - 30:i + 30] - 1.0) > 1e-3)) > 5
+
+
+def test_stis_grating_override_selects_e230m():
+    """``stis_grating`` must override the legacy '< 2800 A -> G230M' rule.
+
+    That rule can never select E230M below 2800 A, yet tahr's own pixel-scale reference
+    (data/lsf/stis/of8g59020_x1d.fits) IS an E230M x1d spanning 1984.8-2820.3 A, and every
+    CUBS STIS coadd is E230M. ``None`` must still reproduce the legacy rule bit-for-bit so
+    configs written before this keyword stay on their validated path.
+    """
+    wave = np.arange(2000.0, 2300.0, 0.0326364)
+    z = 2054.82 / CATALOG.lookup("SiIV_1").lam0_aa - 1.0
+    windows = LineWindowSet.uniform(tempnames=["SiIV_1"], z=z, vmin=-300.0, vmax=300.0)
+    kw = dict(instrument_breakpoints_aa=(1100.0, 1900.0))
+
+    default = build_instrument_lsf(wave, windows, **kw)
+    forced_g = build_instrument_lsf(wave, windows, stis_grating="G230M", **kw)
+    forced_e = build_instrument_lsf(wave, windows, stis_grating="E230M", **kw)
+
+    # None == the legacy rule, exactly.
+    np.testing.assert_allclose(np.asarray(default.kernels), np.asarray(forced_g.kernels))
+    # E230M is a genuinely different, narrower kernel (R ~ 30000 against ~ 27000 here).
+    assert forced_e.kernel_lengths != forced_g.kernel_lengths
+    fwhm_e = _kernel_fwhm_px(np.asarray(forced_e.kernels)[0])
+    fwhm_g = _kernel_fwhm_px(np.asarray(forced_g.kernels)[0])
+    assert fwhm_e < fwhm_g
+
+
+def test_stis_grating_and_aperture_must_match():
+    """The two STIS gratings have different aperture vocabularies; a mismatch must raise."""
+    wave = np.arange(2000.0, 2300.0, 0.0326364)
+    z = 2054.82 / CATALOG.lookup("SiIV_1").lam0_aa - 1.0
+    windows = LineWindowSet.uniform(tempnames=["SiIV_1"], z=z, vmin=-300.0, vmax=300.0)
+    with pytest.raises(ValueError, match="aperture"):
+        build_instrument_lsf(wave, windows, stis_grating="E230M",
+                             stis_aperture_e230m="0.5",   # a G230M slit name
+                             instrument_breakpoints_aa=(1100.0, 1900.0))

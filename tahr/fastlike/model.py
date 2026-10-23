@@ -25,10 +25,11 @@ from scipy.linalg import solve_triangular
 from scipy.special import expit
 
 from ._constants import C_AS, C_KMS, PREFACTOR_TAU_CM2_HZ, SQRT_PI, THERMAL_B_COEF
-from .spec import FrozenModelSpec
+from .broadening_prior import derived_log_prior
+from .spec import FrozenModelSpec, JointFrozenSpec
 from .voigt import voigt_H
 
-__all__ = ["NumpyLogPosterior"]
+__all__ = ["NumpyLogPosterior", "JointNumpyLogPosterior", "make_log_posterior"]
 
 _TINY = 1e-300
 _LN10 = float(np.log(10.0))
@@ -147,6 +148,12 @@ class NumpyLogPosterior:
                               -np.log(np.abs(x) + _TINY), 0.0)
         return float(np.sum(lin_on_log) + np.sum(log_on_lin))
 
+    def _derived_prior(self, x):
+        """Priors on the derived (T, b_NT); -inf outside their rectangle."""
+        if not self.s.derived_broadening:
+            return 0.0
+        return float(derived_log_prior(self.s.derived_broadening, x, np))
+
     # -------------------------------------------------------------- absorption
     def _param(self, src, x):
         kind, val = src
@@ -162,6 +169,14 @@ class NumpyLogPosterior:
             b_o = self._param(br["b_other_src"], x)
             b_th = THERMAL_B_COEF * np.sqrt(T / ab.mass_amu)
             return np.sqrt(b_th * b_th + b_o * b_o)
+        if ab.broadening_kind == "grouped_thermal":
+            # mirrors tahr.broadening.GroupedThermalBroadening.b_per_line: one T per ion group,
+            # a shared non-thermal b_other
+            T_grp = np.array([self._param(sc, x) for sc in br["T_srcs"]])
+            T = T_grp[br["ion_to_group"]][ab.ion_idx]
+            b_o = self._param(br["b_other_src"], x)
+            b_th = THERMAL_B_COEF * np.sqrt(T / ab.mass_amu)
+            return np.sqrt(b_th * b_th + b_o * b_o)
         if ab.broadening_kind == "turb_frac":
             b_ref = self._param(br["b_ref_src"], x)
             f = self._param(br["f_turb_src"], x)
@@ -173,15 +188,35 @@ class NumpyLogPosterior:
             return np.full(ab.mass_amu.shape, br["b_kms"])
         raise ValueError(f"unsupported broadening kind {ab.broadening_kind!r}")
 
+    def _wave_tau(self, x):
+        """Observed wavelengths as seen by the OPTICAL DEPTH only.
+
+        Mirrors ``tahr.waveoffset.apply_wave_offsets`` + ``tahr/pipeline.py``:
+        ``lambda_tau = lambda * prod_j (1 + dv_j/c)`` inside each offset's range,
+        unchanged outside, offsets composing multiplicatively. The continuum and
+        the LSF deliberately keep using the UNSHIFTED ``wave_eval``, exactly as on
+        the JAX side — shifting them here would silently diverge from the model
+        this twin exists to mirror.
+        """
+        s = self.s
+        if not s.wave_offsets:
+            return s.wave_eval
+        factor = np.ones(s.wave_eval.shape[0])
+        for off in s.wave_offsets:
+            dv = self._param(off.dv_src, x)
+            factor[off.mask] *= 1.0 + dv / C_KMS
+        return s.wave_eval * factor
+
     def _absorption(self, x):
         s = self.s
+        wave_tau = self._wave_tau(x)
         tau = np.zeros(s.wave_eval.shape[0])
         for ab in s.absorbers:
             v = self._param(ab.v_src, x)
             N_ion = np.array([self._param(sc, x) for sc in ab.N_src])
             b_line = self._b_per_line(ab, x)
             opz = (1.0 + ab.z) * (1.0 + v / C_KMS)
-            nu_rest = C_AS / (s.wave_eval / opz)
+            nu_rest = C_AS / (wave_tau / opz)
             nu0 = C_AS / ab.lam0_aa
             sigma_D = b_line * nu0 / C_KMS
             a = ab.gamma_hz / (4.0 * np.pi * sigma_D)
@@ -247,34 +282,72 @@ class NumpyLogPosterior:
 
     # --------------------------------------------------------------------- LSF
     def _lsf_apply(self, flux_full, chunk_ids=None):
-        """Mirror InstrumentLSF.__call__: clamped fixed-size slices, pad-mode
+        """Mirror InstrumentLSF.__call__: OVERRUN-PADDED fixed-size slices, pad-mode
         fill of the over-read tail, per-chunk 'same' convolution, tail restore
-        from the ORIGINAL input, sequential writes in chunk order."""
+        from the ORIGINAL input, sequential writes in chunk order.
+
+        The padding is not cosmetic. This used to clamp the slice start to
+        ``n - max_chunk_len``, mirroring what the JAX operator did at the time. The JAX
+        side now PADS the working array by the overrun instead (``tahr/lsf.py``, the
+        ``overrun`` block in ``InstrumentLSF.__call__``, sliced back off at the return)
+        and this must match it exactly, or the two disagree whenever
+
+            max(chunk_starts) + max_chunk_len > n_wave
+
+        and agree bit-for-bit otherwise. A clamped start does three wrong things at once:
+        it convolves the WRONG pixels (those between the clamped and true start) with this
+        chunk's kernel, leaves the chunk's real pixels unconvolved, and restores ``orig``
+        over a later region -- undoing an earlier chunk's convolution.
+
+        This is easy to meet and not exotic: ``max_chunk_len`` is a GLOBAL maximum over
+        chunks, so one short trailing chunk (a spliced MIKE arm, or just a window near the
+        red end of a COS grid) inherits a slice length set by the widest chunk somewhere
+        else entirely. It cost J0154's joint COS+MIKE model 120 nats -- all of it on the
+        103 Mg II pixels -- and silently drifted [system]'s sampled posterior by tens of
+        nats while the single-point build check still passed.
+        """
         s = self.s
         n = flux_full.shape[0]
         L = s.max_chunk_len
-        out = flux_full.copy()
-        orig = flux_full
-        ids = range(len(s.chunk_starts)) if chunk_ids is None else chunk_ids
         edge = s.pad_mode == "edge"
+        # Pad by the overrun so no slice ever runs past the end, exactly as the JAX
+        # operator does. Computed over ALL chunks (not just ``chunk_ids``) so a subset
+        # call sees the same geometry as a full one.
+        overrun = (max(0, int(np.max(s.chunk_starts)) + L - n)
+                   if len(s.chunk_starts) else 0)
+        if overrun:
+            tail_fill = flux_full[-1] if edge else 1.0
+            work = np.concatenate(
+                [flux_full, np.full(overrun, tail_fill, dtype=flux_full.dtype)])
+        else:
+            work = flux_full
+        out = work.copy()
+        orig = work
+        ids = range(len(s.chunk_starts)) if chunk_ids is None else chunk_ids
         idx_L = np.arange(L)
         for c in ids:
-            s0 = int(s.chunk_starts[c])
-            start = min(max(s0, 0), n - L)           # lax.dynamic_slice clamp
+            start = int(s.chunk_starts[c])           # no clamp: `work` is long enough
             chunk = out[start:start + L].copy()
-            chunk_len = int(s.chunk_stops[c]) - s0
+            chunk_len = int(s.chunk_stops[c]) - start
             mask = idx_L < chunk_len
             fill = chunk[chunk_len - 1] if edge else 1.0
             chunk = np.where(mask, chunk, fill)
             conv = np.convolve(chunk, self._kernels[c], mode="same")
             corrected = np.where(mask, conv, orig[start:start + L])
             out[start:start + L] = corrected
-        return out
+        return out[:n] if overrun else out
 
     # -------------------------------------------------------------- likelihood
     def _one(self, y):
         x, logjac = self._y_to_x_and_logjac(y)
-        return self.loglike_from_x(x) + logjac + self._prior_correction(x)
+        dp = self._derived_prior(x)
+        if dp == -np.inf:
+            # Skip the Voigt entirely: the point is dead whatever the model says.
+            # A real speedup for the pool (dead corners are a third of the box at
+            # typical prior widths), and it is what the JAX side's
+            # jnp.where(isfinite(dp), ...) is written to match exactly.
+            return -np.inf
+        return self.loglike_from_x(x) + logjac + self._prior_correction(x) + dp
 
     def loglike_x(self, x):
         """Batched log-LIKELIHOOD on the sampling axis (no Jacobian, no prior
@@ -327,9 +400,13 @@ class NumpyLogPosterior:
             # (its domain bounds the input support), so convolve only those.
             conv = self._lsf_apply(zfull, chunk_ids=chunk_ids)
             for cc in chunk_ids:
-                s0 = int(s.chunk_starts[cc])
-                start = min(max(s0, 0), s.n_wave - s.max_chunk_len)
-                stop = start + s.max_chunk_len
+                # Same overrun rule as _lsf_apply: take the chunk's TRUE span, clipped to
+                # the grid, never a clamped start. With marginalize_continuum=True the
+                # whole line profile lives in these columns (c0_eval is zero at every
+                # masked pixel), so a clamped start here is what actually carried the
+                # 120-nat J0154 error.
+                start = int(s.chunk_starts[cc])
+                stop = min(start + s.max_chunk_len, s.n_wave)
                 colfull[start:stop] = conv[start:stop]
             M_sel[:, k] = (colfull - base)[s.sel_full]
         return self._marginal_ll(m0_full[s.sel_full], M_sel)
@@ -361,3 +438,43 @@ class NumpyLogPosterior:
             - r0.shape[0] * _HALF_LN_2PI
             + 0.5 * np.sum(np.log(W))
         )
+
+
+class JointNumpyLogPosterior:
+    """Sum of per-dataset :class:`NumpyLogPosterior` likelihoods over ONE parameter
+    vector, plus the (shared) transform Jacobian and prior terms — the twin of a
+    :class:`tahr.JointPipeline` log-posterior. Same call conventions."""
+
+    def __init__(self, spec: JointFrozenSpec):
+        self.s = spec
+        self.twins = [NumpyLogPosterior(sk) for sk in spec.specs]
+
+    def __call__(self, y):
+        y = np.asarray(y, np.float64)
+        if y.ndim == 1:
+            return self._one(y)
+        return np.array([self._one(row) for row in y], np.float64)
+
+    def _one(self, y):
+        t0 = self.twins[0]
+        x, logjac = t0._y_to_x_and_logjac(y)
+        dp = t0._derived_prior(x)
+        if dp == -np.inf:
+            return -np.inf
+        return self.loglike_from_x(x) + logjac + t0._prior_correction(x) + dp
+
+    def loglike_x(self, x):
+        x = np.asarray(x, np.float64)
+        if x.ndim == 1:
+            return self.loglike_from_x(x)
+        return np.array([self.loglike_from_x(row) for row in x], np.float64)
+
+    def loglike_from_x(self, x):
+        return float(sum(t.loglike_from_x(x) for t in self.twins))
+
+
+def make_log_posterior(spec):
+    """The NumPy log-posterior for a single or joint frozen spec."""
+    if isinstance(spec, JointFrozenSpec):
+        return JointNumpyLogPosterior(spec)
+    return NumpyLogPosterior(spec)

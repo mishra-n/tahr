@@ -37,7 +37,8 @@ if TYPE_CHECKING:  # pragma: no cover
     # samples_raw, free_param_names, diagnostics, ...); aliased for the hints.
     from .mcmc.result import MCMCResult as NUTSResult
 
-__all__ = ["plot_ion_panels", "plot_corner", "plot_nuts_diagnostics"]
+__all__ = ["plot_ion_panels", "plot_joint_line_panels", "plot_corner",
+           "plot_nuts_diagnostics"]
 
 # Component-overlay colours for plot_ion_panels, chosen to stay distinct from
 # the total-model curve (red) and the data (black).
@@ -92,12 +93,15 @@ def _draw_panel(
     tempname: str,
     component_specs: Sequence = (),
     model_draws=None,
+    shade_excluded: bool = True,
+    bin_by: int = 1,
 ):
     """Draw the data + model + mask shading for one (line, z) panel.
 
-    ``component_specs`` is an optional sequence of ``(label, color, model)``
-    triples; each component model is overplotted as a thin coloured line
-    beneath the total model.
+    ``component_specs`` is an optional sequence of ``(label, color, linestyle,
+    model)`` tuples; each component model is overplotted as a thin coloured line
+    beneath the total model. The linestyle separates the system's own components
+    (solid) from blends and interlopers (dashed).
     """
     lam_center = lam_rest * (1.0 + z)
     v = (wave_aa - lam_center) / lam_center * C_KMS
@@ -115,9 +119,44 @@ def _draw_panel(
     mw = model_full[in_view]
     mask_w = mask[in_view]
 
-    ax.fill_between(vw, fw - sw, fw + sw, step="mid",
+    # Everything the likelihood does NOT see, shaded full height: outside the
+    # window entirely, or inside an Exclude() cut-out.
+    if shade_excluded and not mask_w.all():
+        off = (~mask_w).astype(int)
+        e_off = np.diff(off, prepend=0, append=0)
+        for s_i, e_i in zip(np.where(e_off == 1)[0], np.where(e_off == -1)[0]):
+            ax.axvspan(vw[s_i], vw[min(e_i - 1, len(vw) - 1)],
+                       color="0.45", alpha=0.20, lw=0, zorder=0.4)
+
+    # Data may be binned for display; the MODEL curves stay on the full grid, so
+    # keep vw/fw/sw untouched and draw from separate arrays.
+    v_dat, f_dat, s_dat = vw, fw, sw
+    if bin_by > 1 and vw.size >= bin_by:
+        # Low-S/N arms (FUSE) are unreadable per pixel. Bin the DATA only; the
+        # unbinned data stay behind in light grey so nothing is hidden.
+        ax.step(vw, fw, where="mid", color="0.78", lw=0.4)
+        k = (vw.size // bin_by) * bin_by
+        r = lambda a: np.asarray(a)[:k].reshape(-1, bin_by)   # noqa: E731
+        fw_b = np.where(np.isfinite(sw), fw, np.nan)   # masked px must not bias a bin
+        sw_b = np.where(np.isfinite(sw), sw, np.nan)
+        with np.errstate(invalid="ignore"):
+            v_dat = np.nanmean(r(vw), axis=1)
+            f_dat = np.nanmean(r(fw_b), axis=1)
+            n_ok = np.maximum(np.sum(np.isfinite(r(sw_b)), axis=1), 1)
+            s_dat = np.sqrt(np.nansum(r(sw_b) ** 2, axis=1)) / n_ok
+    ax.fill_between(v_dat, f_dat - s_dat, f_dat + s_dat, step="mid",
                     color="gray", alpha=0.3, edgecolor="none")
-    ax.step(vw, fw, where="mid", color="black", lw=0.7, alpha=0.95)
+    ax.step(v_dat, f_dat, where="mid", color="black", lw=0.7, alpha=0.95)
+    # Data-quality mask: a non-finite sigma is how a pixel is excluded from the fit
+    # while being kept in the spectrum (least_squares_fit gives it weight 0). Show
+    # them, so a masked pixel is visible rather than silently absent.
+    dq = ~np.isfinite(sw)
+    if dq.any():
+        ax.plot(vw[dq], np.nan_to_num(fw[dq], nan=0.0), linestyle="none",
+                marker="x", ms=5, mew=1.4, color="tab:red", zorder=6,
+                label="masked (sigma not finite)")
+        for vv in vw[dq]:
+            ax.axvline(vv, color="tab:red", lw=0.8, alpha=0.35, zorder=0.6)
     # Posterior band, drawn UNDER the model curves: 68% and 95% of the draws.
     if model_draws is not None and len(model_draws):
         dw = np.asarray(model_draws)[:, in_view]
@@ -126,8 +165,8 @@ def _draw_panel(
                             np.percentile(dw, hi_q, axis=0),
                             color="tab:purple", alpha=alpha, lw=0, zorder=1.5)
     # Individual absorber contributions (thin), then the total model on top.
-    for _label, color, comp in component_specs:
-        ax.plot(vw, comp[in_view], color=color, lw=0.8, alpha=0.85)
+    for _label, color, style, comp in component_specs:
+        ax.plot(vw, comp[in_view], color=color, lw=0.8, alpha=0.85, ls=style)
     ax.plot(vw, mw, color="tab:red", lw=1.4, alpha=0.9)
     # Mask shading bar at top
     if mask_w.any():
@@ -164,14 +203,17 @@ def plot_ion_panels(
     *,
     main_absorber_indices: Sequence[int] = (0,),
     show_components: bool = False,
+    component_indices: Sequence[int] | None = None,
     model_draws=None,
     normalize_by=None,
+    shade_excluded: bool = True,
+    bin_by=None,
     normalize: bool | None = None,
     vrange_kms: float = 300.0,
     cols: int = 3,
     width_per_col: float = 3.6,
     height_per_row: float = 1.7,
-    save_path: str | None = None,
+    save_path: "str | Sequence[str] | None" = None,
     suptitle: str | None = None,
     catalog=None,
 ) -> plt.Figure:
@@ -205,18 +247,40 @@ def plot_ion_panels(
         zero), and harmless for already-normalized data, where the continuum is
         ≈1. Pass ``False`` to plot the raw values.
     show_components : bool, default False
-        If True, overplot each main absorber's *individual* model contribution
+        If True, overplot each absorber's *individual* model contribution
         — ``LSF(exp(-τ_i) · continuum)`` — as a thin coloured line on every
         panel, with a figure legend keyed by absorber index and fitted
         velocity. The total model remains the thick red curve.
+    component_indices : sequence of int, optional
+        Which absorbers to overplot under ``show_components``. Default (None)
+        is **every** absorber in the pipeline, blends and interlopers included:
+        a panel that draws only the science components leaves the reader unable
+        to tell which part of a deep line is the system and which is a
+        contaminant, which is exactly the judgement these figures exist to
+        support. Absorbers outside ``main_absorber_indices`` are drawn dashed
+        and labelled, with their redshift shown when it differs from the
+        system's. Pass an explicit sequence to restrict the overlay.
     vrange_kms : float, default 300.0
         Half-width of the velocity x-axis on each panel.
     cols : int, default 3
         Number of columns in each section.
     width_per_col, height_per_row : float
         Per-panel sizing for the figure (in inches).
+    bin_by : int or callable, optional
+        Bin the plotted DATA by this factor (the model is left at full resolution
+        and the unbinned data are drawn behind in light grey). Pass an int to bin
+        every panel, or a callable ``observed_wavelength_aa -> int`` to bin only
+        some — e.g. ``lambda lam: 5 if lam < 1140 else 1`` to bin a low-S/N FUSE
+        arm while leaving COS and MIKE per-pixel.
+    shade_excluded : bool, default True
+        Shade every in-view pixel the likelihood does NOT see — outside the fit
+        window, or inside an ``Exclude()`` cut-out — in full-height grey, so the
+        mask is readable directly off the fit figure. The blue bar along the top
+        marks the complement (the pixels actually fitted).
     save_path : str, optional
         If given, ``fig.savefig(save_path, dpi=140, bbox_inches="tight")``.
+        May also be a sequence of paths -- the figure is rendered once and
+        written to each, so ("x.pdf", "x.png") gives both formats.
     suptitle : str, optional
     catalog : LineCatalog, optional
         Defaults to :data:`tahr.atomic.CATALOG`.
@@ -241,20 +305,35 @@ def plot_ion_panels(
     mask = np.asarray(windows.to_pixel_mask(wave), dtype=bool)
 
     # Optionally evaluate each main absorber's individual model contribution.
-    component_specs: list[tuple[str, str, np.ndarray]] = []
+    component_specs: list[tuple[str, str, str, np.ndarray]] = []
     if show_components:
-        for j, idx in enumerate(main_absorber_indices):
+        idxs = (list(range(len(pipeline.absorbers))) if component_indices is None
+                else list(component_indices))
+        main_set = {i for i in main_absorber_indices}
+        # The system redshift, for deciding which absorbers need their z spelled out.
+        main_z = next((float(pipeline.absorbers[i].z) for i in main_absorber_indices
+                       if 0 <= i < len(pipeline.absorbers)), None)
+        for j, idx in enumerate(idxs):
             if not (0 <= idx < len(pipeline.absorbers)):
                 continue
-            a = pipeline.absorbers[idx]
+            absorber = pipeline.absorbers[idx]
             solo = AbsorptionPipeline(
-                absorbers=(a,), continuum=pipeline.continuum, lsf=pipeline.lsf
+                absorbers=(absorber,), continuum=pipeline.continuum, lsf=pipeline.lsf
             )
-            v_i = float(bounded(jnp.asarray(a.v_raw), a.v_lo, a.v_hi))
-            color = _COMPONENT_COLORS[j % len(_COMPONENT_COLORS)]
-            component_specs.append(
-                (f"abs {idx}  v={v_i:+.0f}", color, _evaluate_model(solo, wave))
-            )
+            v_i = float(bounded(jnp.asarray(absorber.v_raw),
+                                absorber.v_lo, absorber.v_hi))
+            z_i = float(absorber.z)
+            is_main = idx in main_set
+            label = f"abs {idx}  v={v_i:+.0f}"
+            if not is_main:
+                label += ("  [blend]" if main_z is not None and abs(z_i - main_z) < 1e-6
+                          else f"  z={z_i:.4f}")
+            component_specs.append((
+                label,
+                _COMPONENT_COLORS[j % len(_COMPONENT_COLORS)],
+                "-" if is_main else "--",
+                _evaluate_model(solo, wave),
+            ))
 
     # Display normalization. The continuum-only model — the pipeline with no
     # absorbers, i.e. LSF(continuum) — is exactly "what the model predicts with
@@ -276,7 +355,8 @@ def plot_ion_panels(
         flux = flux / denom
         sigma = sigma / denom
         model = model / denom
-        component_specs = [(lbl, col, m / denom) for lbl, col, m in component_specs]
+        component_specs = [(lbl, col, st, m / denom)
+                           for lbl, col, st, m in component_specs]
         if model_draws is not None:
             model_draws = np.asarray(model_draws) / denom[None, :]
 
@@ -328,6 +408,9 @@ def plot_ion_panels(
                 lam_rest=lam_rest, z=float(w.z),
                 vrange_kms=vrange_kms, tempname=w.tempname,
                 component_specs=component_specs, model_draws=model_draws,
+                shade_excluded=shade_excluded,
+                bin_by=(int(bin_by(lam_rest * (1.0 + float(w.z))))
+                        if callable(bin_by) else int(bin_by or 1)),
             )
             if (r == rows_main - 1 if kind == "main" else r == rows_cont - 1) and c == cols // 2:
                 ax.set_xlabel(f"v − v₀ [km/s]", fontsize=9)
@@ -365,19 +448,24 @@ def plot_ion_panels(
         row_offset = r + 1
 
     if component_specs:
-        handles = [Line2D([0], [0], color=col, lw=1.6)
-                   for _, col, _ in component_specs]
+        handles = [Line2D([0], [0], color=col, lw=1.6, ls=st)
+                   for _, col, st, _ in component_specs]
         handles.append(Line2D([0], [0], color="tab:red", lw=1.8))
-        labels = [lab for lab, _, _ in component_specs] + ["total model"]
+        labels = [lab for lab, _, _, _ in component_specs] + ["total model"]
+        # Cap the columns: with every absorber overplotted this legend can carry a
+        # dozen entries, and one row of twelve runs off both sides of the figure.
         fig.legend(handles, labels, loc="lower center",
-                   bbox_to_anchor=(0.5, 1.0), ncol=len(handles),
+                   bbox_to_anchor=(0.5, 1.0), ncol=min(len(handles), 6),
                    fontsize=8, frameon=False)
 
     if suptitle:
         fig.suptitle(suptitle, y=0.995, fontsize=12)
 
     if save_path:
-        fig.savefig(save_path, dpi=140, bbox_inches="tight")
+        # One figure, one render, N files: matplotlib picks the writer off each
+        # extension, so passing ("x.pdf", "x.png") emits both without replotting.
+        for _p in ([save_path] if isinstance(save_path, str) else save_path):
+            fig.savefig(_p, dpi=140, bbox_inches="tight")
     return fig
 
 
@@ -385,6 +473,103 @@ def plot_ion_panels(
 # NUTS corner + diagnostics — implementation lives here, but it imports
 # corner / arviz lazily so the rest of the package is usable without them.
 # ----------------------------------------------------------------------------
+
+
+def plot_joint_line_panels(
+    pipeline,
+    spectra: Sequence[Spectrum],
+    windows: Sequence[LineWindowSet],
+    *,
+    tempnames: Sequence[str],
+    z: float,
+    datasets: Sequence[str] | None = None,
+    bin_by: int = 1,
+    vrange_kms: float = 400.0,
+    cols: int = 3,
+    width_per_col: float = 4.2,
+    height_per_row: float = 2.4,
+    ylim: tuple[float, float] = (-0.2, 1.5),
+    save_path: "str | Sequence[str] | None" = None,
+    suptitle: str | None = None,
+    catalog=None,
+) -> plt.Figure:
+    """Overlay every dataset of a :class:`tahr.JointPipeline` under each transition.
+
+    One panel per ``tempname`` at redshift ``z``; inside it, each dataset whose
+    fitted pixels reach within ±``vrange_kms`` of the line is drawn in its own colour:
+    data (binned by ``bin_by``) and that dataset's model, both divided by the
+    dataset's continuum-only model ``LSF(continuum)``. The velocity axis is the
+    ABSORBER frame -- each dataset's fitted wavelength offsets are removed -- so
+    channels that agree with the shared model line up. Use
+    :func:`plot_ion_panels` on ``pipeline.view(k)`` for the full per-dataset
+    figure (components, masks, contaminants).
+    """
+    from .joint import is_joint
+    from .waveoffset import apply_wave_offsets
+
+    if not is_joint(pipeline):
+        raise TypeError("plot_joint_line_panels needs a JointPipeline")
+    catalog = CATALOG if catalog is None else catalog
+    labels = list(pipeline.labels)
+    use = list(range(len(labels))) if datasets is None else [labels.index(d) for d in datasets]
+    colors = plt.rcParams["axes.prop_cycle"].by_key()["color"]
+
+    evals = {}
+    for k in use:
+        view = pipeline.view(k)
+        wave = np.asarray(spectra[k].wave_aa, np.float64)
+        model = _evaluate_model(view, wave)
+        if view.continuum is not None:
+            cont = _evaluate_model(AbsorptionPipeline(absorbers=(), continuum=view.continuum,
+                                                      lsf=view.lsf), wave)
+        else:
+            cont = np.ones_like(wave)
+        wave_abs = np.asarray(apply_wave_offsets(jnp.asarray(wave), view.wave_offsets))
+        mask = np.asarray(windows[k].to_pixel_mask(wave), bool)
+        evals[k] = (wave_abs, np.asarray(spectra[k].flux, np.float64) / cont, model / cont, mask)
+
+    n = len(tempnames)
+    rows = max(1, math.ceil(n / cols))
+    fig, axes = plt.subplots(rows, min(cols, n), squeeze=False,
+                             figsize=(width_per_col * min(cols, n), height_per_row * rows))
+    for ax, tn in zip(axes.ravel(), tempnames):
+        lam_c = catalog.lookup(tn).lam0_aa * (1.0 + z)
+        handles = []
+        for j, k in enumerate(use):
+            wave_abs, fn, mn, mask = evals[k]
+            v = (wave_abs - lam_c) / lam_c * C_KMS
+            sel = np.abs(v) <= vrange_kms
+            if not (sel & mask).any():
+                continue
+            col = colors[j % len(colors)]
+            vv, ff = v[sel], np.where(mask[sel], fn[sel], np.nan)
+            if bin_by > 1:
+                nb = len(vv) // bin_by * bin_by
+                vv = vv[:nb].reshape(-1, bin_by).mean(1)
+                ff = np.nanmean(ff[:nb].reshape(-1, bin_by), 1)
+            ax.step(vv, ff, where="mid", color=col, lw=0.8, alpha=0.75)
+            ax.plot(v[sel], mn[sel], color=col, lw=1.6)
+            handles.append(Line2D([], [], color=col, lw=1.6, label=labels[k]))
+        ax.axhline(1.0, color="0.6", lw=0.5, ls=":")
+        ax.axhline(0.0, color="0.6", lw=0.5, ls=":")
+        ax.axvline(0.0, color="0.6", lw=0.5)
+        ax.set_xlim(-vrange_kms, vrange_kms)
+        ax.set_ylim(*ylim)
+        ax.set_title(f"{tn}  ({catalog.lookup(tn).lam0_aa:.2f} Å)", fontsize=9)
+        ax.set_xlabel("v (absorber frame) [km/s]", fontsize=8)
+        ax.tick_params(labelsize=7)
+        if handles:
+            ax.legend(handles=handles, fontsize=7, loc="lower left")
+    for ax in axes.ravel()[n:]:
+        ax.set_visible(False)
+    axes[0][0].set_ylabel("flux / continuum", fontsize=8)
+    if suptitle:
+        fig.suptitle(suptitle, fontsize=11)
+    fig.tight_layout()
+    if save_path is not None:
+        for p in ([save_path] if isinstance(save_path, str) else list(save_path)):
+            fig.savefig(p, dpi=140, bbox_inches="tight")
+    return fig
 
 
 def _lazy_corner():
@@ -433,7 +618,7 @@ def plot_corner(
     *,
     params: Sequence[str] | None = None,
     physical: bool = True,
-    save_path: str | None = None,
+    save_path: "str | Sequence[str] | None" = None,
     **corner_kwargs,
 ) -> plt.Figure:
     """Corner plot of NUTS posterior samples.
@@ -485,7 +670,10 @@ def plot_corner(
     defaults.update(corner_kwargs)
     fig = corner.corner(sample_mat, **defaults)
     if save_path:
-        fig.savefig(save_path, dpi=140, bbox_inches="tight")
+        # One figure, one render, N files: matplotlib picks the writer off each
+        # extension, so passing ("x.pdf", "x.png") emits both without replotting.
+        for _p in ([save_path] if isinstance(save_path, str) else save_path):
+            fig.savefig(_p, dpi=140, bbox_inches="tight")
     return fig
 
 
@@ -512,7 +700,7 @@ def _pretty_label(name: str, *, physical: bool) -> str:
 def plot_nuts_diagnostics(
     nuts_result: "NUTSResult",
     *,
-    save_path: str | None = None,
+    save_path: "str | Sequence[str] | None" = None,
     max_params_in_trace: int = 12,
 ) -> plt.Figure:
     """Convergence + acceptance + walker-movement diagnostics figure.
@@ -621,5 +809,8 @@ def plot_nuts_diagnostics(
 
     fig.suptitle("NUTS diagnostics", fontsize=12, y=0.995)
     if save_path:
-        fig.savefig(save_path, dpi=140, bbox_inches="tight")
+        # One figure, one render, N files: matplotlib picks the writer off each
+        # extension, so passing ("x.pdf", "x.png") emits both without replotting.
+        for _p in ([save_path] if isinstance(save_path, str) else save_path):
+            fig.savefig(_p, dpi=140, bbox_inches="tight")
     return fig

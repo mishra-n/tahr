@@ -638,3 +638,133 @@ def test_mosaic_overlapping_pieces_still_sum_deviations():
     wj = jnp.asarray(wave)
     expected = 1.0 + np.asarray(p1(wj)) + np.asarray(p2(wj))   # deviation-sum form
     np.testing.assert_allclose(np.asarray(mosaic(wj)), expected, rtol=1e-12, atol=1e-15)
+
+
+# --- mosaic_from_windows: the scale="local" level at low S/N -----------------------
+
+
+def _poisson_spectrum(rate, bkg, *, n=200_000, seed=0, calib=1e-15):
+    """O VI 1031.9 at z=0 on a flat continuum of ``rate`` counts/px over a background
+    of ``bkg`` counts/px, background-subtracted (zero-count pixels go negative) and
+    flux-calibrated, with a smoothed (constant) error — the FUSE LiF regime.
+    Returns ``(spectrum, windows, truth)``."""
+    lam0 = CATALOG.lookup("OVI_1").lam0_aa
+    wave = lam0 * (1.0 + np.linspace(-450.0, 450.0, n) / C_KMS)
+    v = (wave / lam0 - 1.0) * C_KMS
+    transmission = np.exp(-3.0 * np.exp(-((v / 30.0) ** 2)))
+    counts = np.random.default_rng(seed).poisson(rate * transmission + bkg)
+    flux = (counts - bkg) * calib
+    sigma = np.full(n, np.sqrt(rate + bkg) * calib)
+    win = LineWindowSet.per_line(tempnames=["OVI_1"], z=0.0, default_half_kms=200.0)
+    return Spectrum.from_arrays(wave, flux, sigma), win, rate * calib
+
+
+def _out_of_core(spec, core_kms=150.0):
+    v = (spec.wave_aa / CATALOG.lookup("OVI_1").lam0_aa - 1.0) * C_KMS
+    return (np.abs(v) > core_kms) & (np.abs(v) <= 350.0)   # 200 km/s window + 150 pad
+
+
+def _box_centre(piece):
+    return 0.5 * (piece.coef_bounds[0] + piece.coef_bounds[1])
+
+
+@pytest.mark.parametrize("rate,bkg", [(0.5, 0.7), (0.7, 0.5), (1.0, 0.4)])
+def test_local_level_p90_high_median_low_mean_unbiased_at_low_counts(rate, bkg):
+    """At ~0.5-1 count/px with 25-30% zero-count pixels the 90th-percentile level is
+    set by the noise (its box excludes the continuum), the out-of-core median is
+    biased low, and level="mean" is within a few % — box centre and Gaussian prior
+    centre alike."""
+    from tahr.linear_marginal import ContinuumPrior, continuum_prior_arrays
+
+    spec, win, truth = _poisson_spectrum(rate, bkg)
+    assert 0.2 < np.mean(spec.flux < 0) < 0.35
+
+    p90 = mosaic_from_windows(spec, win, scale="local").pieces[0]
+    assert _box_centre(p90) / truth > 1.5
+    assert p90.coef_bounds[0] > truth                  # the (0.7, 1.3) box excludes truth
+
+    assert np.median(spec.flux[_out_of_core(spec)]) / truth < 0.85
+
+    mean = mosaic_from_windows(spec, win, scale="local", level="mean")
+    piece = mean.pieces[0]
+    assert abs(_box_centre(piece) / truth - 1.0) < 0.03
+    assert piece.coef_bounds[0] < truth < piece.coef_bounds[1]
+    mu, _, _ = continuum_prior_arrays(mean, ContinuumPrior(sigma_frac=0.08))
+    assert np.all(np.abs(mu / truth - 1.0) < 0.03)
+    # knots seeded flat at the level, not at a noise-set local percentile
+    vals = np.asarray(bounded(piece.knot_coef_raw, *piece.coef_bounds))
+    np.testing.assert_allclose(vals, _box_centre(piece), rtol=1e-9)
+
+    auto = mosaic_from_windows(spec, win, scale="local", level="auto").pieces[0]
+    assert auto.coef_bounds == piece.coef_bounds
+    np.testing.assert_array_equal(np.asarray(auto.knot_coef_raw),
+                                  np.asarray(piece.knot_coef_raw))
+
+
+def test_local_level_high_snr_unchanged():
+    """At S/N 40 the default stays the 90th percentile of the domain bit-for-bit
+    (existing fits reproduce), level="auto" picks it, and both it and the mean
+    sit on the continuum."""
+    lam0 = CATALOG.lookup("OVI_1").lam0_aa
+    wave = lam0 * (1.0 + np.linspace(-450.0, 450.0, 4000) / C_KMS)
+    v = (wave / lam0 - 1.0) * C_KMS
+    truth = 2.0e-14
+    clean = truth * np.exp(-3.0 * np.exp(-((v / 30.0) ** 2)))
+    flux = clean + np.random.default_rng(3).normal(0.0, truth / 40.0, wave.size)
+    spec = Spectrum.from_arrays(wave, flux, np.full(wave.size, truth / 40.0))
+    win = LineWindowSet.per_line(tempnames=["OVI_1"], z=0.0, default_half_kms=200.0)
+
+    default = mosaic_from_windows(spec, win, scale="local").pieces[0]
+    lo, hi = default._domain_aa()
+    f90 = float(np.percentile(flux[(wave >= lo) & (wave <= hi)], 90.0))
+    assert default.coef_bounds == (0.7 * f90, 1.3 * f90)
+    legacy = piece_from_spectrum(
+        spec, rest_wavelength_aa=default.rest_wavelength_aa, z=0.0,
+        velocity_domain_kms=default.velocity_domain_kms, n_interior_knots=3,
+        coef_bounds=(0.7 * f90, 1.3 * f90), init="local_upper", init_fallback=f90)
+    np.testing.assert_array_equal(np.asarray(default.knot_coef_raw),
+                                  np.asarray(legacy.knot_coef_raw))
+
+    auto = mosaic_from_windows(spec, win, scale="local", level="auto").pieces[0]
+    assert auto.coef_bounds == default.coef_bounds
+    np.testing.assert_array_equal(np.asarray(auto.knot_coef_raw),
+                                  np.asarray(default.knot_coef_raw))
+
+    assert abs(_box_centre(default) / truth - 1.0) < 0.05
+    mean = mosaic_from_windows(spec, win, scale="local", level="mean").pieces[0]
+    assert abs(_box_centre(mean) / truth - 1.0) < 0.01
+
+
+def test_local_level_mean_skips_window_gaps_and_unusable_pixels():
+    """A contaminant masked out as a gap between a window's velocity ranges, and
+    σ = inf pixels (airglow), do not enter the mean level."""
+    lam0 = CATALOG.lookup("OVI_1").lam0_aa
+    wave = lam0 * (1.0 + np.linspace(-500.0, 600.0, 5000) / C_KMS)
+    v = (wave / lam0 - 1.0) * C_KMS
+    flux = np.where((v > 220.0) & (v < 280.0), 0.0, 1.0e-14)     # saturated interloper
+    sigma = np.full(wave.size, 1.0e-16)
+    sigma[(v > -330.0) & (v < -280.0)] = np.inf
+    flux[(v > -330.0) & (v < -280.0)] = 5.0e-14                    # airglow spike
+    spec = Spectrum.from_arrays(wave, flux, sigma)
+    win = LineWindowSet.per_line(tempnames=["OVI_1"], z=0.0, default_half_kms=200.0,
+                                 overrides={"OVI_1": [(-200.0, 200.0), (300.0, 400.0)]})
+    piece = mosaic_from_windows(spec, win, scale="local", level="mean",
+                                level_core_kms=(-50.0, 50.0)).pieces[0]
+    assert _box_centre(piece) == pytest.approx(1.0e-14, rel=1e-12)
+
+
+def test_local_level_validation():
+    spec, win, _ = _poisson_spectrum(0.7, 0.5, n=20_000)
+    with pytest.raises(ValueError, match="level"):
+        mosaic_from_windows(spec, win, scale="local", level="median")
+    with pytest.warns(UserWarning, match="init='local_upper'"):
+        mosaic_from_windows(spec, win, scale="local", level="mean", init="local_upper")
+    neg = Spectrum.from_arrays(spec.wave_aa, -np.abs(spec.flux), spec.sigma)
+    with pytest.raises(ValueError, match="not positive"):
+        mosaic_from_windows(neg, win, scale="local", level="mean")
+    with pytest.raises(ValueError, match="no usable pixel"):
+        mosaic_from_windows(spec, win, scale="local", level="mean", level_core_kms=400.0)
+    # level only acts on scale="local"
+    a = mosaic_from_windows(spec, win).pieces[0]
+    b = mosaic_from_windows(spec, win, level="mean").pieces[0]
+    assert a.coef_bounds == b.coef_bounds

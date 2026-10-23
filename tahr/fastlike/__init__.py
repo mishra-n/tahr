@@ -9,14 +9,19 @@ pools spawn at first op, and workers never run one). The jax-side builder that
 produces a :class:`FrozenModelSpec` lives in ``tahr.mcmc.backends``.
 """
 
-from .model import NumpyLogPosterior
+from .broadening_prior import DerivedBroadeningPrior
+from .model import JointNumpyLogPosterior, NumpyLogPosterior, make_log_posterior
 from .pool import NumpyPoolBackend
-from .spec import AbsorberSpec, FrozenModelSpec, MarginalContinuumSpec
+from .spec import AbsorberSpec, FrozenModelSpec, JointFrozenSpec, MarginalContinuumSpec
 
 __all__ = [
     "NumpyLogPosterior",
+    "JointNumpyLogPosterior",
+    "make_log_posterior",
+    "DerivedBroadeningPrior",
     "NumpyPoolBackend",
     "FrozenModelSpec",
+    "JointFrozenSpec",
     "AbsorberSpec",
     "MarginalContinuumSpec",
 ]

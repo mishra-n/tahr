@@ -96,6 +96,9 @@ class SamplerOutput:
     n_steps_run: int | None = None    # true sampler steps actually taken
     burn_used: int | None = None      # true-step burn actually discarded
     controller: dict | None = None    # per-window history + convergence verdict
+    # the ensemble's final state in y-space (n_walkers, n_params): what init_y needs to
+    # CONTINUE this chain in a later run (the stored chain may be thinned)
+    final_y: np.ndarray | None = None
 
 
 class EmceeSampler:
@@ -104,7 +107,8 @@ class EmceeSampler:
     def run(self, problem, *, n_walkers, n_steps, burn, seed, init_jitter=0.3,
             init_from_pipeline=True, moves="de", progress=False,
             store_log_prob=False, n_processes=None, pool_inputs=None,
-            convergence=None, log_prob_backend=None) -> SamplerOutput:
+            convergence=None, log_prob_backend=None, init_y=None,
+            merged_check_fn=None, checkpoint_fn=None) -> SamplerOutput:
         import emcee
 
         n = problem.n_params
@@ -119,17 +123,45 @@ class EmceeSampler:
 
         try:
             rng = np.random.default_rng(seed)
-            if init_from_pipeline:
+            if init_y is not None:
+                # Warm start: continue from an existing ensemble state (e.g. the
+                # last step of a previous chain). Skips burn-in entirely when the
+                # sampled-parameter vector is unchanged.
+                p0 = np.asarray(init_y, dtype=float)
+                if p0.shape != (n_walkers, n):
+                    raise ValueError(
+                        f"init_y must be (n_walkers, n_params) = {(n_walkers, n)}, "
+                        f"got {p0.shape}")
+            elif init_from_pipeline:
                 p0 = problem.y_init[None, :] + init_jitter * rng.standard_normal((n_walkers, n))
             else:
                 # draw uniformly across the axis box, mapped to y
                 p0 = init_jitter * rng.standard_normal((n_walkers, n))
-            # fully-smooth target => every y is finite; assert as a guard
+            # The box/ordering scheme alone gives a fully-smooth target, but a
+            # derived (T, b_NT) prior is exactly zero outside its rectangle --
+            # and the sampling box only ENCLOSES that rectangle, so a jittered
+            # walker can legally land at -inf. Pull those back toward y_init,
+            # which build_problem projects inside the support.
             lp0 = log_prob(p0)
+            if getattr(problem, "derived_broadening", ()) and init_from_pipeline:
+                for _ in range(20):                       # 2^-20 ~ 1e-6 x jitter
+                    bad_mask = ~np.isfinite(lp0)
+                    if not bad_mask.any():
+                        break
+                    p0[bad_mask] = (problem.y_init[None, :]
+                                    + 0.5 * (p0[bad_mask] - problem.y_init[None, :]))
+                    lp0 = log_prob(p0)
             if not np.all(np.isfinite(lp0)):
                 bad = int(np.sum(~np.isfinite(lp0)))
+                extra = ""
+                if getattr(problem, "derived_broadening", ()):
+                    fills = ", ".join(f"{t.fill_fraction:.2f}"
+                                      for t in problem.derived_broadening)
+                    extra = (f" A derived (T, b_NT) prior is active (box fill {fills});"
+                             " it is -inf outside its rectangle. Check that the prior"
+                             " bounds contain the least-squares solution.")
                 raise RuntimeError(f"{bad}/{n_walkers} initial walkers have non-finite log-prob "
-                                   "(unexpected for the smooth box/ordering scheme)")
+                                   f"(unexpected for the smooth box/ordering scheme).{extra}")
 
             sampler = emcee.EnsembleSampler(n_walkers, n, log_prob, vectorize=True,
                                             moves=_resolve_moves(moves))
@@ -148,7 +180,8 @@ class EmceeSampler:
 
                 chain_post, burn_stored, report = run_windowed(
                     sampler, p0, cfg, param_names=problem.param_names,
-                    compute_diagnostics_fn=_diag, progress=progress)
+                    compute_diagnostics_fn=_diag, progress=progress,
+                    merged_check_fn=merged_check_fn, checkpoint_fn=checkpoint_fn)
                 wall = time.perf_counter() - t0
                 thin = report["thin"]
                 chain_y = np.transpose(chain_post, (1, 0, 2))       # (nw, n_post, n)
@@ -161,7 +194,8 @@ class EmceeSampler:
                     n_eval=int(n_walkers * report["true_steps"]), log_prob=lp,
                     wall_s=wall, name=self.name,
                     n_steps_run=int(report["true_steps"]),
-                    burn_used=int(burn_stored * thin), controller=report)
+                    burn_used=int(burn_stored * thin), controller=report,
+                    final_y=np.asarray(sampler.get_last_sample().coords, dtype=float))
 
             sampler.run_mcmc(p0, n_steps, progress=progress)
             wall = time.perf_counter() - t0
@@ -177,7 +211,8 @@ class EmceeSampler:
         return SamplerOutput(
             chain_y=chain_y, accept_fraction=float(np.mean(sampler.acceptance_fraction)),
             n_eval=int(n_walkers * n_steps), log_prob=lp, wall_s=wall, name=self.name,
-            n_steps_run=int(n_steps), burn_used=int(burn))
+            n_steps_run=int(n_steps), burn_used=int(burn),
+            final_y=np.asarray(sampler.get_last_sample().coords, dtype=float))
 
 
 SAMPLER_REGISTRY = {"emcee": EmceeSampler}

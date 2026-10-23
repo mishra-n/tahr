@@ -38,6 +38,7 @@ from .bijectors import (
     log_bounded_inv,
     monotone_increasing,
 )
+from .constraints import ColumnCoupling, ColumnRank
 from .broadening import (
     Broadening,
     FrozenBroadening,
@@ -47,6 +48,8 @@ from .broadening import (
     TurbFractionBroadening,
     turbfrac_to_b_turb,
     turbfrac_to_T,
+    physical_to_turbfrac_box,
+    pipeline_to_turbfrac,
 )
 from .continuum import (
     ContinuumMosaic,
@@ -71,6 +74,7 @@ from .mcmc import (
     ConvergenceConfig,
     GenericOrder,
     MCMCResult,
+    BroadeningPrior,
     ParamPrior,
     PriorSpec,
     VelocityOrder,
@@ -79,7 +83,10 @@ from .mcmc import (
     physical_samples_summary,
 )
 from .pipeline import AbsorptionPipeline
-from .plotting import plot_corner, plot_ion_panels, plot_nuts_diagnostics
+from .joint import JointPipeline, make_joint_pipeline
+from .waveoffset import WaveOffset, build_wave_offset
+from .plotting import (plot_corner, plot_ion_panels, plot_joint_line_panels,
+                       plot_nuts_diagnostics)
 
 plot_mcmc_diagnostics = plot_nuts_diagnostics  # going-forward name (alias)
 from .quicklook import quicklook
@@ -107,6 +114,10 @@ __all__ = [
     "PerIonTotalBroadening",
     "FrozenBroadening",
     "turbfrac_to_T",
+    "physical_to_turbfrac_box",
+    "pipeline_to_turbfrac",
+    "ColumnCoupling",
+    "ColumnRank",
     "turbfrac_to_b_turb",
     "VoigtAbsorber",
     "build_voigt_absorber",
@@ -130,6 +141,10 @@ __all__ = [
     "vacuum_to_air",
     "fit_polynomial_continuum",
     "AbsorptionPipeline",
+    "JointPipeline",
+    "make_joint_pipeline",
+    "WaveOffset",
+    "build_wave_offset",
     "least_squares_fit",
     "FitResult",
     "ContinuumPrior",
@@ -138,6 +153,7 @@ __all__ = [
     "save_mcmc_result",
     "quicklook",
     "plot_ion_panels",
+    "plot_joint_line_panels",
     "plot_corner",
     "plot_nuts_diagnostics",
     "plot_mcmc_diagnostics",
@@ -148,6 +164,7 @@ __all__ = [
     "physical_samples_summary",
     "PriorSpec",
     "ParamPrior",
+    "BroadeningPrior",
     "VelocityOrder",
     "ColumnOrder",
     "GenericOrder",

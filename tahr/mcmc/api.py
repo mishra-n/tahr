@@ -35,12 +35,13 @@ def mcmc_fit(pipeline, spectrum, windows, *,
              priors=None, ordering="auto",
              sampler="emcee", backend="auto",
              n_walkers=None, n_steps=2000, burn=500, seed=0, convergence=None,
+             init_y=None, init_y_names=None, convergence_prefix=None,
              init_from_pipeline=True, init_jitter=0.3, moves="de",
              sample_continuum_loc=True,
              marginalize_continuum=False, continuum_prior=None, continuum_draws=200,
              main_absorber_indices=(0,),
              filter_fn=None, progress=True, store_log_prob=False,
-             n_processes=None) -> MCMCResult:
+             n_processes=None, checkpoint_fn=None) -> MCMCResult:
     """Sample the posterior of a tahr pipeline with emcee.
 
     Bounds default to the model's hard bounds (inherited from the fitted pipeline);
@@ -68,9 +69,9 @@ def mcmc_fit(pipeline, spectrum, windows, *,
     - ``"pool"`` — a fork pool of single-threaded NumPy twin workers
       (``tahr.fastlike``), the measured route to using all cores (~10-25x
       steps/s at production ensembles). ``n_processes`` sets the pool size
-      (default: all cores). Raises for model shapes the twin doesn't cover
-      (GroupedThermalBroadening, non-marginalized continuum, sampled knot
-      locations).
+      (default: all cores). The twin covers every continuum shape (marginalized
+      or sampled coefficients, frozen or sampled knot locations); it raises only
+      if a sampled parameter is not represented.
     - ``"auto"`` (default) — ``"pool"`` when the ensemble is large enough to
       amortize IPC (``n_walkers >= 96``) and the model is twin-compatible,
       else ``"jax"`` (with a warning naming the reason when it falls back).
@@ -95,6 +96,15 @@ def mcmc_fit(pipeline, spectrum, windows, *,
     ``MCMCResult.continuum_samples`` for plots/summaries. NOTE this replaces the
     old sigmoid-box coefficient prior with the Gaussian — a real prior change,
     which is why it is opt-in.
+
+    ``convergence_prefix`` (with ``n_steps="auto"``, for a CONTINUED chain): the earlier
+    segments' post-burn physical samples, ``{name: (n_walkers, n_stored)}``. After every
+    window the controller judges prefix + this run's post-burn chain with its own criteria
+    (``controller.judge_merged``) and stops as soon as the MERGED chain is converged.
+
+    For a :class:`tahr.JointPipeline` pass a sequence of spectra and a sequence of
+    window sets (one per dataset): the log-likelihood is the sum over datasets, and
+    both backends support it (the pool freezes one NumPy twin per dataset view).
     """
     if isinstance(ordering, str):
         if ordering != "auto":
@@ -104,8 +114,13 @@ def mcmc_fit(pipeline, spectrum, windows, *,
                             sample_continuum_loc=sample_continuum_loc, filter_fn=filter_fn,
                             marginalize_continuum=marginalize_continuum,
                             continuum_prior=continuum_prior)
+    from ..joint import is_joint
     pool_inputs = None
-    if n_processes and int(n_processes) > 1:
+    if n_processes and int(n_processes) > 1 and is_joint(pipeline) and backend == "jax":
+        raise NotImplementedError(
+            "the experimental JAX spawn pool (backend='jax' with n_processes>1) does not "
+            "support a JointPipeline; use backend='pool'")
+    if n_processes and int(n_processes) > 1 and not is_joint(pipeline):
         from ._pool import make_build_inputs
         pool_inputs = make_build_inputs(
             pipeline, spectrum, windows, priors=priors, ordering=ordering,
@@ -114,6 +129,35 @@ def mcmc_fit(pipeline, spectrum, windows, *,
     n = problem.n_params
     names = problem.param_names
     nw = int(n_walkers) if n_walkers else default_n_walkers(n)
+    if init_y is not None and init_y_names is not None and tuple(init_y_names) != tuple(names):
+        # a warm start from a DIFFERENT model would silently scramble every walker
+        missing = sorted(set(names) - set(init_y_names))
+        extra = sorted(set(init_y_names) - set(names))
+        raise ValueError(f"init_y was saved for different parameters (missing {missing[:5]}, "
+                         f"extra {extra[:5]}, or a different order); refusing to warm-start")
+    merged_check_fn = None
+    if convergence_prefix is not None:
+        if n_steps != "auto":
+            raise ValueError("convergence_prefix needs n_steps='auto' (the convergence controller)")
+        if set(convergence_prefix) != set(names):
+            raise ValueError("convergence_prefix was saved for different parameters; cannot judge "
+                             "the merged chain")
+        from .controller import ConvergenceConfig, judge_merged
+        cc = convergence or ConvergenceConfig()
+        prefix = {k: np.asarray(convergence_prefix[k], dtype=float) for k in names}
+        y_to_x = jax.jit(jax.vmap(problem.y_to_x_full))
+
+        def _merged_diag(samples_named):
+            return compute_diagnostics(samples_named, accept_prob=float("nan"), num_warmup=0,
+                                       prior_spec=problem.prior_spec,
+                                       ordering_notes=problem.ordering_notes)
+
+        def merged_check_fn(chain_post):            # (n_stored_post, nw, n) y-space
+            ns, nwk, _ = chain_post.shape
+            x = np.asarray(y_to_x(jnp.asarray(chain_post.reshape(-1, n)))).reshape(ns, nwk, n)
+            merged = {k: np.concatenate([prefix[k], x[:, :, i].T], axis=1)
+                      for i, k in enumerate(names)}
+            return judge_merged(merged, cc, _merged_diag)
     if sampler not in SAMPLER_REGISTRY:
         raise ValueError(f"unknown sampler {sampler!r}; available: {list(SAMPLER_REGISTRY)}")
 
@@ -134,12 +178,32 @@ def mcmc_fit(pipeline, spectrum, windows, *,
             import warnings as _warnings
             _warnings.warn(f"backend='auto': falling back to jax — {exc}")
 
+    # Per-window checkpoints (n_steps="auto" only): the controller hands over the post-burn
+    # y-space chain and the ensemble state; convert them exactly as the final result below
+    # is converted and pass the caller ``checkpoint_fn(samples_physical, samples_raw,
+    # final_y, param_names, entry)`` -- samples (n_walkers, n_post) per name.
+    ckpt = None
+    if checkpoint_fn is not None and n_steps == "auto":
+        def ckpt(chain_post, final_y, entry):          # chain_post (n_post, nw, n) y-space
+            ns, nwk, _ = chain_post.shape
+            fy = jnp.asarray(np.transpose(chain_post, (1, 0, 2)).reshape(-1, n))
+            fx = np.asarray(jax.vmap(problem.y_to_x_full)(fy))
+            lo = jnp.asarray(problem.extras["pipe_lo"])
+            hi = jnp.asarray(problem.extras["pipe_hi"])
+            al = jnp.asarray(problem.axis_log)
+            fr = np.asarray(jax.vmap(lambda x: axis_to_raw(x, lo, hi, al))(jnp.asarray(fx)))
+            sx, sr = fx.reshape(nwk, ns, n), fr.reshape(nwk, ns, n)
+            checkpoint_fn({names[i]: sx[..., i] for i in range(n)}, sr, final_y,
+                          tuple(names), entry)
+
     out = SAMPLER_REGISTRY[sampler]().run(
         problem, n_walkers=nw, n_steps=n_steps, burn=burn, seed=seed,
         init_jitter=init_jitter, init_from_pipeline=init_from_pipeline,
         moves=moves, progress=progress, store_log_prob=store_log_prob,
         n_processes=n_processes, pool_inputs=pool_inputs, convergence=convergence,
-        log_prob_backend=backend_obj)
+        log_prob_backend=backend_obj, init_y=init_y,
+        **({"merged_check_fn": merged_check_fn} if merged_check_fn is not None else {}),
+        **({"checkpoint_fn": ckpt} if ckpt is not None else {}))
     n_steps_eff = out.n_steps_run if out.n_steps_run is not None else int(n_steps)
     burn_eff = out.burn_used if out.burn_used is not None else int(burn)
 
@@ -199,4 +263,5 @@ def mcmc_fit(pipeline, spectrum, windows, *,
         n_eval=out.n_eval, wall_s=out.wall_s, ordered_groups=problem.ordered_groups,
         log_prob=out.log_prob,
         continuum_samples=continuum_samples,
+        final_y=out.final_y,
     )

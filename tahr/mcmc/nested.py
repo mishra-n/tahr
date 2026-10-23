@@ -94,7 +94,8 @@ def nested_fit(pipeline, spectrum, windows, *, priors=None, ordering="auto",
     from .api import _auto_velocity_ordering
 
     if marginalize_continuum is None:               # marginalize when present
-        marginalize_continuum = pipeline.continuum is not None
+        from ..joint import has_continuum
+        marginalize_continuum = has_continuum(pipeline)
     if isinstance(ordering, str):
         if ordering != "auto":
             raise ValueError("ordering must be 'auto', None, or a list of specs")
@@ -104,6 +105,26 @@ def nested_fit(pipeline, spectrum, windows, *, priors=None, ordering="auto",
                             sample_continuum_loc=sample_continuum_loc,
                             marginalize_continuum=marginalize_continuum,
                             continuum_prior=continuum_prior)
+    # _prior_transform below is a uniform box on the SAMPLING axis plus order
+    # statistics — it consumes log_likelihood_from_x only, so anything carried in
+    # the prior term is invisible to it. Refuse rather than silently sample the
+    # wrong prior.
+    if problem.derived_broadening:
+        raise NotImplementedError(
+            "nested_fit: PriorSpec.broadening (a derived T / b_NT prior) is not "
+            "supported. The nested prior transform is a uniform box in the "
+            "(b_ref, f_turb) sampling coordinates, and an inverse-CDF of the "
+            "pulled-back density is not implemented. Use mcmc_fit, or state the "
+            "constraint as b_ref/f_turb bounds.")
+    if np.any(np.asarray(problem.prior_log) != np.asarray(problem.axis_log)):
+        bad = [nm for nm, pl, al in zip(problem.param_names, problem.prior_log,
+                                        problem.axis_log) if pl != al]
+        raise NotImplementedError(
+            f"nested_fit: a non-default PriorSpec scale= is IGNORED by the nested "
+            f"prior transform (a uniform box on the sampling axis), which would "
+            f"silently sample a different prior than requested for: {bad[:6]}"
+            f"{'...' if len(bad) > 6 else ''}. Drop the scale override, or use "
+            f"mcmc_fit, which applies it correctly.")
     n = problem.n_params
     notes: list[str] = list(problem.ordering_notes)
     if n >= COLLAPSE_WARN_DIM:

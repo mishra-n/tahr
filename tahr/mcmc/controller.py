@@ -25,7 +25,7 @@ from dataclasses import asdict, dataclass
 
 import numpy as np
 
-__all__ = ["ConvergenceConfig", "run_windowed"]
+__all__ = ["ConvergenceConfig", "judge_merged", "run_windowed"]
 
 
 @dataclass(frozen=True)
@@ -40,6 +40,17 @@ class ConvergenceConfig:
                                      # unattended run always returns its chain
                                      # instead of being killed by an external
                                      # timeout and losing everything
+    # Apply rhat_target to THESE parameters only (None -> every parameter, the old
+    # behaviour). An absorption fit can carry a genuine N-b curve-of-growth degeneracy:
+    # for a saturated or weak line, column trades against broadening along a ridge the
+    # DATA do not resolve, so that marginal's R-hat never reaches 1.01 however long the
+    # chain runs -- and testing max_rhat over ALL parameters lets one such direction veto
+    # the entire run. [system] hit its constrained-quantity targets by ~step 32 000
+    # and then burned 12 further hours chasing an R-hat that cannot move. Naming the
+    # constrained parameters here stops the run when it is genuinely done. The excluded
+    # parameters' R-hat is still computed and reported -- the point is to stop correctly,
+    # not to stop looking. See [private notes]
+    rhat_params: tuple[str, ...] | None = None
     min_windows: int = 2
     memory_budget_gb: float = 4.0
     thin_by: int | None = None   # None -> auto from memory budget
@@ -65,8 +76,34 @@ def _tau_max(sampler) -> float:
     return float(np.max(tau)) if tau.size else float("nan")
 
 
+def judge_merged(samples_named: dict, cfg: ConvergenceConfig, compute_diagnostics_fn) -> dict:
+    """The controller's stopping rule applied to an already-assembled chain.
+
+    ``samples_named`` maps name -> (n_walkers, n_stored) post-burn samples, e.g. every saved
+    segment of a resumed chain concatenated along the step axis. Same three criteria as
+    ``run_windowed``: gated max R-hat <= rhat_target, min bulk ESS >= ess_target, and
+    stored length > tau_factor * max tau (tau measured per parameter on the whole chain).
+    """
+    import emcee
+
+    names = list(samples_named)
+    diag = compute_diagnostics_fn(samples_named)
+    gate = [n for n in (cfg.rhat_params or names) if n in diag["r_hat"]] or names
+    gate_rhat = float(max(diag["r_hat"][n] for n in gate))
+    taus = [float(emcee.autocorr.integrated_time(np.asarray(samples_named[n]).T[:, :, None],
+                                                  quiet=True)[0]) for n in names]
+    tau = float(np.nanmax(taus))
+    stored = int(np.asarray(samples_named[names[0]]).shape[1])
+    converged = (gate_rhat <= cfg.rhat_target and diag["min_ess_bulk"] >= cfg.ess_target
+                 and stored > cfg.tau_factor * tau)
+    return {"converged": bool(converged), "gate_rhat": gate_rhat, "max_rhat": float(diag["max_rhat"]),
+            "min_ess_bulk": float(diag["min_ess_bulk"]), "tau_max_stored": tau,
+            "stored_steps": stored, "diagnostics": diag}
+
+
 def run_windowed(sampler, p0, cfg: ConvergenceConfig, *, param_names,
-                 compute_diagnostics_fn, progress: bool = False):
+                 compute_diagnostics_fn, progress: bool = False, merged_check_fn=None,
+                 checkpoint_fn=None):
     """Drive an ``emcee.EnsembleSampler`` in windows until converged or budget.
 
     ``compute_diagnostics_fn(samples_named)`` must return a dict containing
@@ -74,6 +111,12 @@ def run_windowed(sampler, p0, cfg: ConvergenceConfig, *, param_names,
     applied). Returns ``(chain_post_burn, burn_stored, controller_report)``
     where ``chain_post_burn`` is (n_stored_post, n_walkers, n_params) in
     emcee's native layout and ``burn_stored`` is in stored-step units.
+
+    ``checkpoint_fn(chain_post_burn, final_y, entry)``, if given, is called after EVERY
+    window with the post-burn chain so far (same layout as the return value), the
+    ensemble's current state (n_walkers, n_params; y-space) and that window's history
+    entry, so a caller can save a resumable checkpoint and the run can be killed at any
+    time losing at most one window. A failing checkpoint is reported, never fatal.
     """
     n_walkers, n_params = p0.shape
     thin = _auto_thin(cfg, n_walkers, n_params)
@@ -100,6 +143,25 @@ def run_windowed(sampler, p0, cfg: ConvergenceConfig, *, param_names,
         samples_named = {param_names[i]: chain[:, :, i].T for i in range(n_params)}
         diag = compute_diagnostics_fn(samples_named)
 
+        # The R-hat the STOPPING RULE tests. With cfg.rhat_params set it covers only those
+        # parameters; diag["max_rhat"] (over everything) is still recorded and printed, so
+        # a data-limited ridge stays visible instead of silently vetoing the run.
+        gate_rhat = diag["max_rhat"]
+        excluded_rhat = None
+        if cfg.rhat_params:
+            sel = [p for p in cfg.rhat_params if p in samples_named]
+            missing = [p for p in cfg.rhat_params if p not in samples_named]
+            if missing:
+                raise ValueError(
+                    f"ConvergenceConfig.rhat_params names parameters that are not sampled: "
+                    f"{missing}. Known names: {sorted(samples_named)[:8]}...")
+            sub = compute_diagnostics_fn({k: samples_named[k] for k in sel})
+            gate_rhat = sub["max_rhat"]
+            rest = [k for k in samples_named if k not in set(sel)]
+            if rest:
+                excluded_rhat = compute_diagnostics_fn(
+                    {k: samples_named[k] for k in rest})["max_rhat"]
+
         tau_ok = np.isfinite(tau) and (stored > cfg.tau_factor * tau)
         entry = {
             "true_steps": stored * thin,
@@ -108,6 +170,9 @@ def run_windowed(sampler, p0, cfg: ConvergenceConfig, *, param_names,
             "tau_max_stored": tau if np.isfinite(tau) else None,
             "burn_stored": burn_stored,
             "max_rhat": diag["max_rhat"],
+            "gate_rhat": float(gate_rhat),
+            "excluded_max_rhat": (float(excluded_rhat)
+                                  if excluded_rhat is not None else None),
             "min_ess_bulk": diag["min_ess_bulk"],
             "accept": float(np.mean(sampler.acceptance_fraction)),
             "wall_s": time.perf_counter() - t0,
@@ -116,11 +181,33 @@ def run_windowed(sampler, p0, cfg: ConvergenceConfig, *, param_names,
         if progress:
             print(f"[controller] {entry['true_steps']:>7d} steps  "
                   f"R̂={entry['max_rhat']:.3f}  ESS={entry['min_ess_bulk']:.0f}  "
-                  f"τ={tau:.1f}  accept={entry['accept']:.2f}", flush=True)
+                  f"τ={tau:.1f}  accept={entry['accept']:.2f}"
+                  + (f"  [gate R̂={gate_rhat:.3f}, excluded max R̂="
+                     f"{excluded_rhat:.3f}]" if cfg.rhat_params else ""), flush=True)
+
+        if checkpoint_fn is not None:
+            try:
+                checkpoint_fn(chain, np.asarray(sampler.get_last_sample().coords, dtype=float),
+                              dict(entry))
+            except Exception as exc:  # noqa: BLE001 -- a checkpoint must never kill a run
+                print(f"[controller] WARNING checkpoint failed: {exc!r}", flush=True)
+
+        if merged_check_fn is not None:
+            m = merged_check_fn(chain)
+            entry["merged"] = {k: v for k, v in m.items() if k != "diagnostics"}
+            if progress:
+                print(f"[controller]   merged with earlier segments: {m['stored_steps']} stored  "
+                      f"gate R̂={m['gate_rhat']:.3f}  ESS={m['min_ess_bulk']:.0f}  "
+                      f"τ={m['tau_max_stored']:.1f}  -> "
+                      f"{'CONVERGED' if m['converged'] else 'not yet'}", flush=True)
+            if m["converged"]:
+                converged = True
+                stop_reason = "converged_merged"
+                break
 
         n_windows = len(history)
         if (n_windows >= cfg.min_windows
-                and diag["max_rhat"] <= cfg.rhat_target
+                and gate_rhat <= cfg.rhat_target
                 and diag["min_ess_bulk"] >= cfg.ess_target
                 and tau_ok):
             converged = True

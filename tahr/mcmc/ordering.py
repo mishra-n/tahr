@@ -155,9 +155,19 @@ def resolve_ordering(specs, registry: ParamRegistry, lo_axis, hi_axis):
         los = lo_axis[idx]; his = hi_axis[idx]
         lo_g = float(np.min(los)); hi_g = float(np.max(his))
         if not (np.allclose(los, lo_g) and np.allclose(his, hi_g)):
-            notes.append(
-                f"ordering {spec!r}: members have differing axis bounds; "
-                f"widened to common envelope [{lo_g:g}, {hi_g:g}]"
-            )
+            # This SILENTLY DISCARDS a narrower per-parameter prior: the ordered
+            # transform spans one shared interval, so a member whose bounds were
+            # tightened (e.g. by_name={"absorber_0_v": ParamPrior(bounds=...)})
+            # gets the widest member's box back. It used to be recorded only in a
+            # note that nothing reads. Raise instead -- a prior that is quietly
+            # ignored is worse than a failed run.
+            per = ", ".join(f"{registry.names[i]}=[{lo_axis[i]:g}, {hi_axis[i]:g}]"
+                            for i in idx)
+            raise ValueError(
+                f"ordering {spec!r}: members have differing axis bounds ({per}). "
+                f"An ordered group spans ONE shared interval, so the tighter bounds "
+                f"would be silently widened to [{lo_g:g}, {hi_g:g}] and any narrower "
+                f"prior on a member discarded. Give the members equal bounds, or "
+                f"drop the ordering on this group.")
         groups.append(OrderedGroup(indices=tuple(int(i) for i in idx), lo=lo_g, hi=hi_g))
     return tuple(groups), notes
