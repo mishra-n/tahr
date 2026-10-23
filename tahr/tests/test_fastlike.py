@@ -810,3 +810,154 @@ def test_eval_set_reach_matches_hull_logpost(case):
     lp_old, lp_new = old(ys), new(ys)
     assert np.all(np.isfinite(lp_new))
     np.testing.assert_allclose(lp_new, lp_old, rtol=0, atol=_ll_tol(fr))
+
+
+# ---------------------------------------------------------------------------
+# Fused optical depth (tahr.fastlike.voigt.tau_fused)
+#
+# One numba call per evaluation for every line of every absorber: the asymptotic branch
+# in real arithmetic, branch-free, and the inner series only on the bisected range where
+# |z|^2 < 112. Contract: exp(-tau) within rounding (<= 1e-14) of the per-absorber
+# reference path, per-line parameters BITWISE equal to it, bisection == full scan
+# bitwise, and the log-posterior within the marginal rounding floor.
+# ---------------------------------------------------------------------------
+def _needs_fused():
+    from tahr.fastlike.voigt import fused_tau_available
+    if not fused_tau_available():
+        pytest.skip("fused tau kernel unavailable (no numba or TAHR_FASTLIKE_VOIGT=wofz)")
+
+
+def _reference_line_params(twin, x):
+    """Per-line (opz, sigma_D, a, coef) exactly as _absorption_reference builds them."""
+    from tahr.fastlike._constants import C_AS, C_KMS, PREFACTOR_TAU_CM2_HZ, SQRT_PI
+    opz, sD, a, coef = [], [], [], []
+    for ab in twin.s.absorbers:
+        v = twin._param(ab.v_src, x)
+        N_ion = np.array([twin._param(sc, x) for sc in ab.N_src])
+        sig = twin._b_per_line(ab, x) * (C_AS / ab.lam0_aa) / C_KMS
+        opz.append((1.0 + ab.z) * (1.0 + v / C_KMS))
+        sD.append(sig)
+        a.append(ab.gamma_hz / (4.0 * np.pi * sig))
+        coef.append(N_ion[ab.ion_idx] * PREFACTOR_TAU_CM2_HZ * ab.fosc / (SQRT_PI * sig))
+    return (np.asarray(opz), np.concatenate(sD), np.concatenate(a), np.concatenate(coef))
+
+
+@pytest.mark.parametrize("case", list(_RESTRICTED_CASES) + [
+    "chunked_mixed_kinds", "chunked_sampledcont", "identity_thermal_colorder",
+    "identity_marg_locs"])
+def test_fused_tau_matches_reference(case):
+    _needs_fused()
+    from tahr.fastlike.voigt import tau_fused
+    mk = _RESTRICTED_CASES.get(case) or (lambda: _parity_case(case))
+    prob, pipe, spec, windows = mk()
+    fs = freeze_model_spec(prob, pipe, spec, windows, verify=True)
+    assert fs.meta["fused_tau_check"] <= 1e-14
+    assert fs.meta.get("fused_tau", True)
+    new, ref = NumpyLogPosterior(fs), NumpyLogPosterior(fs, fused_tau=False)
+    assert new._tau_plan is not None and ref._tau_plan is None
+    assert new._wave_monotone
+    rng = np.random.default_rng(13)
+    ys = prob.y_init[None, :] + 0.4 * rng.standard_normal((12, prob.n_params))
+    p = new._tau_plan
+    for y in ys:
+        x, _ = new._y_to_x_and_logjac(y)
+        for got, want in zip(p.resolve(x), _reference_line_params(ref, x)):
+            np.testing.assert_array_equal(got, want)
+        e = new._absorption(x)
+        np.testing.assert_allclose(e, ref._absorption(x), rtol=0, atol=1e-14)
+        opz, sD, a, coef = p.resolve(x)
+        scan = tau_fused(fs.wave_eval, p.ptr, opz, p.nu0, sD, a, coef, False)
+        np.testing.assert_array_equal(e, scan)          # bisection == full scan
+    np.testing.assert_allclose(new(ys), ref(ys), rtol=0, atol=_ll_tol(fs))
+
+
+def _offset_case():
+    """chunked_marg_constant + a fitted wave offset whose range ENDS inside the Ly-alpha
+    window: at dv > 0 the shifted pixels overtake the unshifted ones, so the optical-depth
+    wavelengths are not monotone and the fused kernel must take its full-scan path."""
+    from tahr import build_wave_offset
+    wave = np.linspace(1208.0, 1223.0, 700)
+    windows = LineWindowSet.uniform(tempnames=["LyA"], z=0.0, vmin=-400.0, vmax=400.0)
+    lsf = build_gaussian_lsf(wave, windows, fwhm_kms=12.0, pad_mode="constant")
+    a0, a1 = _abs("turb_frac", v=-30.0), _abs("turb_frac", v=25.0, logN=14.0)
+    cont = ContinuumMosaic(pieces=(_piece(wave, (1.04, 0.97, 1.03, 0.99, 1.02)),))
+    off = build_wave_offset("blue_dv", 1200.0, 1215.67, dv_init=20.0)
+    pipe = AbsorptionPipeline(absorbers=(a0, a1), continuum=cont, lsf=lsf,
+                              wave_offsets=(off,))
+    spec = _spectrum_for(pipe, wave, 2)
+    prob = build_problem(pipe, spec, windows, ordering=[VelocityOrder([0, 1])],
+                         marginalize_continuum=True,
+                         continuum_prior=ContinuumPrior(sigma_frac=0.08))
+    return prob, pipe, spec, windows
+
+
+def test_fused_tau_non_monotone_offsets_full_scan():
+    _needs_fused()
+    prob, pipe, spec, windows = _offset_case()
+    fs = freeze_model_spec(prob, pipe, spec, windows, verify=True)
+    new, ref = NumpyLogPosterior(fs), NumpyLogPosterior(fs, fused_tau=False)
+    i_dv = list(prob.param_names).index("blue_dv")
+    rng = np.random.default_rng(3)
+    n_nonmono = 0
+    for y in prob.y_init[None, :] + 0.3 * rng.standard_normal((10, prob.n_params)):
+        x, _ = new._y_to_x_and_logjac(y)
+        w = new._wave_tau(x)
+        n_nonmono += int(np.any(w[1:] < w[:-1]))
+        np.testing.assert_allclose(new._absorption(x), ref._absorption(x), rtol=0,
+                                   atol=1e-14)
+        assert abs(new(y) - ref(y)) <= _ll_tol(fs)
+        lp_jax = float(prob.log_posterior_from_y(jnp.asarray(y)))
+        assert abs(new(y) - lp_jax) < 1e-6, (x[i_dv], new(y), lp_jax)
+    assert n_nonmono >= 3, "no non-monotone point: the full-scan path is untested"
+
+
+def test_fused_tau_freeze_time_check_falls_back(monkeypatch):
+    """A fused kernel that disagrees with the reference on this spec is caught once at
+    freeze time: the spec is pinned to the reference path with a warning, and every twin
+    built from it (pool workers included) follows."""
+    _needs_fused()
+    import tahr.fastlike.model as fm
+
+    good = fm.tau_fused
+    monkeypatch.setattr(fm, "tau_fused", lambda *a: good(*a) * (1.0 - 1e-6))
+    prob, pipe, spec, windows = _RESTRICTED_CASES["cgm_knots0_constant"]()
+    with pytest.warns(RuntimeWarning, match="optical-depth kernel disagrees"):
+        fs = freeze_model_spec(prob, pipe, spec, windows, verify=True)
+    assert fs.meta["fused_tau"] is False and fs.meta["fused_tau_check"] > 1e-8
+    assert NumpyLogPosterior(fs)._tau_plan is None
+    monkeypatch.undo()
+    ys = prob.y_init[None, :] + 0.3 * np.random.default_rng(3).standard_normal(
+        (4, prob.n_params))
+    with NumpyPoolBackend(fs, n_processes=2) as pool:
+        np.testing.assert_array_equal(pool(ys), NumpyLogPosterior(fs, fused_tau=False)(ys))
+
+
+def test_fused_tau_unavailable_falls_back(monkeypatch):
+    """No numba / TAHR_FASTLIKE_VOIGT=wofz: the default twin takes the reference path,
+    and asking for the fused kernel explicitly is an error, not a silent fallback."""
+    import tahr.fastlike.voigt as fv
+    monkeypatch.setattr(fv, "_FUSED_OK", False)       # the cached availability verdict
+    prob, pipe, spec, windows = _parity_case("chunked_marg_constant")
+    fs = freeze_model_spec(prob, pipe, spec, windows, verify=True)
+    assert NumpyLogPosterior(fs)._tau_plan is None
+    with pytest.raises(ValueError, match="fused kernel is unavailable"):
+        NumpyLogPosterior(fs, fused_tau=True)
+
+
+def test_fused_tau_wofz_env_subprocess():
+    """TAHR_FASTLIKE_VOIGT=wofz selects scipy's wofz everywhere, fused kernel included."""
+    import subprocess
+    import sys
+    code = ("from tahr.fastlike.voigt import voigt_backend, fused_tau_available;"
+            "print(voigt_backend(), fused_tau_available())")
+    env = {**os.environ, "TAHR_FASTLIKE_VOIGT": "wofz"}
+    out = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True,
+                         text=True, timeout=300)
+    assert out.stdout.split()[-2:] == ["wofz", "False"], out.stdout + out.stderr
+
+
+def test_fused_tau_kernel_self_check():
+    """The kernel's own synthetic check (a = 1e-6..2, damped core, |z|^2 = 112 boundary)."""
+    _needs_fused()
+    from tahr.fastlike.voigt import _fused_self_check
+    assert _fused_self_check(atol=1e-14)

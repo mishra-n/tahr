@@ -9,6 +9,9 @@ side's approximation), the chunked LSF convolution (same clamped slices, pad
 fills and tail restores as ``tahr/lsf.py``), the exact marginal continuum
 likelihood, and the prior corrections.
 
+With numba, every line's optical depth is ONE fused kernel call per evaluation
+(``fastlike.voigt.tau_fused``; the per-absorber path stays as the reference/fallback).
+
 (*) exact up to (a) wofz-vs-rewofz — measured |Δ log-posterior| ~0.1 on the
 22-param GTO fit, far below posterior width; (b) sigmoid-inverse clipping within
 ~1e-9 of a hard bound. Both are asserted and attributed in
@@ -27,7 +30,7 @@ from scipy.special import expit
 from ._constants import C_AS, C_KMS, PREFACTOR_TAU_CM2_HZ, SQRT_PI, THERMAL_B_COEF
 from .broadening_prior import derived_log_prior
 from .spec import FrozenModelSpec, JointFrozenSpec
-from .voigt import voigt_H
+from .voigt import fused_tau_available, tau_fused, voigt_H
 
 __all__ = ["NumpyLogPosterior", "JointNumpyLogPosterior", "make_log_posterior"]
 
@@ -89,6 +92,118 @@ def _np_cubic_spline_eval(x_query, x_knots, y_knots, bc_type):
             + (t**3 - t) * M[idx + 1] * h2_6)
 
 
+class _TauPlan:
+    """Flat per-line index arrays for the fused optical depth (:func:`.voigt.tau_fused`).
+
+    Resolves every absorber's N / v / b with a handful of numpy operations instead of
+    the per-absorber Python loop of :meth:`NumpyLogPosterior._absorption`, with the
+    SAME per-element expressions (asserted bitwise in the tests): ``10 ** x`` on the
+    log axes as Python-float powers (numpy's vectorized power differs from its scalar
+    one by 1 ulp), then the broadening kinds' formulas of ``_b_per_line``."""
+
+    def __init__(self, spec):
+        s = spec
+        n_par = int(s.n_params)
+        consts = []
+
+        def idx(src):                       # value slot: x entry, or a frozen constant
+            kind, val = src
+            if kind == "x":
+                return int(val)
+            consts.append(float(val))
+            return n_par + len(consts) - 1
+
+        lam0, gam, fosc, mass, N_idx, v_idx, z, ptr = [], [], [], [], [], [], [], [0]
+        groups = {"thermal": ([], [], []), "turb_frac": ([], [], [], []),
+                  "per_ion_total": ([], []), "frozen": ([], [])}
+        for ab in s.absorbers:
+            nl = int(ab.lam0_aa.size)
+            L = np.arange(ptr[-1], ptr[-1] + nl)
+            lam0.append(ab.lam0_aa)
+            gam.append(ab.gamma_hz)
+            fosc.append(ab.fosc)
+            mass.append(ab.mass_amu)
+            N_idx.append(np.asarray([idx(sc) for sc in ab.N_src], np.int64)[ab.ion_idx])
+            v_idx.append(idx(ab.v_src))
+            z.append(float(ab.z))
+            ptr.append(ptr[-1] + nl)
+            br, kind = ab.broadening, ab.broadening_kind
+            if kind == "thermal":
+                g = groups["thermal"]
+                g[0].append(L)
+                g[1].append(np.full(nl, idx(br["T_src"])))
+                g[2].append(np.full(nl, idx(br["b_other_src"])))
+            elif kind == "grouped_thermal":
+                g = groups["thermal"]
+                T_g = np.asarray([idx(sc) for sc in br["T_srcs"]], np.int64)
+                g[0].append(L)
+                g[1].append(T_g[np.asarray(br["ion_to_group"])][ab.ion_idx])
+                g[2].append(np.full(nl, idx(br["b_other_src"])))
+            elif kind == "turb_frac":
+                g = groups["turb_frac"]
+                g[0].append(L)
+                g[1].append(np.full(nl, idx(br["b_ref_src"])))
+                g[2].append(np.full(nl, idx(br["f_turb_src"])))
+                g[3].append(np.full(nl, float(br["ref_mass_amu"])))
+            elif kind == "per_ion_total":
+                g = groups["per_ion_total"]
+                g[0].append(L)
+                g[1].append(np.asarray([idx(sc) for sc in br["b_src"]], np.int64)[ab.ion_idx])
+            elif kind == "frozen":
+                g = groups["frozen"]
+                g[0].append(L)
+                g[1].append(np.full(nl, float(br["b_kms"])))
+            else:
+                raise ValueError(f"unsupported broadening kind {kind!r}")
+
+        def cat(xs, dt=np.int64):
+            return np.concatenate(xs).astype(dt) if xs else np.zeros(0, dt)
+
+        self.lam0, self.gamma = cat(lam0, np.float64), cat(gam, np.float64)
+        self.fosc, self.mass = cat(fosc, np.float64), cat(mass, np.float64)
+        self.nu0 = C_AS / self.lam0
+        self.N_idx, self.v_idx = cat(N_idx), np.asarray(v_idx, np.int64)
+        self.z = np.asarray(z, np.float64)
+        self.ptr = np.asarray(ptr, np.int64)
+        self.n_lines = int(self.ptr[-1])
+        self.thermal = tuple(cat(v) for v in groups["thermal"])
+        tf = groups["turb_frac"]
+        self.turb_frac = (cat(tf[0]), cat(tf[1]), cat(tf[2]), cat(tf[3], np.float64))
+        self.per_ion = tuple(cat(v) for v in groups["per_ion_total"])
+        fr = groups["frozen"]
+        self.frozen = (cat(fr[0]), cat(fr[1], np.float64))
+        self.consts = np.asarray(consts, np.float64)
+        self.log_idx = np.flatnonzero(np.asarray(s.axis_log, bool))
+
+    def resolve(self, x):
+        """``(opz (n_abs,), sigma_D, a, coef)`` per line at sampling-axis point ``x``."""
+        phys = np.array(x, np.float64)
+        if self.log_idx.size:
+            phys[self.log_idx] = [10.0 ** xi for xi in phys[self.log_idx].tolist()]
+        vals = np.concatenate([phys, self.consts])
+        opz = (1.0 + self.z) * (1.0 + vals[self.v_idx] / C_KMS)
+        b = np.empty(self.n_lines)
+        L, Ti, Bi = self.thermal
+        if L.size:
+            b_th = THERMAL_B_COEF * np.sqrt(vals[Ti] / self.mass[L])
+            b_o = vals[Bi]
+            b[L] = np.sqrt(b_th * b_th + b_o * b_o)
+        L, Ri, Fi, m_ref = self.turb_frac
+        if L.size:
+            f = vals[Fi]
+            b[L] = vals[Ri] * np.sqrt(f + (1.0 - f) * m_ref / self.mass[L])
+        L, Bi = self.per_ion
+        if L.size:
+            b[L] = vals[Bi]
+        L, b_k = self.frozen
+        if L.size:
+            b[L] = b_k
+        sigma_D = b * self.nu0 / C_KMS
+        a = self.gamma / (4.0 * np.pi * sigma_D)
+        coef = vals[self.N_idx] * PREFACTOR_TAU_CM2_HZ * self.fosc / (SQRT_PI * sigma_D)
+        return opz, sigma_D, a, coef
+
+
 class _ConvBlock:
     """One (continuum piece, LSF chunk) pair of the restricted column plan.
 
@@ -142,9 +257,16 @@ class NumpyLogPosterior:
     freeze-time self-check (:meth:`check_column_plan`, run by
     ``tahr.mcmc.backends.freeze_model_spec``) sets it False on a mismatch, so every twin
     built from that spec -- pool workers included -- takes the full-grid path.
+
+    ``fused_tau`` evaluates every line's optical depth in one numba call
+    (:func:`.voigt.tau_fused`) instead of :meth:`_absorption_reference`. None (default)
+    = on when :func:`.voigt.fused_tau_available` (numba backend, kernel self-check
+    passed) unless ``spec.meta["fused_tau"]`` is False (set by the freeze-time check
+    in ``freeze_model_spec`` on a mismatch); True requires it.
     """
 
-    def __init__(self, spec: FrozenModelSpec, *, restrict_columns: bool | None = None):
+    def __init__(self, spec: FrozenModelSpec, *, restrict_columns: bool | None = None,
+                 fused_tau: bool | None = None):
         self.s = spec
         self._basis_cache: dict = {}     # per-piece basis when locations frozen
         # normalize kernels once (JAX renormalizes per call; sums are static)
@@ -159,6 +281,16 @@ class NumpyLogPosterior:
         if restrict_columns is None:
             restrict_columns = bool(spec.meta.get("restrict_columns", True))
         self._col_plan = self._build_column_plan() if restrict_columns else None
+        if fused_tau is None:
+            fused_tau = bool(spec.meta.get("fused_tau", True)) and fused_tau_available()
+        elif fused_tau and not fused_tau_available():
+            raise ValueError("fused_tau=True but the fused kernel is unavailable (numba "
+                             "missing, TAHR_FASTLIKE_VOIGT=wofz, or its self-check failed)")
+        self._tau_plan = _TauPlan(spec) if fused_tau else None
+        if self._tau_plan is not None:
+            w = np.asarray(spec.wave_eval, np.float64)
+            # the bisection needs non-decreasing wavelengths; offsets are re-checked per call
+            self._wave_monotone = bool(np.all(w[1:] >= w[:-1]))
 
     # ------------------------------------------------------------------ public
     def __call__(self, y):
@@ -263,6 +395,20 @@ class NumpyLogPosterior:
         return s.wave_eval * factor
 
     def _absorption(self, x):
+        """exp(-tau) at the eval pixels."""
+        if self._tau_plan is None:
+            return self._absorption_reference(x)
+        wave_tau = self._wave_tau(x)
+        mono = self._wave_monotone
+        if mono and self.s.wave_offsets:
+            mono = bool(np.all(wave_tau[1:] >= wave_tau[:-1]))
+        p = self._tau_plan
+        opz, sigma_D, a, coef = p.resolve(x)
+        return tau_fused(wave_tau, p.ptr, opz, p.nu0, sigma_D, a, coef, mono)
+
+    def _absorption_reference(self, x):
+        """The per-absorber (n_px x n_lines) path: the reference for the fused kernel and
+        the path without numba / with TAHR_FASTLIKE_VOIGT=wofz."""
         s = self.s
         wave_tau = self._wave_tau(x)
         tau = np.zeros(s.wave_eval.shape[0])
@@ -687,10 +833,11 @@ class JointNumpyLogPosterior:
     vector, plus the (shared) transform Jacobian and prior terms — the twin of a
     :class:`tahr.JointPipeline` log-posterior. Same call conventions."""
 
-    def __init__(self, spec: JointFrozenSpec, *, restrict_columns: bool | None = None):
+    def __init__(self, spec: JointFrozenSpec, **flags):
+        """``flags``: the :class:`NumpyLogPosterior` path switches (``restrict_columns``,
+        ``fused_tau``, ...), applied to every dataset's twin."""
         self.s = spec
-        self.twins = [NumpyLogPosterior(sk, restrict_columns=restrict_columns)
-                      for sk in spec.specs]
+        self.twins = [NumpyLogPosterior(sk, **flags) for sk in spec.specs]
 
     def __call__(self, y):
         y = np.asarray(y, np.float64)

@@ -375,6 +375,7 @@ def freeze_model_spec(problem, pipeline, spectrum, windows, *, verify=True,
         meta={"n_absorbers": len(absorbers), "consumed": frozenset(consumed)})
 
     _check_column_plan(spec)
+    _check_fused_tau(spec, problem.y_init)
     if verify:
         from ..fastlike.model import NumpyLogPosterior
         twin = NumpyLogPosterior(spec)
@@ -413,6 +414,38 @@ def _check_column_plan(spec):
             f"fastlike: the restricted marginal-column plan disagrees with the full-grid "
             f"LSF by {dev:.3g} (> {_COLUMN_PLAN_ATOL}) on this spec; falling back to the "
             "full-grid column path (correct, slower). Please report this geometry.",
+            RuntimeWarning, stacklevel=3)
+
+
+def _check_fused_tau(spec, y_init, n_jitter=2, seed=0):
+    """One-time check of the fused optical-depth kernel on THIS spec's lines and pixels.
+
+    exp(-tau) from :func:`tahr.fastlike.voigt.tau_fused` vs the per-absorber reference
+    path at y_init and ``n_jitter`` points around it (rounding-level agreement; a wrong
+    inner range or branch would be > 1e-7). On a mismatch the spec is pinned to the
+    reference path (``spec.meta["fused_tau"] = False``, read by every twin built from it,
+    pool workers included) with a RuntimeWarning. Records ``spec.meta["fused_tau_check"]``.
+    No-op when the kernel is unavailable (no numba / TAHR_FASTLIKE_VOIGT=wofz)."""
+    from ..fastlike.model import NumpyLogPosterior
+    from ..fastlike.voigt import FUSED_TAU_ATOL, fused_tau_available
+    if not fused_tau_available():
+        return
+    twin = NumpyLogPosterior(spec, restrict_columns=False, fused_tau=True)
+    y0 = np.asarray(y_init, np.float64)
+    rng = np.random.default_rng(seed)
+    dev = 0.0
+    for y in [y0] + [y0 + 0.5 * rng.standard_normal(y0.shape) for _ in range(n_jitter)]:
+        x, _ = twin._y_to_x_and_logjac(y)
+        e_f, e_r = twin._absorption(x), twin._absorption_reference(x)
+        d = np.where(np.isnan(e_f) & np.isnan(e_r), 0.0, np.abs(e_f - e_r))
+        dev = max(dev, float(np.max(d)) if d.size else 0.0)
+    spec.meta["fused_tau_check"] = dev
+    if not dev <= FUSED_TAU_ATOL:                         # NaN fails too
+        spec.meta["fused_tau"] = False
+        warnings.warn(
+            f"fastlike: the fused optical-depth kernel disagrees with the reference path "
+            f"by {dev:.3g} (> {FUSED_TAU_ATOL}) on this spec; falling back to the "
+            "reference path (correct, slower). Please report this spec.",
             RuntimeWarning, stacklevel=3)
 
 
