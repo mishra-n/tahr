@@ -743,3 +743,70 @@ def test_freeze_time_column_plan_check_falls_back(monkeypatch):
     np.testing.assert_allclose(twin(ys), ref(ys), rtol=0, atol=1e-8)
     with NumpyPoolBackend(fspec, n_processes=2) as pool:
         np.testing.assert_allclose(pool(ys), twin(ys), rtol=0, atol=0)
+
+
+# ---------------------------------------------------------------------------
+# Eval-pixel set = union of each likelihood pixel's kernel reach
+#
+# freeze_model_spec evaluates tau / continuum only at the chunk pixels an LSF output at
+# a likelihood pixel reads through a NONZERO kernel tap (+ each chunk's last pixel in
+# "edge" mode). The previous rule ("hull", kept for these tests) kept one hull per
+# chunk across every masked gap and a chunk's whole max_chunk_len window when its slice
+# overran the grid. Every other input pixel meets a zero tap, so the model at the
+# likelihood pixels -- hence the log-posterior -- must not move.
+# ---------------------------------------------------------------------------
+def _ll_tol(spec):
+    """1e-10 + 1e-14 * quad0 with quad0 bounded by sum((|flux| + 1)^2 W): the floor ANY
+    reordering of the marginal sums reaches (test_restricted_columns_match_full_grid_
+    reference explains why the floor scales with quad0, not with the log-likelihood)."""
+    return 1e-10 + 1e-14 * float(np.sum((np.abs(spec.flux_sel) + 1.0) ** 2
+                                        * spec.inv_var_sel))
+
+
+@pytest.mark.parametrize("case", list(_RESTRICTED_CASES))
+def test_eval_set_reach_drops_only_unread_pixels(case):
+    """Scrambling the LSF input at every pixel the reduced eval set drops leaves the LSF
+    output at the likelihood pixels BITWISE unchanged (zero taps add exact zeros), and the
+    reduced set is a subset of the old hull inside the chunks."""
+    prob, pipe, spec, windows = _RESTRICTED_CASES[case]()
+    fh = freeze_model_spec(prob, pipe, spec, windows, verify=False, eval_set="hull")
+    fr = freeze_model_spec(prob, pipe, spec, windows, verify=False)
+    assert np.all(np.isin(fr.eval_idx, fh.eval_idx))
+    in_chunk = np.zeros(fr.n_wave, bool)
+    for st, sp in zip(fr.chunk_starts, fr.chunk_stops):
+        in_chunk[st:sp] = True
+    assert np.all(in_chunk[fr.eval_idx]), "eval pixel outside every chunk"
+    if case.startswith(("dla_", "cgm_")) or "end_of_grid" in case:
+        assert fr.eval_idx.size < fh.eval_idx.size
+
+    twin = NumpyLogPosterior(fr)
+    dropped = np.ones(fr.n_wave, bool)
+    dropped[fr.eval_idx] = False
+    # a likelihood pixel in no chunk is pass-through: it reads itself (1.0 on both sides)
+    dropped[fr.sel_full[~in_chunk[fr.sel_full]]] = False
+    rng = np.random.default_rng(5)
+    for _ in range(3):
+        base = rng.uniform(0.0, 1.5, fr.n_wave)
+        pert = base.copy()
+        pert[dropped] = rng.uniform(-5.0, 5.0, int(dropped.sum()))
+        np.testing.assert_array_equal(twin._lsf_apply(pert)[fr.sel_full],
+                                      twin._lsf_apply(base)[fr.sel_full])
+
+
+@pytest.mark.parametrize("case", list(_RESTRICTED_CASES) + [
+    "chunked_mixed_kinds", "chunked_sampledcont", "chunked_derived_prior"])
+def test_eval_set_reach_matches_hull_logpost(case):
+    """Old (hull) vs new (reach) eval set: the same log-posterior at random points that
+    move absorbers and sampled knot locations (measured bit-identical on every case;
+    asserted to the rounding floor, since the marginal design matrix loses all-zero rows
+    and BLAS may regroup the sums)."""
+    mk = _RESTRICTED_CASES.get(case) or (lambda: _parity_case(case))
+    prob, pipe, spec, windows = mk()
+    fh = freeze_model_spec(prob, pipe, spec, windows, verify=False, eval_set="hull")
+    fr = freeze_model_spec(prob, pipe, spec, windows, verify=True)
+    old, new = NumpyLogPosterior(fh), NumpyLogPosterior(fr)
+    rng = np.random.default_rng(13)
+    ys = prob.y_init[None, :] + 0.4 * rng.standard_normal((12, prob.n_params))
+    lp_old, lp_new = old(ys), new(ys)
+    assert np.all(np.isfinite(lp_new))
+    np.testing.assert_allclose(lp_new, lp_old, rtol=0, atol=_ll_tol(fr))
