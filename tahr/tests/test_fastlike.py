@@ -588,6 +588,9 @@ def test_restricted_columns_match_full_grid_reference(case):
     old = NumpyLogPosterior(fspec, restrict_columns=False)
     assert new._col_plan is not None, "restricted plan declined a standard chunk layout"
     assert old._col_plan is None
+    # the freeze-time self-check ran, passed, and left the plan on
+    assert fspec.meta["column_plan_check"] <= 1e-12
+    assert fspec.meta.get("restrict_columns", True)
 
     if case.startswith(("dla_", "cgm_")):
         # the geometry is the point of these cases -- prove it is what it claims
@@ -705,3 +708,38 @@ def test_restricted_columns_piece_free_chunk_tail():
     M_old = old._marginal_columns_full(e, x)
     bad = np.flatnonzero(np.any(np.abs(M_old - M_jax) > 1e-12, axis=1))
     assert np.all(np.isin(fspec.sel_full[bad], tail))
+
+
+def test_freeze_time_column_plan_check_falls_back(monkeypatch):
+    """A plan that disagrees with the full-grid LSF is caught ONCE at freeze time: the
+    spec is pinned to the full-grid column path for every twin built from it (pool
+    workers included), with a warning, and the build-time verify then checks that path."""
+    import tahr.fastlike.model as fm
+
+    build = fm.NumpyLogPosterior._build_column_plan
+
+    def broken(self):
+        plan = build(self)
+        if plan is not None:                      # one wrong kernel tap in one block
+            blk = next(b for p in plan.pieces for b in p[2])
+            k = blk.kernel.copy()
+            k[len(k) // 2] += 1e-3
+            blk.kernel = k
+        return plan
+
+    prob, pipe, spec, windows = _RESTRICTED_CASES["cgm_knots0_constant"]()
+    monkeypatch.setattr(fm.NumpyLogPosterior, "_build_column_plan", broken)
+    with pytest.warns(RuntimeWarning, match="falling back to the full-grid column path"):
+        fspec = freeze_model_spec(prob, pipe, spec, windows, verify=True)
+    assert fspec.meta["column_plan_check"] > 1e-6
+    assert fspec.meta["restrict_columns"] is False
+    twin = NumpyLogPosterior(fspec)
+    assert twin._col_plan is None                 # default follows the spec
+    assert NumpyLogPosterior(fspec, restrict_columns=True)._col_plan is not None
+    monkeypatch.undo()
+    ref = NumpyLogPosterior(fspec, restrict_columns=True)     # the unbroken plan
+    ys = prob.y_init[None, :] + 0.3 * np.random.default_rng(3).standard_normal(
+        (4, prob.n_params))
+    np.testing.assert_allclose(twin(ys), ref(ys), rtol=0, atol=1e-8)
+    with NumpyPoolBackend(fspec, n_processes=2) as pool:
+        np.testing.assert_allclose(pool(ys), twin(ys), rtol=0, atol=0)

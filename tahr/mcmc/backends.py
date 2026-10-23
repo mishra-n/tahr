@@ -17,6 +17,8 @@ verifies the twin against the JAX log-posterior at ``y_init`` before returning
 
 from __future__ import annotations
 
+import warnings
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -35,6 +37,9 @@ __all__ = ["JitVmapBackend", "freeze_model_spec", "freeze_joint_model_spec",
 # on the 22-param GTO log-posterior; generous margin, still far below any
 # posterior width)
 _VERIFY_ATOL = 2.0
+# The twin's restricted marginal-column plan vs its full-grid chunked LSF (random O(1)
+# inputs, entries O(1)): rounding is ~1e-16, so anything above this is a plan bug.
+_COLUMN_PLAN_ATOL = 1e-12
 
 
 class JitVmapBackend:
@@ -310,6 +315,7 @@ def freeze_model_spec(problem, pipeline, spectrum, windows, *, verify=True,
         derived_broadening=tuple(getattr(problem, "derived_broadening", ())),
         meta={"n_absorbers": len(absorbers), "consumed": frozenset(consumed)})
 
+    _check_column_plan(spec)
     if verify:
         from ..fastlike.model import NumpyLogPosterior
         twin = NumpyLogPosterior(spec)
@@ -324,6 +330,31 @@ def freeze_model_spec(problem, pipeline, spectrum, windows, *, verify=True,
                 "mis-replicates — use backend='jax' and report this")
         spec.meta["verify_abs_diff"] = abs(lp_np - lp_jax)
     return spec
+
+
+def _check_column_plan(spec):
+    """One-time self-check of the twin's restricted marginal-column plan.
+
+    ``NumpyLogPosterior.check_column_plan`` compares the plan with the full-grid chunked
+    LSF on random inputs. The build-time verify below only probes y_init against JAX with
+    a 2-nat tolerance, which a subtle plan error in an untested chunk geometry could pass;
+    this check is exact. On a mismatch the spec is pinned to the full-grid column path
+    (``spec.meta["restrict_columns"] = False``, read by every twin built from it, pool
+    workers included) and a RuntimeWarning says so; the verify then checks that path.
+    Records the deviation in ``spec.meta["column_plan_check"]``."""
+    from ..fastlike.model import NumpyLogPosterior
+    twin = NumpyLogPosterior(spec, restrict_columns=True)
+    if twin._col_plan is None:
+        return
+    dev = twin.check_column_plan()
+    spec.meta["column_plan_check"] = dev
+    if not dev <= _COLUMN_PLAN_ATOL:                      # NaN fails too
+        spec.meta["restrict_columns"] = False
+        warnings.warn(
+            f"fastlike: the restricted marginal-column plan disagrees with the full-grid "
+            f"LSF by {dev:.3g} (> {_COLUMN_PLAN_ATOL}) on this spec; falling back to the "
+            "full-grid column path (correct, slower). Please report this geometry.",
+            RuntimeWarning, stacklevel=3)
 
 
 def freeze_joint_model_spec(problem, pipeline, spectra, windows_list, *, verify=True):

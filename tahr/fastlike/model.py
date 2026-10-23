@@ -134,14 +134,17 @@ class _ColumnPlan:
 class NumpyLogPosterior:
     """Callable ``(n,) -> float`` and ``(B, n) -> (B,)`` log-posterior.
 
-    ``restrict_columns`` (default True) builds the marginalized-continuum design
-    matrix from each column's own support (:meth:`_build_column_plan`); False keeps
-    the full-grid reference path (:meth:`_marginal_columns_full`), which the plan is
-    tested against and which remains the fallback for chunk layouts the plan does
-    not cover.
+    ``restrict_columns`` builds the marginalized-continuum design matrix from each
+    column's own support (:meth:`_build_column_plan`); False keeps the full-grid
+    reference path (:meth:`_marginal_columns_full`), which the plan is tested against
+    and which remains the fallback for chunk layouts the plan does not cover. None
+    (default) follows ``spec.meta["restrict_columns"]`` (True when absent): the
+    freeze-time self-check (:meth:`check_column_plan`, run by
+    ``tahr.mcmc.backends.freeze_model_spec``) sets it False on a mismatch, so every twin
+    built from that spec -- pool workers included -- takes the full-grid path.
     """
 
-    def __init__(self, spec: FrozenModelSpec, *, restrict_columns: bool = True):
+    def __init__(self, spec: FrozenModelSpec, *, restrict_columns: bool | None = None):
         self.s = spec
         self._basis_cache: dict = {}     # per-piece basis when locations frozen
         # normalize kernels once (JAX renormalizes per call; sums are static)
@@ -153,6 +156,8 @@ class NumpyLogPosterior:
             self._kernels = ks
         else:
             self._kernels = None
+        if restrict_columns is None:
+            restrict_columns = bool(spec.meta.get("restrict_columns", True))
         self._col_plan = self._build_column_plan() if restrict_columns else None
 
     # ------------------------------------------------------------------ public
@@ -489,25 +494,64 @@ class NumpyLogPosterior:
     def _marginal_columns_restricted(self, e, x):
         """Design matrix on the plan's compact rows, ``(len(plan.rows), n_c)``."""
         plan = self._col_plan
-        cont = self.s.continuum
         M = np.zeros((plan.rows.shape[0], plan.n_c))
-        for pi, piece in enumerate(cont.pieces):
-            col0, n_cols, blocks = plan.pieces[pi]
-            if not blocks:
-                continue
-            X = e[piece.eval_sel, None] * self._piece_basis(pi, piece, x)
-            cols = slice(col0, col0 + n_cols)
-            for blk in blocks:
-                if blk.contiguous:
-                    seg = X[blk.pos]
-                else:
-                    seg = np.zeros((blk.n_in, n_cols))
-                    seg[blk.seg_off] = X[blk.pos]
-                for j in range(n_cols):
-                    M[blk.rows, col0 + j] = np.convolve(seg[:, j], blk.kernel)[blk.m_idx]
-                if blk.fill_pos is not None:
-                    M[blk.rows, cols] += blk.tail[:, None] * X[blk.fill_pos][None, :]
+        for pi, piece in enumerate(self.s.continuum.pieces):
+            if plan.pieces[pi][2]:
+                self._plan_piece_columns(
+                    pi, e[piece.eval_sel, None] * self._piece_basis(pi, piece, x), M)
         return M
+
+    def _plan_piece_columns(self, pi, X, M):
+        """Write piece ``pi``'s columns into the compact ``M`` from its piece-row
+        values ``X`` (n_piece_eval, n_cols) -- ``e * B`` in a likelihood call."""
+        col0, n_cols, blocks = self._col_plan.pieces[pi]
+        cols = slice(col0, col0 + n_cols)
+        for blk in blocks:
+            if blk.contiguous:
+                seg = X[blk.pos]
+            else:
+                seg = np.zeros((blk.n_in, n_cols))
+                seg[blk.seg_off] = X[blk.pos]
+            for j in range(n_cols):
+                M[blk.rows, col0 + j] = np.convolve(seg[:, j], blk.kernel)[blk.m_idx]
+            if blk.fill_pos is not None:
+                M[blk.rows, cols] += blk.tail[:, None] * X[blk.fill_pos][None, :]
+
+    def check_column_plan(self, *, seed=0):
+        """Max |plan − full-grid operator| over the design matrix at the likelihood
+        pixels, on random piece-row values; 0.0 when there is no plan.
+
+        The reference is independent of the plan: column by column, ``LSF(z_k) − LSF(0)``
+        through :meth:`_lsf_apply` over ALL chunks (the operator tested pixel-for-pixel
+        against ``InstrumentLSF``), with ``z_k`` zero outside every chunk -- JAX's
+        ``model_affine_parts`` semantics. Not the subset-chunk trick of
+        :meth:`_marginal_columns_full`, which is wrong in a geometry the plan gets right.
+        Costs one full-grid LSF per column, once (run at freeze time, not per call)."""
+        plan = self._col_plan
+        if plan is None:
+            return 0.0
+        s = self.s
+        rng = np.random.default_rng(seed)
+        in_chunk = np.zeros(s.n_wave, bool)
+        for st, sp in zip(s.chunk_starts, s.chunk_stops):
+            in_chunk[int(st):int(sp)] = True
+        base = self._lsf_apply(np.zeros(s.n_wave))
+        M = np.zeros((plan.rows.shape[0], plan.n_c))
+        ref = np.zeros((s.sel_full.shape[0], plan.n_c))
+        for pi, piece in enumerate(s.continuum.pieces):
+            col0, n_cols, blocks = plan.pieces[pi]
+            X = rng.uniform(0.2, 1.2, (piece.eval_sel.shape[0], n_cols))
+            if blocks:
+                self._plan_piece_columns(pi, X, M)
+            pix = np.asarray(s.eval_idx)[piece.eval_sel]
+            for j in range(n_cols):
+                z = np.zeros(s.n_wave)
+                z[pix] = X[:, j]
+                z[~in_chunk] = 0.0
+                ref[:, col0 + j] = (self._lsf_apply(z) - base)[s.sel_full]
+        got = np.zeros_like(ref)
+        got[plan.rows] = M
+        return float(np.max(np.abs(got - ref))) if ref.size else 0.0
 
     def _marginal_columns_full(self, e, x):
         """Full-grid reference for the design matrix, ``(len(sel_full), n_c)``.
@@ -642,7 +686,7 @@ class JointNumpyLogPosterior:
     vector, plus the (shared) transform Jacobian and prior terms — the twin of a
     :class:`tahr.JointPipeline` log-posterior. Same call conventions."""
 
-    def __init__(self, spec: JointFrozenSpec, *, restrict_columns: bool = True):
+    def __init__(self, spec: JointFrozenSpec, *, restrict_columns: bool | None = None):
         self.s = spec
         self.twins = [NumpyLogPosterior(sk, restrict_columns=restrict_columns)
                       for sk in spec.specs]
