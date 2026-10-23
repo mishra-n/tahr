@@ -17,6 +17,8 @@ verifies the twin against the JAX log-posterior at ``y_init`` before returning
 
 from __future__ import annotations
 
+import warnings
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -35,6 +37,11 @@ __all__ = ["JitVmapBackend", "freeze_model_spec", "freeze_joint_model_spec",
 # on the 22-param GTO log-posterior; generous margin, still far below any
 # posterior width)
 _VERIFY_ATOL = 2.0
+# The twin's restricted marginal-column plan vs its full-grid chunked LSF (random O(1)
+# inputs, entries O(1)): rounding is ~1e-16, so anything above this is a plan bug.
+_COLUMN_PLAN_ATOL = 1e-12
+# Same scale for the LSF of the model at the likelihood rows (_SelLSF) vs the full operator.
+_SEL_LSF_ATOL = 1e-12
 
 
 class JitVmapBackend:
@@ -75,8 +82,84 @@ def _phys(spec_raw, lo, hi, uses_log):
     return float(b(jnp.asarray(spec_raw), lo, hi))
 
 
+def _sorted_disjoint_chunks(starts, stops, n_wave, max_chunk_len):
+    """The chunk layout every LSF builder produces (``_merge_overlapping_chunks``):
+    sorted, disjoint, non-empty, inside the grid. The twin's exact reductions (eval
+    pixels, column plan, m0 at likelihood rows) are derived for this layout only."""
+    starts = np.asarray(starts, np.int64)
+    stops = np.asarray(stops, np.int64)
+    return bool(starts.size and not (
+        np.any(starts < 0) or np.any(stops > n_wave) or np.any(stops <= starts)
+        or np.any(stops - starts > max_chunk_len) or np.any(starts[1:] < stops[:-1])))
+
+
+def _eval_pixels(sel, kernels, chunk_starts, chunk_stops, n_wave, max_chunk_len,
+                 pad_mode, *, rule="reach"):
+    """Full-grid pixels at which the twin evaluates τ and the continuum (chunked LSF).
+
+    ``rule="reach"`` (default): the union, over every likelihood pixel ``p`` in chunk
+    ``c``, of the inputs ``p``'s convolution output actually reads -- ``p + h - t`` for
+    the chunk kernel's NONZERO taps ``t`` (kernels are symmetrically zero-padded to a
+    common length, so a short kernel's zero taps read nothing), clipped to the chunk
+    -- plus the chunk's last pixel in "edge" mode (the over-read fill source). For the
+    sorted, disjoint chunks every builder produces, the twin's LSF (``_lsf_apply``,
+    the JAX operator's mirror) reads a chunk's own pixels only, so the input anywhere
+    else meets a zero tap or is never read: the log-posterior is unchanged, and a
+    masked gap wider than the kernel between two fit windows of one chunk costs
+    nothing. Likelihood pixels in no chunk are pass-through and stay at the 1.0
+    scatter default, as on the JAX side (``AbsorptionPipeline._call_chunked``).
+
+    ``rule="hull"``: the rule before 2026-10-23, kept for the bit-identity tests and
+    before/after benchmarks -- one ``[min(sel) - k2, max(sel) + k2]`` hull per chunk
+    across every masked gap, and the whole ``max_chunk_len`` window of a chunk whose
+    slice overruns the grid (a rule from when the LSF clamped; it now pads). Also the
+    fallback for a chunk layout that is not sorted and disjoint."""
+    sel = np.asarray(sel, np.int64)
+    edge = pad_mode == "edge"
+    keep = []
+    if rule == "reach" and _sorted_disjoint_chunks(chunk_starts, chunk_stops, n_wave,
+                                                   max_chunk_len):
+        h = (kernels.shape[1] - 1) // 2
+        for c in range(chunk_starts.shape[0]):
+            st, sp = int(chunk_starts[c]), int(chunk_stops[c])
+            m = sel[(sel >= st) & (sel < sp)]
+            if m.size == 0:
+                continue
+            nz = np.flatnonzero(kernels[c] != 0.0)
+            if nz.size:
+                # output p reads input p + h - t for nonzero taps t in [nz[0], nz[-1]]
+                mark = np.zeros(sp - st + 1, np.int64)
+                np.add.at(mark, np.clip(m + h - int(nz[-1]), st, sp) - st, 1)
+                np.add.at(mark, np.clip(m + h - int(nz[0]) + 1, st, sp) - st, -1)
+                keep.append(st + np.flatnonzero(np.cumsum(mark)[:-1] > 0))
+            if edge:
+                keep.append(np.asarray([sp - 1], np.int64))
+    elif rule in ("reach", "hull"):
+        k2 = kernels.shape[1] // 2
+        for c in range(chunk_starts.shape[0]):
+            start, stop = int(chunk_starts[c]), int(chunk_stops[c])
+            if start < 0 or start + max_chunk_len > n_wave:
+                # this chunk's fixed-size slice used to clamp (window shifts): keep
+                # its whole window rather than reasoning about the shift
+                sc = min(max(start, 0), n_wave - max_chunk_len)
+                keep.append(np.arange(sc, sc + max_chunk_len, dtype=np.int64))
+                continue
+            m = sel[(sel >= start) & (sel < stop)]
+            if m.size == 0:
+                continue
+            lo = max(start, int(m.min()) - k2)
+            hi = min(stop, int(m.max()) + k2 + 1)
+            keep.append(np.arange(lo, hi, dtype=np.int64))
+            if edge:
+                keep.append(np.asarray([stop - 1], np.int64))
+    else:
+        raise ValueError(f"unknown eval_set rule {rule!r} (expected 'reach' or 'hull')")
+    return np.unique(np.concatenate(keep)) if keep else np.zeros(0, np.int64)
+
+
 def freeze_model_spec(problem, pipeline, spectrum, windows, *, verify=True,
-                      piece_offset=0, marginal="problem", require_all=True):
+                      piece_offset=0, marginal="problem", require_all=True,
+                      eval_set="reach"):
     """Build a :class:`tahr.fastlike.FrozenModelSpec` twin of ``problem``.
 
     ``problem`` must be the ``SamplingProblem`` built from ``pipeline`` (same
@@ -95,6 +178,9 @@ def freeze_model_spec(problem, pipeline, spectrum, windows, *, verify=True,
     Fitted wavelength offsets ARE covered: each collapses to a static boolean mask
     over the eval grid (the range test is on observed wavelength) plus one scalar,
     so they cost the twin nothing per step.
+
+    ``eval_set`` picks the chunked-LSF evaluation pixels (:func:`_eval_pixels`):
+    "reach" (default) or the pre-2026-10-23 "hull" rule (tests / benchmarks only).
     """
     from ..fastlike.spec import (AbsorberSpec, FrozenModelSpec,
                                  MarginalContinuumSpec, WaveOffsetSpec)
@@ -184,34 +270,14 @@ def freeze_model_spec(problem, pipeline, spectrum, windows, *, verify=True,
         max_chunk_len = int(lsf.max_chunk_len)
         pad_mode = str(lsf.pad_mode)
         # EXACT evaluation reduction: the likelihood reads the model only at
-        # masked pixels, and a chunk's convolution output at pixel p reads
-        # inputs within kernel_halfwidth of p (inside the chunk data range) —
-        # so τ/continuum need evaluating only on the mask dilated by the
-        # kernel half-width (plus each chunk's last pixel, the "edge" fill
-        # source). All other chunk pixels keep the scatter default (1.0),
-        # which only affects convolution outputs that the likelihood never
-        # reads. This is what makes the twin ~5-7x cheaper per eval than
-        # evaluating every chunk pixel (which the JAX side does), at zero
-        # change to the log-posterior.
-        k2 = kernels.shape[1] // 2
-        keep = []
-        for c in range(chunk_starts.shape[0]):
-            start, stop = int(chunk_starts[c]), int(chunk_stops[c])
-            if start < 0 or start + max_chunk_len > n_wave:
-                # this chunk's fixed-size slice clamps (window shifts) — keep
-                # its whole window rather than reasoning about the shift
-                sc = min(max(start, 0), n_wave - max_chunk_len)
-                keep.append(np.arange(sc, sc + max_chunk_len, dtype=np.int64))
-                continue
-            m = sel[(sel >= start) & (sel < stop)]
-            if m.size == 0:
-                continue
-            lo = max(start, int(m.min()) - k2)
-            hi = min(stop, int(m.max()) + k2 + 1)
-            keep.append(np.arange(lo, hi, dtype=np.int64))
-            if pad_mode == "edge":
-                keep.append(np.asarray([stop - 1], np.int64))
-        eval_idx = np.unique(np.concatenate(keep)) if keep else np.zeros(0, np.int64)
+        # masked pixels, so τ/continuum are evaluated only where an LSF output at
+        # a masked pixel can read them (see _eval_pixels). All other chunk pixels
+        # keep the scatter default (1.0), which only meets zero kernel taps. This
+        # is what makes the twin several times cheaper per eval than evaluating
+        # every chunk pixel (which the JAX side does), at zero change to the
+        # log-posterior.
+        eval_idx = _eval_pixels(sel, kernels, chunk_starts, chunk_stops, n_wave,
+                                max_chunk_len, pad_mode, rule=eval_set)
         wave_eval = wave[eval_idx]
     else:
         mode = "identity"
@@ -310,6 +376,9 @@ def freeze_model_spec(problem, pipeline, spectrum, windows, *, verify=True,
         derived_broadening=tuple(getattr(problem, "derived_broadening", ())),
         meta={"n_absorbers": len(absorbers), "consumed": frozenset(consumed)})
 
+    _check_column_plan(spec)
+    _check_sel_lsf(spec)
+    _check_fused_tau(spec, problem.y_init)
     if verify:
         from ..fastlike.model import NumpyLogPosterior
         twin = NumpyLogPosterior(spec)
@@ -326,7 +395,88 @@ def freeze_model_spec(problem, pipeline, spectrum, windows, *, verify=True,
     return spec
 
 
-def freeze_joint_model_spec(problem, pipeline, spectra, windows_list, *, verify=True):
+def _check_column_plan(spec):
+    """One-time self-check of the twin's restricted marginal-column plan.
+
+    ``NumpyLogPosterior.check_column_plan`` compares the plan with the full-grid chunked
+    LSF on random inputs. The build-time verify below only probes y_init against JAX with
+    a 2-nat tolerance, which a subtle plan error in an untested chunk geometry could pass;
+    this check is exact. On a mismatch the spec is pinned to the full-grid column path
+    (``spec.meta["restrict_columns"] = False``, read by every twin built from it, pool
+    workers included) and a RuntimeWarning says so; the verify then checks that path.
+    Records the deviation in ``spec.meta["column_plan_check"]``."""
+    from ..fastlike.model import NumpyLogPosterior
+    twin = NumpyLogPosterior(spec, restrict_columns=True, fused_tau=False, sel_lsf=False)
+    if twin._col_plan is None:
+        return
+    dev = twin.check_column_plan()
+    spec.meta["column_plan_check"] = dev
+    if not dev <= _COLUMN_PLAN_ATOL:                      # NaN fails too
+        spec.meta["restrict_columns"] = False
+        warnings.warn(
+            f"fastlike: the restricted marginal-column plan disagrees with the full-grid "
+            f"LSF by {dev:.3g} (> {_COLUMN_PLAN_ATOL}) on this spec; falling back to the "
+            "full-grid column path (correct, slower). Please report this geometry.",
+            RuntimeWarning, stacklevel=3)
+
+
+def _check_sel_lsf(spec):
+    """One-time self-check of the twin's LSF-at-the-likelihood-rows operator (m0 on the
+    marginal path, the whole model otherwise) against the full chunked LSF
+    (``NumpyLogPosterior.check_sel_lsf``: random O(1) eval-pixel values, exact to
+    rounding). On a mismatch the spec is pinned to the full operator
+    (``spec.meta["sel_lsf"] = False``, read by every twin built from it, pool workers
+    included) with a RuntimeWarning; the verify then checks that path. Records
+    ``spec.meta["sel_lsf_check"]``."""
+    from ..fastlike.model import NumpyLogPosterior
+    twin = NumpyLogPosterior(spec, restrict_columns=False, fused_tau=False, sel_lsf=True)
+    if twin._sel_lsf is None:
+        return
+    dev = twin.check_sel_lsf()
+    spec.meta["sel_lsf_check"] = dev
+    if not dev <= _SEL_LSF_ATOL:                          # NaN fails too
+        spec.meta["sel_lsf"] = False
+        warnings.warn(
+            f"fastlike: the LSF at the likelihood rows disagrees with the full chunked LSF "
+            f"by {dev:.3g} (> {_SEL_LSF_ATOL}) on this spec; falling back to the full "
+            "operator (correct, slower). Please report this geometry.",
+            RuntimeWarning, stacklevel=3)
+
+
+def _check_fused_tau(spec, y_init, n_jitter=2, seed=0):
+    """One-time check of the fused optical-depth kernel on THIS spec's lines and pixels.
+
+    exp(-tau) from :func:`tahr.fastlike.voigt.tau_fused` vs the per-absorber reference
+    path at y_init and ``n_jitter`` points around it (rounding-level agreement; a wrong
+    inner range or branch would be > 1e-7). On a mismatch the spec is pinned to the
+    reference path (``spec.meta["fused_tau"] = False``, read by every twin built from it,
+    pool workers included) with a RuntimeWarning. Records ``spec.meta["fused_tau_check"]``.
+    No-op when the kernel is unavailable (no numba / TAHR_FASTLIKE_VOIGT=wofz)."""
+    from ..fastlike.model import NumpyLogPosterior
+    from ..fastlike.voigt import FUSED_TAU_ATOL, fused_tau_available
+    if not fused_tau_available():
+        return
+    twin = NumpyLogPosterior(spec, restrict_columns=False, fused_tau=True, sel_lsf=False)
+    y0 = np.asarray(y_init, np.float64)
+    rng = np.random.default_rng(seed)
+    dev = 0.0
+    for y in [y0] + [y0 + 0.5 * rng.standard_normal(y0.shape) for _ in range(n_jitter)]:
+        x, _ = twin._y_to_x_and_logjac(y)
+        e_f, e_r = twin._absorption(x), twin._absorption_reference(x)
+        d = np.where(np.isnan(e_f) & np.isnan(e_r), 0.0, np.abs(e_f - e_r))
+        dev = max(dev, float(np.max(d)) if d.size else 0.0)
+    spec.meta["fused_tau_check"] = dev
+    if not dev <= FUSED_TAU_ATOL:                         # NaN fails too
+        spec.meta["fused_tau"] = False
+        warnings.warn(
+            f"fastlike: the fused optical-depth kernel disagrees with the reference path "
+            f"by {dev:.3g} (> {FUSED_TAU_ATOL}) on this spec; falling back to the "
+            "reference path (correct, slower). Please report this spec.",
+            RuntimeWarning, stacklevel=3)
+
+
+def freeze_joint_model_spec(problem, pipeline, spectra, windows_list, *, verify=True,
+                            eval_set="reach"):
     """NumPy twin of a :class:`tahr.JointPipeline` problem: one frozen spec per
     dataset view, summed by :class:`tahr.fastlike.model.JointNumpyLogPosterior`.
 
@@ -343,7 +493,7 @@ def freeze_joint_model_spec(problem, pipeline, spectra, windows_list, *, verify=
     for k in range(pipeline.n_datasets):
         sk = freeze_model_spec(problem, pipeline.view(k), spectra[k], windows_list[k],
                                verify=False, piece_offset=offs[k], marginal=per[k],
-                               require_all=False)
+                               require_all=False, eval_set=eval_set)
         consumed |= set(sk.meta["consumed"])
         specs.append(sk)
     missing = [nm for nm in problem.param_names if nm not in consumed]

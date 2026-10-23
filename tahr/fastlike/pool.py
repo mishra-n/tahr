@@ -45,8 +45,9 @@ def _init_worker(spec_or_none):
     # fork path: _G["f"] arrived by copy-on-write from the parent
     # warm the (possibly numba-jitted) Voigt kernel; cache=True makes this a
     # disk-cache load after the first process ever compiled it
-    from .voigt import voigt_H
+    from .voigt import fused_tau_available, voigt_H
     voigt_H(np.array([1e-3]), np.zeros((2, 1)))
+    fused_tau_available()       # fused-kernel self-check (cached; a no-op after fork)
 
 
 def _eval_shard(y_shard):

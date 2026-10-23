@@ -29,7 +29,7 @@ import os
 import numpy as np
 from scipy.special import wofz
 
-__all__ = ["voigt_H", "voigt_backend"]
+__all__ = ["voigt_H", "voigt_backend", "tau_fused", "tau_reference", "fused_tau_available"]
 
 _Z2_CUT = 112.0
 _SQRT_PI = float(np.sqrt(np.pi))
@@ -169,3 +169,219 @@ def voigt_H(a: np.ndarray, u: np.ndarray) -> np.ndarray:
     a_row = np.ravel(np.asarray(a, np.float64))
     u = np.asarray(u, np.float64)
     return _IMPL(a_row, u)
+
+
+# ---------------------------------------------------------------------------------------
+# Fused optical depth: every line of every absorber in ONE numba call per evaluation
+#
+# ``tau_fused`` returns exp(-tau) on the eval pixels, tau = sum over absorbers k and their
+# lines j of coef_j * H(a_j, u_ij), u_ij = (C/(lambda_i/opz_k) - nu0_j)/sigma_D_j -- the
+# SAME per-element expressions as NumpyLogPosterior._absorption with the numba backend,
+# without its (n_px x n_lines) temporaries (u, H, coef*H) and separate sum/exp passes.
+# Per line, H is evaluated in two passes:
+#
+# 1. branch-free over all pixels: the asymptotic value (Zaghloul 2018, the old kernel's
+#    else-branch) written in REAL arithmetic,
+#        Re[i/(sqrt(pi) z) (1 + az(1 + az(3 + 15 az)))] = (y Pr - x Pi) / (sqrt(pi) |z|^2),
+#    az = 1/(2 z^2), added only where NOT (|z|^2 < 112) -- the old kernel's predicate on
+#    the same x, so NaN propagates exactly as before;
+# 2. the inner series (the old kernel's if-branch, verbatim) where |z|^2 < 112. With
+#    monotone wavelengths, x is monotone in the pixel index (every step is a correctly
+#    rounded monotone operation), so that set is one contiguous range found by bisection;
+#    otherwise (wave offsets breaking monotonicity) a full scan.
+#
+# error_model="numpy" drops numba's per-division zero checks; no fastmath (strict IEEE).
+# Differences from the old kernel are rounding only: the real-arithmetic asymptotic branch,
+# the per-absorber accumulation order over lines, and libm exp vs numpy's exp (measured
+# |d exp(-tau)| <= ~4e-16). The old kernel stays the reference and the fallback (no numba,
+# TAHR_FASTLIKE_VOIGT=wofz, or a failed self-check).
+# ---------------------------------------------------------------------------------------
+_tau_fused_kernel = None
+try:  # pragma: no cover - exercised via the fused-kernel tests
+    from numba import njit as _njit
+
+    from ._constants import C_AS as _C_AS
+
+    @_njit(cache=True, inline="always", error_model="numpy")
+    def _h_inner(x, y, erfcx_y, inv_den, s1y):
+        # the |z|^2 < 112 branch of _voigt916_kernel, verbatim
+        xy = x * y
+        exx = np.exp(-x * x)
+        if xy == 0.0:
+            sinc_term = x * xy / np.pi
+        else:
+            sx = np.sin(xy)
+            sinc_term = x * sx * sx / (np.pi * xy)
+        f = exx * (erfcx_y * np.cos(2.0 * xy) + sinc_term)
+        t = np.exp(-x)
+        tinv = 1.0 / t
+        p = 1.0
+        q = 1.0
+        sigma23 = 0.0
+        for n in range(27):
+            p *= t
+            q *= tinv
+            sigma23 += inv_den[n] * (p + q)
+        sigma23 *= exx
+        return f + y / np.pi * (-np.cos(2.0 * xy) * exx * s1y + 0.5 * sigma23)
+
+    @_njit(cache=True, error_model="numpy")
+    def _inner_range(nu, n0, sd, y2):
+        """[i0, i1) = {i : x_i*x_i + y2 < 112}, x_i = (nu_i - n0)/sd, for nu
+        NON-INCREASING in i (wavelength increasing): the predicate is F..F T..T where
+        x > 0 and T..T F..F where x <= 0, so three bisections find it exactly."""
+        n = nu.shape[0]
+        lo, hi = 0, n                       # c = first i with x_i <= 0
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if (nu[mid] - n0) / sd <= 0.0:
+                hi = mid
+            else:
+                lo = mid + 1
+        c = lo
+        lo, hi = 0, c                       # first i in [0, c) where the predicate holds
+        while lo < hi:
+            mid = (lo + hi) // 2
+            xm = (nu[mid] - n0) / sd
+            if xm * xm + y2 < _Z2_CUT:
+                hi = mid
+            else:
+                lo = mid + 1
+        i0 = lo
+        lo, hi = c, n                       # first i in [c, n) where it fails
+        while lo < hi:
+            mid = (lo + hi) // 2
+            xm = (nu[mid] - n0) / sd
+            if xm * xm + y2 < _Z2_CUT:
+                lo = mid + 1
+            else:
+                hi = mid
+        return i0, lo
+
+    @_njit(cache=True, error_model="numpy")
+    def _tau_fused_kernel(wave_tau, abs_ptr, opz, nu0, sigma_D, a, coef, monotone,
+                          exp_a2n2, a2n2, s1_num, s1_den, out):
+        n = wave_tau.shape[0]
+        tau_k = np.empty(n)
+        nu = np.empty(n)
+        inv_den = np.empty(27)
+        for i in range(n):
+            out[i] = 0.0                    # tau, exponentiated in place at the end
+        for k in range(opz.shape[0]):
+            o = opz[k]
+            for i in range(n):
+                nu[i] = _C_AS / (wave_tau[i] / o)
+                tau_k[i] = 0.0
+            for j in range(abs_ptr[k], abs_ptr[k + 1]):
+                y = a[j]
+                y2 = y * y
+                n0 = nu0[j]
+                sd = sigma_D[j]
+                c = coef[j]
+                # pass 1: asymptotic branch everywhere, kept where NOT (|z|^2 < 112)
+                for i in range(n):
+                    x = (nu[i] - n0) / sd
+                    x2 = x * x
+                    r2 = x2 + y2
+                    inv = 1.0 / r2
+                    inv2 = inv * inv
+                    azr = 0.5 * (x2 - y2) * inv2
+                    azi = -(x * y) * inv2
+                    p1r = 3.0 + 15.0 * azr
+                    p1i = 15.0 * azi
+                    p2r = 1.0 + (azr * p1r - azi * p1i)
+                    p2i = azr * p1i + azi * p1r
+                    pr = 1.0 + (azr * p2r - azi * p2i)
+                    pi_ = azr * p2i + azi * p2r
+                    h = (y * pr - x * pi_) * inv / _SQRT_PI
+                    tau_k[i] += c * h if not (r2 < _Z2_CUT) else 0.0
+                # pass 2: inner series where |z|^2 < 112 (per-line constants hoisted)
+                for m in range(27):
+                    inv_den[m] = exp_a2n2[m] / (a2n2[m] + y2)
+                s1y = 0.0
+                for m in range(8):
+                    s1y += s1_num[m] / (s1_den[m] + y2)
+                erfcx_y = _erfcx_scalar(y)
+                if monotone:
+                    i0, i1 = _inner_range(nu, n0, sd, y2)
+                else:
+                    i0, i1 = 0, n
+                for i in range(i0, i1):
+                    x = (nu[i] - n0) / sd
+                    if x * x + y2 < _Z2_CUT:
+                        tau_k[i] += c * _h_inner(x, y, erfcx_y, inv_den, s1y)
+            for i in range(n):
+                out[i] += tau_k[i]
+        for i in range(n):
+            out[i] = np.exp(-out[i])
+        return out
+
+except Exception:  # pragma: no cover - numba genuinely unavailable
+    _tau_fused_kernel = None
+
+
+def tau_fused(wave_tau, abs_ptr, opz, nu0, sigma_D, a, coef, monotone):
+    """exp(-tau) on ``wave_tau`` for lines grouped by absorber (``abs_ptr``: CSR offsets,
+    one ``opz`` per absorber); ``monotone`` = ``wave_tau`` is non-decreasing. Requires
+    :func:`fused_tau_available`."""
+    out = np.empty(wave_tau.shape[0])
+    _tau_fused_kernel(wave_tau, abs_ptr, opz, nu0, sigma_D, a, coef, bool(monotone),
+                      _EXP_A2N2, _A2N2, _S1_NUM, _S1_DEN, out)
+    return out
+
+
+def tau_reference(wave_tau, abs_ptr, opz, nu0, sigma_D, a, coef):
+    """The same quantity the way ``NumpyLogPosterior._absorption`` computes it with the
+    selected backend: (n_px x n_lines) u and H per absorber, ``.sum(axis=1)``, ``np.exp``."""
+    from ._constants import C_AS
+    tau = np.zeros(wave_tau.shape[0])
+    for k in range(opz.shape[0]):
+        sl = slice(int(abs_ptr[k]), int(abs_ptr[k + 1]))
+        nu_rest = C_AS / (wave_tau / opz[k])
+        u = (nu_rest[:, None] - nu0[None, sl]) / sigma_D[None, sl]
+        tau += (coef[None, sl] * voigt_H(a[None, sl], u)).sum(axis=1)
+    return np.exp(-tau)
+
+
+# Deviation allowed between the fused kernel and the reference on the self-check's O(1)
+# exp(-tau) values: rounding is ~4e-16, a real error (wrong branch / missed range) is >1e-7.
+FUSED_TAU_ATOL = 1e-12
+_FUSED_OK = None
+
+
+def _fused_self_check(atol=FUSED_TAU_ATOL):
+    """Fused kernel vs :func:`tau_reference` (old numba kernel) on synthetic absorbers
+    spanning a = 1e-6..2 and the |z|^2 = 112 boundary, damped cores included; and the
+    bisection vs the full scan, which must agree BITWISE (same per-pixel operations)."""
+    rng = np.random.default_rng(0)
+    wave = np.linspace(1200.0, 1232.0, 6001)
+    n_abs, per = 4, (1, 3, 2, 5)
+    ptr = np.concatenate([[0], np.cumsum(per)]).astype(np.int64)
+    nl = int(ptr[-1])
+    opz = 1.0 + rng.uniform(-3e-4, 3e-4, n_abs)
+    lam0 = rng.uniform(1203.0, 1229.0, nl)
+    lam0[0] = 1215.67
+    nu0 = 2.99792458e18 / lam0
+    b = rng.uniform(2.0, 60.0, nl)
+    sigma_D = b * nu0 / 2.99792458e5
+    a = np.exp(rng.uniform(np.log(1e-6), np.log(2.0), nl))
+    coef = 10.0 ** rng.uniform(-4.0, 1.0, nl)
+    a[0], coef[0] = 5e-3, 3e3                         # damped core: tau ~ 3e3 at line centre
+    try:
+        got = tau_fused(wave, ptr, opz, nu0, sigma_D, a, coef, True)
+        scan = tau_fused(wave, ptr, opz, nu0, sigma_D, a, coef, False)
+        ref = tau_reference(wave, ptr, opz, nu0, sigma_D, a, coef)
+    except Exception:                                 # noqa: BLE001
+        return False
+    return bool(np.array_equal(got, scan) and np.all(np.isfinite(got))
+                and np.max(np.abs(got - ref)) <= atol)
+
+
+def fused_tau_available() -> bool:
+    """True when the fused kernel can serve the twin: numba backend selected (not wofz,
+    numba imports) and the one-time self-check above passes (cached per process)."""
+    global _FUSED_OK
+    if _FUSED_OK is None:
+        _FUSED_OK = bool(_BACKEND == "numba" and _tau_fused_kernel is not None
+                         and _fused_self_check())
+    return _FUSED_OK
