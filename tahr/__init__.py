@@ -17,11 +17,12 @@ if _n_cpu_devices:
         ).strip()
 
 # Float64 is mandatory — LM conditioning at rtol=1e-8 and the frequency-space
-# Voigt formulation both need it. See spec §3.1.
+# Voigt formulation both need it.
 import jax as _jax
 
 _jax.config.update("jax_enable_x64", True)
 
+from ._version import __version__
 from ._constants import (
     C_AS,
     C_KMS,
@@ -65,8 +66,12 @@ from .lsf import (
     InstrumentLSF,
     build_gaussian_lsf,
     build_instrument_lsf,
+    build_cos_nuv_lsf,
+    build_hires_lsf,
     build_joint_lsf,
     build_mike_lsf,
+    build_optical_lsf,
+    build_xshooter_lsf,
     combine_instrument_lsfs,
 )
 from .mcmc import (
@@ -94,6 +99,7 @@ from .spectrum import Spectrum, air_to_vacuum, fit_polynomial_continuum, vacuum_
 from .windows import Exclude, LineWindow, LineWindowSet
 
 __all__ = [
+    "__version__",
     "C_AS",
     "C_KMS",
     "PREFACTOR_TAU_CM2_HZ",
@@ -134,6 +140,10 @@ __all__ = [
     "build_instrument_lsf",
     "build_gaussian_lsf",
     "build_mike_lsf",
+    "build_hires_lsf",
+    "build_xshooter_lsf",
+    "build_optical_lsf",
+    "build_cos_nuv_lsf",
     "combine_instrument_lsfs",
     "build_joint_lsf",
     "Spectrum",

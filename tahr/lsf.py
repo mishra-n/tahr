@@ -70,8 +70,8 @@ COS_GRATING_SPLIT_AA = 1480.0
 # keep the code path they were validated against. It is wrong nearly everywhere it fires:
 # E230M (~1574-3111 A) and G230M (~1640-3100 A) OVERLAP, so no wavelength separates them
 # -- a STIS coadd is ONE grating, a property of the observation, not of lambda. Note that
-# the pixel-scale reference this module ships, data/lsf/stis/of8g59020_x1d.fits, is ITSELF
-# an E230M x1d (OPT_ELEM = E230M, APERTURE = 0.2X0.2, CENWAVE = 2415) spanning
+# the pixel-scale reference this module ships, data/lsf/stis/stis_e230m_pixel_scale.npz, is
+# ITSELF from an E230M x1d (OPT_ELEM = E230M, APERTURE = 0.2X0.2, CENWAVE = 2415) spanning
 # 1984.8-2820.3 A -- i.e. the only regime in which the STIS stretch ratio is interpolated
 # rather than extrapolated is precisely the one this rule calls G230M. Pass
 # ``stis_grating=`` to state which grating the data actually is.
@@ -199,7 +199,11 @@ def _load_stis_kernel(grating: str, aperture: str) -> tuple[np.ndarray, np.ndarr
 
 
 def _load_stis_pixel_scale_reference() -> tuple[np.ndarray, np.ndarray]:
-    """Load wavelength midpoints and d_lambda/d_pix from of8g59020_x1d.fits.
+    """Load the STIS E230M pixel-scale reference bundled with the package.
+
+    ``data/lsf/stis/stis_e230m_pixel_scale.npz`` holds, for every pair of adjacent pixels
+    in every echelle order of an archival E230M/2415 (0.2X0.2) x1d spectrum, the
+    wavelength midpoint and the wavelength step, sorted by wavelength.
 
     Returns
     -------
@@ -207,24 +211,11 @@ def _load_stis_pixel_scale_reference() -> tuple[np.ndarray, np.ndarray]:
     scale_lsf : ndarray (n,) of d_lambda/d_pix in Å/pix at those midpoints.
     """
     try:
-        from astropy.io import fits
-
-        path = files("tahr.data.lsf.stis") / "of8g59020_x1d.fits"
-        with fits.open(str(path)) as hdul:
-            wave_orders = np.asarray(hdul[1].data["WAVELENGTH"], dtype=np.float64)
-        # Compute per-order d_lambda/d_pix, gather midpoints
-        mids: list[np.ndarray] = []
-        scales: list[np.ndarray] = []
-        for order in wave_orders:
-            d = np.diff(order)
-            if len(d) > 0:
-                m = 0.5 * (order[1:] + order[:-1])
-                mids.append(m)
-                scales.append(d)
-        wave_mid = np.concatenate(mids)
-        scale_lsf = np.concatenate(scales)
-        idx = np.argsort(wave_mid)
-        return wave_mid[idx], scale_lsf[idx]
+        path = files("tahr.data.lsf.stis") / "stis_e230m_pixel_scale.npz"
+        with path.open("rb") as fh, np.load(fh, allow_pickle=False) as table:
+            wave_mid = np.asarray(table["wave_mid_aa"], dtype=np.float64)
+            scale_lsf = np.asarray(table["dlam_dpix_aa"], dtype=np.float64)
+        return wave_mid, scale_lsf
     except Exception as exc:
         warnings.warn(
             f"could not load STIS pixel-scale reference ({exc!r}); "
@@ -875,13 +866,33 @@ def build_gaussian_lsf(
     return _assemble_instrument_lsf(chunks, len(wave), pad_mode=pad_mode)
 
 
-def _load_mike_lsf_table() -> list[tuple[str, float, float, float, float]]:
-    """Load the per-arm Magellan/MIKE Gaussian-LSF table shipped with tahr.
+def _optical_table_path(instrument: str, table: "str | Path | None") -> Path:
+    """Path of an optical-spectrograph LSF table: ``table`` if given, else a file placed in the package.
 
-    Returns a list of ``(arm, wave_min_aa, wave_max_aa, fwhm_kms, resolution)``
-    parsed from ``tahr/data/lsf/mike/mike_lsf.csv``.
+    Slit-limited resolution depends on the slit, binning and night, so tahr ships no optical
+    tables. A site can drop its own at ``tahr/data/lsf/<instrument>/<instrument>_lsf.csv`` to
+    make it the default for that instrument.
     """
-    path = files("tahr.data.lsf.mike") / "mike_lsf.csv"
+    if table is not None:
+        path = Path(table).expanduser()
+        if not path.is_file():
+            raise FileNotFoundError(f"{instrument} LSF table not found: {path}")
+        return path
+    path = Path(str(files("tahr"))) / "data" / "lsf" / instrument / f"{instrument}_lsf.csv"
+    if not path.is_file():
+        raise FileNotFoundError(
+            f"no {instrument} LSF table: pass table=<csv path> (the format is described in the "
+            f"build_{instrument}_lsf docstring), or use build_gaussian_lsf with your own FWHM."
+        )
+    return path
+
+
+def _load_mike_lsf_table(table: "str | Path | None" = None) -> list[tuple[str, float, float, float, float]]:
+    """Load a per-arm Magellan/MIKE Gaussian-LSF table.
+
+    Returns a list of ``(arm, wave_min_aa, wave_max_aa, fwhm_kms, resolution)``.
+    """
+    path = _optical_table_path("mike", table)
     rows: list[tuple[str, float, float, float, float]] = []
     with path.open("r") as fh:
         for raw in fh:
@@ -891,7 +902,7 @@ def _load_mike_lsf_table() -> list[tuple[str, float, float, float, float]]:
             arm, wlo, whi, fwhm, res = line.split(",")
             rows.append((arm.strip(), float(wlo), float(whi), float(fwhm), float(res)))
     if not rows:
-        raise ValueError("mike_lsf.csv contained no data rows")
+        raise ValueError(f"{path} contained no data rows")
     return rows
 
 
@@ -899,31 +910,37 @@ def build_mike_lsf(
     spectrum_wave_aa: np.ndarray,
     windows: LineWindowSet,
     *,
+    table: "str | Path | None" = None,
     grouping_delta_aa: float = 10.0,
     catalog=None,
     pad_mode: str = "constant",
 ) -> "InstrumentLSF | IdentityLSF":
-    """Build a Magellan/MIKE LSF from the per-arm FWHM table shipped with tahr.
+    """Build a Magellan/MIKE LSF from a per-arm FWHM table.
 
     A convenience wrapper over :func:`build_gaussian_lsf`: the Gaussian FWHM is
-    looked up per line group from ``tahr/data/lsf/mike/mike_lsf.csv`` by
-    observed wavelength (MIKE blue ≈ 9.8 km/s, red ≈ 12.0 km/s — the
-    slit-limited values from the MIKE instrument README). One call therefore
-    handles a window set spanning both arms, with no instrument constants in
-    user code — the optical analogue of :func:`build_instrument_lsf` for
-    COS/FUSE/STIS. A line outside both arms' coverage falls back to the nearest
-    arm's FWHM.
+    looked up per line group by observed wavelength, so one call handles a window
+    set spanning both arms. A line outside both arms' coverage falls back to the
+    nearest arm's FWHM.
 
-    See :func:`build_gaussian_lsf` for the kernel construction and parameters.
+    Parameters
+    ----------
+    table : path, optional
+        CSV with one row per arm and the columns
+        ``arm,wave_min_aa,wave_max_aa,fwhm_kms,resolution`` (``#`` comment lines and
+        the header row are skipped). The slit-limited FWHM depends on the slit and
+        binning, so measure it for your own setup (for example from arc lines).
+        Without ``table``, a file placed at ``tahr/data/lsf/mike/mike_lsf.csv`` is used.
+
+    See :func:`build_gaussian_lsf` for the kernel construction and the other parameters.
     """
-    table = _load_mike_lsf_table()
+    rows = _load_mike_lsf_table(table)
 
     def fwhm_fn(central_aa: float) -> float:
-        for _arm, wlo, whi, fwhm, _res in table:
+        for _arm, wlo, whi, fwhm, _res in rows:
             if wlo <= central_aa <= whi:
                 return fwhm
         nearest = min(
-            table,
+            rows,
             key=lambda r: min(abs(central_aa - r[1]), abs(central_aa - r[2])),
         )
         return nearest[3]
@@ -938,18 +955,18 @@ def build_mike_lsf(
     )
 
 
-def _load_setup_lsf_table(instrument: str) -> list[dict]:
-    """Rows of ``tahr/data/lsf/<instrument>/<instrument>_lsf.csv`` (``#`` comments skipped).
+def _load_setup_lsf_table(instrument: str, table: "str | Path | None" = None) -> list[dict]:
+    """Rows of a per-setup LSF table (``#`` comments skipped).
 
     Each row is a dict of the CSV header columns; ``wave_min_aa``, ``wave_max_aa`` and
     ``fwhm_kms`` are floats. Used by the per-setup Gaussian LSFs (HIRES, X-shooter), whose
     width depends on the night and slit, so a row is selected by its ``setup`` string.
     """
-    path = files(f"tahr.data.lsf.{instrument}") / f"{instrument}_lsf.csv"
+    path = _optical_table_path(instrument, table)
     with path.open("r") as fh:
         lines = [l.strip() for l in fh if l.strip() and not l.lstrip().startswith("#")]
     if len(lines) < 2:
-        raise ValueError(f"{instrument}_lsf.csv contained no data rows")
+        raise ValueError(f"{path} contained no data rows")
     cols = [c.strip() for c in lines[0].split(",")]
     rows = []
     for raw in lines[1:]:
@@ -970,10 +987,12 @@ def _build_setup_lsf(
     grouping_delta_aa: float,
     catalog,
     pad_mode: str,
+    table: "str | Path | None" = None,
 ) -> "InstrumentLSF | IdentityLSF":
-    rows = [r for r in _load_setup_lsf_table(instrument) if r["setup"] == setup]
+    all_rows = _load_setup_lsf_table(instrument, table)
+    rows = [r for r in all_rows if r["setup"] == setup]
     if not rows:
-        known = sorted({r["setup"] for r in _load_setup_lsf_table(instrument)})
+        known = sorted({r["setup"] for r in all_rows})
         raise ValueError(f"{instrument} LSF: unknown setup {setup!r}; known: {known}")
 
     def fwhm_fn(central_aa: float) -> float:
@@ -1000,20 +1019,35 @@ def build_hires_lsf(
     windows: LineWindowSet,
     *,
     setup: str,
+    table: "str | Path | None" = None,
     fwhm_scale: float = 1.0,
     grouping_delta_aa: float = 10.0,
     catalog=None,
     pad_mode: str = "constant",
 ) -> "InstrumentLSF | IdentityLSF":
-    """Keck/HIRES Gaussian LSF for one observing ``setup`` from ``tahr/data/lsf/hires/hires_lsf.csv``.
+    """Keck/HIRES Gaussian LSF for one observing ``setup``, read from a per-setup table.
 
-    The FWHM per CCD was measured from the ThAr arc of the same night (KOA lev1 ``Arc_Lamp``);
-    e.g. ``setup="KOA_2012-04-13_U059Hb_C1_UV"`` (J1553, 5.75 km/s) or
-    ``"KOA_2008-08-22_CS280Hr_C1_RED"`` (J0209, 5.53 km/s). ``fwhm_scale`` multiplies the
-    tabulated width (LSF-systematic variants). See :func:`build_gaussian_lsf`.
+    The width of an echelle LSF depends on the decker, binning and night, so it is looked
+    up by a ``setup`` label that you define, typically one per observing run.
+
+    Parameters
+    ----------
+    setup : str
+        Label of the rows to use.
+    table : path, optional
+        CSV whose header has at least the columns ``setup,wave_min_aa,wave_max_aa,fwhm_kms``,
+        one row per setup and detector (``#`` comment lines are skipped; extra columns such
+        as notes are ignored). A good source for ``fwhm_kms`` is the width of arc lines
+        from the same night. Without ``table``, a file placed at
+        ``tahr/data/lsf/hires/hires_lsf.csv`` is used.
+    fwhm_scale : float
+        Multiplies the tabulated width, for LSF-systematics variants.
+
+    A line that falls between detectors takes the nearest row's width.
+    See :func:`build_gaussian_lsf` for the kernel construction and the other parameters.
     """
     return _build_setup_lsf("hires", spectrum_wave_aa, windows, setup=setup, fwhm_scale=fwhm_scale,
-                            grouping_delta_aa=grouping_delta_aa, catalog=catalog, pad_mode=pad_mode)
+                            grouping_delta_aa=grouping_delta_aa, catalog=catalog, pad_mode=pad_mode, table=table)
 
 
 def build_xshooter_lsf(
@@ -1021,22 +1055,24 @@ def build_xshooter_lsf(
     windows: LineWindowSet,
     *,
     setup: str,
+    table: "str | Path | None" = None,
     fwhm_scale: float = 1.0,
     grouping_delta_aa: float = 10.0,
     catalog=None,
     pad_mode: str = "constant",
 ) -> "InstrumentLSF | IdentityLSF":
-    """VLT/X-shooter Gaussian LSF for one arm/slit ``setup`` from ``tahr/data/lsf/xshooter/xshooter_lsf.csv``.
+    """VLT/X-shooter Gaussian LSF for one arm/slit ``setup``, read from a per-setup table.
 
-    ``"UVB_1.0_header"`` (55.0 km/s, ESO Phase-3 nominal; probably an upper bound -- fit with
-    ``fwhm_scale`` 1.0 and 0.84), ``"VIS_0.9_telluric_J0209"`` (28.2 km/s, measured on telluric
-    lines) or ``"VIS_0.9_header"`` (33.6 km/s). See :func:`build_gaussian_lsf`.
+    Same table format and parameters as :func:`build_hires_lsf` (default file
+    ``tahr/data/lsf/xshooter/xshooter_lsf.csv``). The nominal resolution in the ESO
+    Phase 3 headers assumes a filled slit and is an upper bound on the width in good
+    seeing; a width measured on telluric lines of the same exposure is preferable, and
+    ``fwhm_scale`` lets you fit with both.
     """
     return _build_setup_lsf("xshooter", spectrum_wave_aa, windows, setup=setup, fwhm_scale=fwhm_scale,
-                            grouping_delta_aa=grouping_delta_aa, catalog=catalog, pad_mode=pad_mode)
+                            grouping_delta_aa=grouping_delta_aa, catalog=catalog, pad_mode=pad_mode, table=table)
 
 
-COS_NUV_LSF_TABLE = "<local path>"
 COS_G230L_DISP_AA = 0.39     # native G230L dispersion (A per detector pixel), COS IHB
 
 
@@ -1070,7 +1106,7 @@ def build_cos_nuv_lsf(
     spectrum_wave_aa: np.ndarray,
     windows: LineWindowSet,
     *,
-    table: str = COS_NUV_LSF_TABLE,
+    table: "str | Path | None" = None,
     native_disp_aa: float = COS_G230L_DISP_AA,
     grouping_delta_aa: float = 10.0,
     catalog=None,
@@ -1078,11 +1114,19 @@ def build_cos_nuv_lsf(
 ) -> "InstrumentLSF | IdentityLSF":
     """COS NUV (G230L) LSF from the STScI tabulated model profile, one kernel per line group.
 
-    Added 2026-11-07 so low-resolution CG230L non-detections can enter a Voigt fit as in-fit upper limits (user rule:
-    every limit from the fit). The table's rows are native detector pixels (``native_disp_aa`` per pixel, 0.39 A for
-    G230L); each chunk's kernel is the column interpolated to the chunk's central wavelength and resampled onto the
-    data's local pixel width. Combine with the FUV LSF on the same grid via :func:`combine_instrument_lsfs` (or as the
-    ``"cosnuv"`` group of :func:`build_optical_lsf`).
+    Lets low-resolution G230L data, for example a non-detection, enter a Voigt fit so that
+    the limit comes out of the fit itself. The table's rows are native detector pixels
+    (``native_disp_aa`` per pixel, 0.39 A for G230L); each chunk's kernel is the column
+    interpolated to the chunk's central wavelength and resampled onto the data's local pixel
+    width. Combine with the FUV LSF on the same grid via :func:`combine_instrument_lsfs` (or as
+    the ``"cosnuv"`` group of :func:`build_optical_lsf`).
+
+    Parameters
+    ----------
+    table : path, optional
+        The STScI COS NUV model LSF table: a header row of wavelengths (A), then one row per
+        native pixel offset. tahr does not bundle it. When omitted, the path comes from
+        ``$TAHR_COS_NUV_LSF`` or ``[lsf] cos_nuv_table`` in the config file (:mod:`tahr.config`).
     """
     if catalog is None:
         from .atomic import CATALOG as _C
@@ -1091,7 +1135,10 @@ def build_cos_nuv_lsf(
     wave = np.asarray(spectrum_wave_aa, dtype=np.float64)
     if len(windows) == 0:
         return IdentityLSF()
-    lam, prof = _load_cos_nuv_table(table)
+    from .config import require_setting
+
+    table = require_setting("lsf", "cos_nuv_table", table, what="The COS NUV LSF table", argument="table")
+    lam, prof = _load_cos_nuv_table(str(Path(table).expanduser()))
     line_obs_aa = sorted({catalog.lookup(w.tempname).lam0_aa * (1.0 + w.z) for w in windows.windows})
     chunks: list[_ChunkSpec] = []
     for group in _group_line_wavelengths(line_obs_aa, grouping_delta_aa):
@@ -1114,11 +1161,11 @@ def build_optical_lsf(
     windows: LineWindowSet,
     **kwargs,
 ) -> "InstrumentLSF | IdentityLSF":
-    """Dispatch to the optical Gaussian LSF builders: ``"mike"``, ``"hires"`` or ``"xshooter"``.
+    """Dispatch to a table-driven LSF builder: ``"mike"``, ``"hires"``, ``"xshooter"`` or ``"cosnuv"``.
 
-    ``kwargs`` go to :func:`build_mike_lsf` / :func:`build_hires_lsf` / :func:`build_xshooter_lsf`
-    (HIRES and X-shooter need ``setup=``). Combine with a UV LSF built on the same grid via
-    :func:`combine_instrument_lsfs`.
+    ``kwargs`` go to :func:`build_mike_lsf` / :func:`build_hires_lsf` / :func:`build_xshooter_lsf` /
+    :func:`build_cos_nuv_lsf` (HIRES and X-shooter need ``setup=``). Combine with a UV LSF built
+    on the same grid via :func:`combine_instrument_lsfs`.
     """
     builders = {"mike": build_mike_lsf, "hires": build_hires_lsf, "xshooter": build_xshooter_lsf,
                 "cosnuv": build_cos_nuv_lsf}

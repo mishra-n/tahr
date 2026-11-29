@@ -4,55 +4,83 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tahr"
-version = "0.1.0"
-description = "Differentiable Voigt-profile absorption-line fitting for UV quasar spectra"
+dynamic = ["version"]
+description = "Differentiable Voigt-profile absorption-line fitting for quasar spectra, with MCMC and Cloudy ionization modelling"
 readme = "README.md"
 requires-python = ">=3.10"
-license = {text = "Apache-2.0"}
-authors = [{name = "tahr authors"}]
+authors = [{name = "Nishant Mishra"}]
+keywords = ["astronomy", "spectroscopy", "absorption lines", "Voigt profile", "circumgalactic medium", "JAX"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering :: Astronomy",
+]
 dependencies = [
     "jax>=0.4.30",
     "jaxlib",
     "equinox>=0.11",
     "optimistix>=0.0.9",
-    "interpax>=0.3",
-    "chex",
     "exojax>=1.0",
     "numpy>=1.24",
     "scipy",
     "pandas",
     "astropy>=7.0",
-    "specutils>=2.0",
-    "mendeleev",
-    "roman",
     "matplotlib",
 ]
 
+[project.urls]
+Repository = "https://github.com/mishra-n/tahr"
+Documentation = "https://github.com/mishra-n/tahr/tree/main/docs"
+
 [project.optional-dependencies]
+# posterior sampling with emcee, convergence diagnostics and corner plots
 mcmc = [
     "emcee>=3.1",
     "arviz",
     "corner",
 ]
+# nested sampling (evidence, model comparison)
+nested = [
+    "nautilus-sampler",
+    "dynesty",
+]
+# faster likelihood for long chains: numba Voigt kernel and the process-pool backend
+fast = [
+    "numba",
+    "psutil",
+    "threadpoolctl",
+]
+# Cloudy grid tools and ionization inference (a Cloudy install is needed only to run new grids)
 cloudy = [
     "emcee>=3.1",
     "arviz",
     "corner",
     "pyyaml",
     "scikit-learn",
+    "mendeleev",
+    "roman",
+]
+# running the tutorial notebooks
+notebooks = [
+    "jupyterlab",
+    "nbconvert",
+    "ipykernel",
+]
+all = [
+    "tahr[mcmc,nested,fast,cloudy]",
 ]
 dev = [
+    "tahr[all,notebooks]",
     "pytest>=7",
     "pytest-cov",
     "ruff",
     "black",
     "isort",
-    "emcee>=3.1",
-    "arviz",
-    "corner",
-    "pyyaml",
-    "scikit-learn",
 ]
+
+[tool.setuptools.dynamic]
+version = {attr = "tahr._version.__version__"}
 
 [tool.setuptools.packages.find]
 where = ["."]
@@ -61,17 +89,15 @@ include = ["tahr*"]
 [tool.setuptools.package-data]
 "tahr" = [
     "data/*.npy",
-    "data/lines.csv",
-    "data/lsf/cos/lp1/*.npy",
-    "data/lsf/cos/lp2/*.npy",
-    "data/lsf/cos/lp3/*.npy",
-    "data/lsf/cos/lp4/*.npy",
+    "data/*.csv",
+    "data/*.md",
+    "data/aliases/*.csv",
+    "data/lsf/cos/lp*/*.npy",
     "data/lsf/fuse/*.csv",
     "data/lsf/stis/*.txt",
-    "data/lsf/stis/*.fits",
-    "data/lsf/mike/*.csv",
-    "data/lsf/hires/*.csv",
-    "data/lsf/xshooter/*.csv",
+    "data/lsf/stis/*.npz",
+    "data/lsf/*/*_lsf.csv",
+    "tests/data/cloudy/*",
 ]
 
 [tool.pytest.ini_options]
