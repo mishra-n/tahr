@@ -86,6 +86,15 @@ def _resolve_moves(moves):
 
 
 @dataclass(frozen=True)
+
+def _emcee_seed(seed) -> int:
+    """32-bit seed for emcee's proposal generator, derived from ``mcmc_fit``'s ``seed``.
+
+    Kept separate from the stream that draws the initial ensemble (a ``default_rng(seed)``
+    Generator), so the two are independent.
+    """
+    return int(np.random.SeedSequence([int(seed), 0x7A4]).generate_state(1)[0])
+
 class SamplerOutput:
     """What a sampler driver returns to :func:`tahr.mcmc_fit` (y-space chain plus
     bookkeeping); converted there into an :class:`~tahr.mcmc.MCMCResult`."""
@@ -181,6 +190,9 @@ class EmceeSampler:
 
             sampler = emcee.EnsembleSampler(n_walkers, n, log_prob, vectorize=True,
                                             moves=_resolve_moves(moves))
+            # emcee draws its proposals from a RandomState it copied from NumPy's global
+            # state at construction; seed it from `seed` so a chain is reproducible.
+            sampler.random_state = np.random.RandomState(_emcee_seed(seed)).get_state()
             t0 = time.perf_counter()
             if n_steps == "auto":
                 from .controller import ConvergenceConfig, run_windowed

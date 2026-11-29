@@ -202,10 +202,13 @@ def mcmc_fit(pipeline, spectrum, windows, *,
     the sum over datasets, and both backends support it (the pool freezes one
     NumPy twin per dataset view).
 
-    **Reproducibility.** ``seed`` fixes the initial ensemble and the continuum
-    draws, but emcee copies NumPy's *global* random state when the sampler is
-    built and draws its proposals from that copy. Call ``np.random.seed(...)``
-    before ``mcmc_fit`` as well for a bit-reproducible chain.
+    **Reproducibility.** ``seed`` fixes the initial ensemble, the continuum
+    draws and emcee's proposal generator, so the same inputs and ``seed`` give
+    the same chain on the same machine and library versions. (Before 0.2.0 the
+    proposals came from NumPy's global random state.) The process-pool backend
+    evaluates the same log-posterior, so the chain does not depend on
+    ``n_processes``; parallel floating-point reductions can still differ in the
+    last bits between machines.
     """
     if isinstance(ordering, str):
         if ordering != "auto":

@@ -62,9 +62,10 @@ class ParamPrior:
     bounds : (float, float) or None, default None
         ``(lo, hi)`` in PHYSICAL units (cm^-2 for N, K for T, km/s for v and b,
         Å for knot locations), not log10. None keeps the pipeline's hard bounds.
-        Bounds outside the pipeline's hard bounds are clipped to them, because the
-        sampler maps back to the pipeline through its bijector; the clipped box is
-        what appears in ``diagnostics["prior_spec"]``.
+        Bounds outside the pipeline's hard bounds are clipped to them, with a
+        ``UserWarning``, because the sampler maps back to the pipeline through its
+        bijector; the clipped box is what appears in ``diagnostics["prior_spec"]``.
+        To really widen a prior, widen the absorber's ``bounds`` as well.
 
     Notes
     -----
@@ -217,6 +218,11 @@ class PriorSpec:
                     # overrides must lie within the pipeline's hard bounds (axis->raw
                     # uses the pipeline bijector); clip + note otherwise.
                     if lo[i] < pipe_lo[i] or hi[i] > pipe_hi[i]:
+                        warnings.warn(
+                            f"prior bounds for {name!r} ({lo[i]:.6g}, {hi[i]:.6g}) extend past "
+                            f"the model's hard bounds ({pipe_lo[i]:.6g}, {pipe_hi[i]:.6g}); the "
+                            f"prior is truncated to the model box. Widen the absorber's bounds "
+                            f"if the posterior may reach that edge.", stacklevel=3)
                         lo[i] = max(lo[i], pipe_lo[i]); hi[i] = min(hi[i], pipe_hi[i])
             if not (lo[i] < hi[i]):
                 raise ValueError(f"prior bounds for {name!r} must satisfy lo<hi, got ({lo[i]}, {hi[i]})")
