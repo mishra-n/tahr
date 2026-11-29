@@ -509,6 +509,8 @@ def _per_line(value, tempname: str, what: str):
     """
     if not isinstance(value, Mapping):
         return value
+    # ``value`` has canonical keys (mosaic_from_windows canonicalises it) and so does
+    # ``tempname`` (LineWindowSet stores canonical names).
     if tempname in value:
         return value[tempname]
     if "default" in value:
@@ -684,6 +686,13 @@ def mosaic_from_windows(
         raise ValueError(f"level must be 'p90', 'mean' or 'auto', got {level!r}")
     if catalog is None:
         from .atomic import CATALOG as catalog
+    # Per-line mappings may name lines by alias; windows carry canonical names.
+    if isinstance(n_interior_knots, Mapping):
+        n_interior_knots = catalog.canonical_keys(n_interior_knots, "n_interior_knots")
+    if isinstance(coef_rel_bounds, Mapping):
+        coef_rel_bounds = catalog.canonical_keys(coef_rel_bounds, "coef_rel_bounds")
+    if isinstance(level_core_kms, Mapping):
+        level_core_kms = catalog.canonical_keys(level_core_kms, "level_core_kms")
     level_pixels = (_level_pixels(spectrum, windows, level_core_kms, catalog)
                     if scale == "local" and level != "p90" else None)
 

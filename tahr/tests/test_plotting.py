@@ -24,15 +24,15 @@ from tahr import (
 
 def _make_two_absorber_spectrum():
     rng = np.random.default_rng(7)
-    wave = np.linspace(1820, 1860, 600)  # observed-frame LyA near z=0.5
+    wave = np.linspace(1820, 1860, 600)  # observed-frame HI_1215 near z=0.5
     main = build_voigt_absorber(
-        line_tempnames=["LyA"], z=0.5,
+        line_tempnames=["HI_1215"], z=0.5,
         broadening_spec={"kind": "thermal", "T_initial": 1e4, "b_other_initial": 14.0},
         N_initial={"HI": 5e14}, v_initial=0.0,
     )
-    # A separate "contaminant" — LyA at a different z, falling in the same window
+    # A separate "contaminant" — HI_1215 at a different z, falling in the same window
     cont = build_voigt_absorber(
-        line_tempnames=["LyA"], z=0.51,
+        line_tempnames=["HI_1215"], z=0.51,
         broadening_spec={"kind": "thermal", "T_initial": 1e4, "b_other_initial": 14.0},
         N_initial={"HI": 1e14}, v_initial=0.0,
     )
@@ -47,7 +47,7 @@ def _make_two_absorber_spectrum():
 def test_plot_ion_panels_main_only():
     pipe, spectrum = _make_two_absorber_spectrum()
     windows = LineWindowSet(windows=(
-        LineWindow("LyA", 0.5, ((-300., 300.),), "main"),
+        LineWindow("HI_1215", 0.5, ((-300., 300.),), "main"),
     ))
     with tempfile.TemporaryDirectory() as tmp:
         out = os.path.join(tmp, "panels.png")
@@ -61,8 +61,8 @@ def test_plot_ion_panels_main_only():
 def test_plot_ion_panels_main_and_contaminant():
     pipe, spectrum = _make_two_absorber_spectrum()
     windows = LineWindowSet(windows=(
-        LineWindow("LyA", 0.5, ((-300., 300.),), "main"),
-        LineWindow("LyA", 0.51, ((-300., 300.),), "contam"),
+        LineWindow("HI_1215", 0.5, ((-300., 300.),), "main"),
+        LineWindow("HI_1215", 0.51, ((-300., 300.),), "contam"),
     ))
     with tempfile.TemporaryDirectory() as tmp:
         out = os.path.join(tmp, "panels.png")
@@ -81,7 +81,7 @@ def test_plot_ion_panels_main_and_contaminant():
 def test_plot_ion_panels_custom_vrange():
     pipe, spectrum = _make_two_absorber_spectrum()
     windows = LineWindowSet(windows=(
-        LineWindow("LyA", 0.5, ((-500., 500.),), "main"),
+        LineWindow("HI_1215", 0.5, ((-500., 500.),), "main"),
     ))
     fig = plot_ion_panels(pipe, spectrum, windows, vrange_kms=500.0)
     # All visible axes should have the x-limits at +/- vrange
@@ -100,7 +100,7 @@ def test_plot_ion_panels_show_components():
     """show_components overplots each main absorber and adds a keyed legend."""
     pipe, spectrum = _make_two_absorber_spectrum()
     windows = LineWindowSet(windows=(
-        LineWindow("LyA", 0.5, ((-300., 300.),), "main"),
+        LineWindow("HI_1215", 0.5, ((-300., 300.),), "main"),
     ))
     with tempfile.TemporaryDirectory() as tmp:
         out = os.path.join(tmp, "panels_components.png")
@@ -125,7 +125,7 @@ def test_plot_ion_panels_no_components_no_legend():
     """Without show_components there is no figure legend (default behaviour)."""
     pipe, spectrum = _make_two_absorber_spectrum()
     windows = LineWindowSet(windows=(
-        LineWindow("LyA", 0.5, ((-300., 300.),), "main"),
+        LineWindow("HI_1215", 0.5, ((-300., 300.),), "main"),
     ))
     fig = plot_ion_panels(pipe, spectrum, windows, vrange_kms=300.0)
     assert len(fig.legends) == 0
@@ -152,7 +152,7 @@ def test_bin_by_leaves_model_curves_on_the_full_grid():
 
     wave = np.linspace(1210.0, 1222.0, 1200)
     absorber = build_voigt_absorber(
-        line_tempnames=["LyA"], z=0.0,
+        line_tempnames=["HI_1215"], z=0.0,
         broadening_spec={"kind": "thermal", "T_initial": 1e4, "b_other_initial": 15.0},
         N_initial={"HI": 1e14}, v_initial=0.0,
     )
@@ -160,7 +160,7 @@ def test_bin_by_leaves_model_curves_on_the_full_grid():
                                   lsf=IdentityLSF())
     flux = np.asarray(pipeline(jnp.asarray(wave)))
     spectrum = Spectrum.from_arrays(wave, flux, 0.05 * np.ones_like(wave))
-    windows = LineWindowSet.uniform(tempnames=["LyA"], z=0.0, vmin=-300.0, vmax=300.0)
+    windows = LineWindowSet.uniform(tempnames=["HI_1215"], z=0.0, vmin=-300.0, vmax=300.0)
 
     for bin_by in (4, lambda lam: 5 if lam < 1300.0 else 1):
         fig = plot_ion_panels(pipeline, spectrum, windows, show_components=True,
@@ -177,7 +177,7 @@ def test_masked_pixels_are_drawn_not_hidden():
 
     wave = np.linspace(1210.0, 1222.0, 800)
     absorber = build_voigt_absorber(
-        line_tempnames=["LyA"], z=0.0,
+        line_tempnames=["HI_1215"], z=0.0,
         broadening_spec={"kind": "thermal", "T_initial": 1e4, "b_other_initial": 15.0},
         N_initial={"HI": 1e14}, v_initial=0.0,
     )
@@ -187,7 +187,7 @@ def test_masked_pixels_are_drawn_not_hidden():
     sigma = 0.05 * np.ones_like(wave)
     sigma[400] = np.inf                     # one masked pixel, mid-line
     spectrum = Spectrum.from_arrays(wave, flux, sigma)
-    windows = LineWindowSet.uniform(tempnames=["LyA"], z=0.0, vmin=-300.0, vmax=300.0)
+    windows = LineWindowSet.uniform(tempnames=["HI_1215"], z=0.0, vmin=-300.0, vmax=300.0)
 
     for bin_by in (1, 4):
         fig = plot_ion_panels(pipeline, spectrum, windows, bin_by=bin_by)

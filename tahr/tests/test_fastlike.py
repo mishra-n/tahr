@@ -50,7 +50,7 @@ _BOUNDS = {"N_HI": (1e12, 1e17), "N_OVI": (1e12, 1e16), "v": (-200.0, 200.0),
            "b_HI": (2.0, 60.0), "b_OVI": (2.0, 60.0)}
 
 
-def _abs(kind, lines=("LyA",), logN=13.8, v=-10.0, freeze=()):
+def _abs(kind, lines=("HI_1215",), logN=13.8, v=-10.0, freeze=()):
     if kind == "thermal":
         bs = {"kind": "thermal", "T_initial": 2e4, "b_other_initial": 11.0}
     elif kind == "turb_frac":
@@ -61,14 +61,14 @@ def _abs(kind, lines=("LyA",), logN=13.8, v=-10.0, freeze=()):
     else:
         bs = {"kind": "frozen", "b_kms": 25.0}
     N_init = {"HI": 10.0 ** logN}
-    if "OVI_1" in lines:
+    if "OVI_1031" in lines:
         N_init["OVI"] = 10.0 ** (logN - 0.6)
     return build_voigt_absorber(line_tempnames=list(lines), z=0.0,
                                 broadening_spec=bs, N_initial=N_init,
                                 v_initial=v, bounds=_BOUNDS, freeze=freeze)
 
 
-def _abs_at(z, kind="turb_frac", lines=("LyA",), logN=13.6, v=0.0):
+def _abs_at(z, kind="turb_frac", lines=("HI_1215",), logN=13.6, v=0.0):
     """_abs but at an arbitrary redshift, for a line in a spliced trailing arm."""
     bs = ({"kind": "turb_frac", "b_ref_initial": 12.0, "f_turb_initial": 0.5}
           if kind == "turb_frac" else {"kind": "frozen", "b_kms": 12.0})
@@ -101,8 +101,8 @@ _SPLICE_Z_TR = 1601.0 / 1215.6701 - 1.0
 
 
 def _spliced_windows():
-    w_uv = LineWindowSet.uniform(tempnames=["LyA"], z=0.0, vmin=-600.0, vmax=600.0)
-    w_tr = LineWindowSet.uniform(tempnames=["LyA"], z=_SPLICE_Z_TR,
+    w_uv = LineWindowSet.uniform(tempnames=["HI_1215"], z=0.0, vmin=-600.0, vmax=600.0)
+    w_tr = LineWindowSet.uniform(tempnames=["HI_1215"], z=_SPLICE_Z_TR,
                                  vmin=-120.0, vmax=120.0)
     return w_uv, w_tr, LineWindowSet(windows=tuple(w_uv.windows) + tuple(w_tr.windows))
 
@@ -128,7 +128,7 @@ def _piece(wave, coefs):
 def _parity_case(name):
     """Build (problem, pipeline, spectrum, windows) for a named model shape."""
     wave = np.linspace(1208.0, 1223.0, 700)
-    windows = LineWindowSet.uniform(tempnames=["LyA"], z=0.0, vmin=-400.0, vmax=400.0)
+    windows = LineWindowSet.uniform(tempnames=["HI_1215"], z=0.0, vmin=-400.0, vmax=400.0)
 
     if name == "identity_thermal_colorder":
         a0, a1 = _abs("thermal", v=-30.0), _abs("thermal", v=25.0, logN=14.1)
@@ -187,7 +187,7 @@ def _parity_case(name):
                              continuum_prior=ContinuumPrior(sigma_frac=0.08))
     elif name == "chunked_mixed_kinds":
         lsf = build_gaussian_lsf(wave, windows, fwhm_kms=10.0)
-        a0 = _abs("per_ion_total", lines=("LyA", "OVI_1"), v=-20.0)
+        a0 = _abs("per_ion_total", lines=("HI_1215", "OVI_1031"), v=-20.0)
         a1 = _abs("frozen", v=40.0, logN=13.4, freeze=("v",))
         pipe = AbsorptionPipeline(absorbers=(a0, a1), continuum=None, lsf=lsf)
         spec = _spectrum_for(pipe, wave, 3)
@@ -196,10 +196,10 @@ def _parity_case(name):
         # grouped_T: one T per ion group (H I "low", O VI "high"), a shared b_other. The wave
         # grid covers BOTH Ly-alpha and O VI 1032 so both temperatures move the likelihood.
         wave = np.concatenate([np.linspace(1024.0, 1040.0, 600), np.linspace(1208.0, 1223.0, 700)])
-        windows = LineWindowSet.uniform(tempnames=["LyA", "OVI_1"], z=0.0, vmin=-400.0, vmax=400.0)
+        windows = LineWindowSet.uniform(tempnames=["HI_1215", "OVI_1031"], z=0.0, vmin=-400.0, vmax=400.0)
         lsf = build_gaussian_lsf(wave, windows, fwhm_kms=12.0)
         grouped = build_voigt_absorber(
-            line_tempnames=["LyA", "OVI_1"], z=0.0,
+            line_tempnames=["HI_1215", "OVI_1031"], z=0.0,
             broadening_spec={"kind": "grouped_thermal", "groups": {"low": ["HI"], "high": ["OVI"]},
                              "T_initial": {"low": 2e4, "high": 3e5}, "b_other_initial": 9.0},
             N_initial={"HI": 10.0 ** 13.9, "OVI": 10.0 ** 13.6}, v_initial=-15.0,
@@ -443,7 +443,7 @@ def test_cross_backend_posterior_agreement():
 # interloper, G130M/G160M kernels, many short windows grouped into several chunks).
 # ---------------------------------------------------------------------------
 _DLA_WAVE = np.linspace(1185.0, 1265.0, 3201)
-_DLA_METALS = ("SiII_7", "SiII_6", "NV_1", "NV_2", "SiII_5")
+_DLA_METALS = ("SiII_1190", "SiII_1193", "NV_1238", "NV_1242", "SiII_1260")
 _DLA_BOUNDS = {**_BOUNDS, "N_SiII": (1e11, 1e16), "N_SiIII": (1e11, 1e15),
                "N_NV": (1e11, 1e15), "N_CIII": (1e11, 1e15), "N_NIII": (1e11, 1e15),
                "N_CII": (1e11, 1e16)}
@@ -456,7 +456,7 @@ def _dla_like_case(n_knots, pad, edge_piece=False):
     >0 = sampled knot LOCATIONS). ``edge_piece`` widens the Si II 1260 piece past its
     chunk's last pixel, so the "edge" pad fill reads a piece row (the fill term)."""
     wave = _DLA_WAVE
-    w_lya = LineWindowSet.uniform(tempnames=["LyA"], z=0.0, vmin=-900.0, vmax=900.0)
+    w_lya = LineWindowSet.uniform(tempnames=["HI_1215"], z=0.0, vmin=-900.0, vmax=900.0)
     w_met = LineWindowSet.uniform(tempnames=list(_DLA_METALS), z=0.0,
                                   vmin=-300.0, vmax=300.0)
     windows = LineWindowSet(windows=tuple(w_lya.windows) + tuple(w_met.windows))
@@ -466,7 +466,7 @@ def _dla_like_case(n_knots, pad, edge_piece=False):
         build_gaussian_lsf(wave, w_met, fwhm_kms=15.0, grouping_delta_aa=1.0,
                            pad_mode=pad))
     hi = build_voigt_absorber(
-        line_tempnames=["LyA"], z=0.0,
+        line_tempnames=["HI_1215"], z=0.0,
         broadening_spec={"kind": "turb_frac", "b_ref_initial": 20.0, "f_turb_initial": 0.6},
         N_initial={"HI": 10.0 ** 14.3}, v_initial=-15.0, bounds=_DLA_BOUNDS)
     met = build_voigt_absorber(
@@ -478,7 +478,7 @@ def _dla_like_case(n_knots, pad, edge_piece=False):
     pieces = []
     for tn in _DLA_METALS:
         lam0 = float(CATALOG.lookup(tn).lam0_aa)
-        vdom = (-300.0, 1500.0) if (edge_piece and tn == "SiII_5") else (-300.0, 300.0)
+        vdom = (-300.0, 1500.0) if (edge_piece and tn == "SiII_1260") else (-300.0, 300.0)
         coefs = tuple(1.0 + 0.03 * rng.standard_normal(n_knots + 2))
         pieces.append(_piece_at(wave, coefs, lam0, 0.0, vdom=vdom, n_knots=n_knots))
     cont = ContinuumMosaic(pieces=tuple(pieces))
@@ -492,7 +492,7 @@ def _dla_like_case(n_knots, pad, edge_piece=False):
 _CGM_Z = 0.35
 _CGM_WAVE = np.linspace(1300.0, 1410.0, 4401)
 # one continuum piece per window except C II 1036, whose window overlaps O VI 1037's
-_CGM_PIECES = ("LyB", "LyD", "CIII", "NIII", "OVI_1", "OVI_2")
+_CGM_PIECES = ("HI_1025", "HI_972", "CIII_977", "NIII_989", "OVI_1031", "OVI_1037")
 
 
 def _cgm_case(n_knots, pad, edge_piece=False):
@@ -503,8 +503,8 @@ def _cgm_case(n_knots, pad, edge_piece=False):
     G160M-like Gaussian kernels split at 1350 A. ``edge_piece`` stretches the N III
     piece past its chunk's last pixel (edge-fill term)."""
     wave = _CGM_WAVE
-    tn_h = ["LyB", "LyD"]
-    tn_m = ["CIII", "NIII", "OVI_1", "OVI_2", "CII_2"]
+    tn_h = ["HI_1025", "HI_972"]
+    tn_m = ["CIII_977", "NIII_989", "OVI_1031", "OVI_1037", "CII_1036"]
     w_h = LineWindowSet.uniform(tempnames=tn_h, z=_CGM_Z, vmin=-400.0, vmax=400.0)
     w_m = LineWindowSet.uniform(tempnames=tn_m, z=_CGM_Z, vmin=-300.0, vmax=300.0)
     windows = LineWindowSet(windows=tuple(w_h.windows) + tuple(w_m.windows))
@@ -520,21 +520,21 @@ def _cgm_case(n_knots, pad, edge_piece=False):
                            pad_mode=pad))
     tf = lambda b: {"kind": "turb_frac", "b_ref_initial": b, "f_turb_initial": 0.5}
     c0 = build_voigt_absorber(
-        line_tempnames=["LyB", "LyD", "CIII", "NIII", "CII_2"], z=_CGM_Z,
+        line_tempnames=["HI_1025", "HI_972", "CIII_977", "NIII_989", "CII_1036"], z=_CGM_Z,
         broadening_spec=tf(18.0), v_initial=-35.0, bounds=_DLA_BOUNDS,
         N_initial={"HI": 10.0 ** 15.2, "CIII": 10.0 ** 13.3, "NIII": 10.0 ** 13.4,
                    "CII": 10.0 ** 13.5})
     c1 = build_voigt_absorber(
-        line_tempnames=["LyB", "LyD", "CIII", "OVI_1", "OVI_2"], z=_CGM_Z,
+        line_tempnames=["HI_1025", "HI_972", "CIII_977", "OVI_1031", "OVI_1037"], z=_CGM_Z,
         broadening_spec=tf(30.0), v_initial=40.0, bounds=_DLA_BOUNDS,
         N_initial={"HI": 10.0 ** 14.3, "CIII": 10.0 ** 12.8, "OVI": 10.0 ** 14.0})
     fg = build_voigt_absorber(
-        line_tempnames=["LyA"], z=0.1401, broadening_spec=tf(25.0), v_initial=0.0,
+        line_tempnames=["HI_1215"], z=0.1401, broadening_spec=tf(25.0), v_initial=0.0,
         N_initial={"HI": 10.0 ** 13.6}, bounds=_DLA_BOUNDS)
     rng = np.random.default_rng(61 + n_knots)
     pieces = []
     for tn in _CGM_PIECES:
-        vdom = (-300.0, 1500.0) if (edge_piece and tn == "NIII") else (-300.0, 300.0)
+        vdom = (-300.0, 1500.0) if (edge_piece and tn == "NIII_989") else (-300.0, 300.0)
         coefs = tuple(1.0 + 0.03 * rng.standard_normal(n_knots + 2))
         pieces.append(_piece_at(wave, coefs, float(CATALOG.lookup(tn).lam0_aa), _CGM_Z,
                                 vdom=vdom, n_knots=n_knots))
@@ -675,9 +675,9 @@ def _piece_free_chunk_tail_case(pad="constant"):
     there it returns 0 − LSF(0) instead of the true 0. The JAX operator, and the
     restricted plan, give 0."""
     wave = np.linspace(1185.0, 1250.0, 2601)
-    w_a = LineWindowSet.uniform(tempnames=["SiII_6"], z=0.0, vmin=-250.0, vmax=250.0)
-    w_b = LineWindowSet.uniform(tempnames=["SiIII"], z=0.0, vmin=-300.0, vmax=300.0)
-    w_c = LineWindowSet.uniform(tempnames=["NV_1"], z=0.0, vmin=-300.0, vmax=300.0)
+    w_a = LineWindowSet.uniform(tempnames=["SiII_1193"], z=0.0, vmin=-250.0, vmax=250.0)
+    w_b = LineWindowSet.uniform(tempnames=["SiIII_1206"], z=0.0, vmin=-300.0, vmax=300.0)
+    w_c = LineWindowSet.uniform(tempnames=["NV_1238"], z=0.0, vmin=-300.0, vmax=300.0)
     windows = LineWindowSet(windows=tuple(w_a.windows) + tuple(w_b.windows)
                             + tuple(w_c.windows))
     lsf = combine_instrument_lsfs(
@@ -686,7 +686,7 @@ def _piece_free_chunk_tail_case(pad="constant"):
         build_gaussian_lsf(wave, w_b, fwhm_kms=20.0, grouping_delta_aa=0.25, pad_mode=pad),
         build_gaussian_lsf(wave, w_c, fwhm_kms=20.0, grouping_delta_aa=6.0, pad_mode=pad))
     met = build_voigt_absorber(
-        line_tempnames=["SiII_6", "SiIII", "NV_1"], z=0.0,
+        line_tempnames=["SiII_1193", "SiIII_1206", "NV_1238"], z=0.0,
         broadening_spec={"kind": "turb_frac", "b_ref_initial": 14.0, "f_turb_initial": 0.6},
         N_initial={"SiII": 10.0 ** 13.3, "SiIII": 10.0 ** 12.8, "NV": 10.0 ** 13.2},
         v_initial=5.0, bounds=_DLA_BOUNDS)
@@ -892,7 +892,7 @@ def _offset_case():
     wavelengths are not monotone and the fused kernel must take its full-scan path."""
     from tahr import build_wave_offset
     wave = np.linspace(1208.0, 1223.0, 700)
-    windows = LineWindowSet.uniform(tempnames=["LyA"], z=0.0, vmin=-400.0, vmax=400.0)
+    windows = LineWindowSet.uniform(tempnames=["HI_1215"], z=0.0, vmin=-400.0, vmax=400.0)
     lsf = build_gaussian_lsf(wave, windows, fwhm_kms=12.0, pad_mode="constant")
     a0, a1 = _abs("turb_frac", v=-30.0), _abs("turb_frac", v=25.0, logN=14.0)
     cont = ContinuumMosaic(pieces=(_piece(wave, (1.04, 0.97, 1.03, 0.99, 1.02)),))

@@ -35,9 +35,9 @@ def _measured_fwhm_kms(wave, out, centre, half=200):
 def test_hires_lsf_recovers_tabulated_fwhm(setup, ref):
     """A 1-pixel absorption convolved with build_hires_lsf has the tabulated FWHM (to 1 %)."""
     z = 0.08292 if setup == HIRES_J1553 else 0.390472
-    lam = CATALOG.df.loc["CaII_2", "lam0_aa"] * (1 + z)
+    lam = CATALOG.df.loc["CaII_3969", "lam0_aa"] * (1 + z)
     wave = lam * np.exp(np.arange(-3000, 3001) * 0.25 / C_KMS)      # 0.25 km/s pixels
-    win = LineWindowSet.uniform(tempnames=["CaII_2"], z=z, vmin=-300.0, vmax=300.0)
+    win = LineWindowSet.uniform(tempnames=["CaII_3969"], z=z, vmin=-300.0, vmax=300.0)
     flux = np.ones(wave.size)
     flux[3000] = 0.0
     out = build_hires_lsf(wave, win, setup=setup)(jnp.asarray(flux))
@@ -49,7 +49,7 @@ def test_hires_lsf_recovers_tabulated_fwhm(setup, ref):
 
 def test_xshooter_lsf_matches_explicit_gaussian_and_scale():
     wave = np.linspace(3240.0, 3330.0, 6000)
-    win = LineWindowSet.uniform(tempnames=["FeII_3"], z=0.390472, vmin=-500.0, vmax=500.0)
+    win = LineWindowSet.uniform(tempnames=["FeII_2382"], z=0.390472, vmin=-500.0, vmax=500.0)
     rng = np.random.default_rng(1)
     flux = jnp.asarray(rng.uniform(0.5, 1.0, wave.size))
     row = [r for r in _load_setup_lsf_table("xshooter") if r["setup"] == "UVB_1.0_header"][0]
@@ -63,7 +63,7 @@ def test_xshooter_lsf_matches_explicit_gaussian_and_scale():
 
 def test_unknown_setup_and_instrument_raise():
     wave = np.linspace(4200.0, 4320.0, 4000)
-    win = LineWindowSet.uniform(tempnames=["CaII_1"], z=0.08292, vmin=-300.0, vmax=300.0)
+    win = LineWindowSet.uniform(tempnames=["CaII_3934"], z=0.08292, vmin=-300.0, vmax=300.0)
     with pytest.raises(ValueError, match="unknown setup"):
         build_hires_lsf(wave, win, setup="nope")
     with pytest.raises(ValueError, match="unknown instrument"):
@@ -76,8 +76,8 @@ def test_optical_lsf_dispatch_and_combine_with_uv():
     uv = np.linspace(1480.0, 1575.0, 3000)
     opt = np.linspace(4245.0, 4310.0, 6000)
     wave = np.concatenate([uv, opt])
-    win_uv = LineWindowSet.uniform(tempnames=["SiII_3"], z=0.0, vmin=-300.0, vmax=300.0)
-    win_opt = LineWindowSet.uniform(tempnames=["CaII_1", "CaII_2"], z=z, vmin=-300.0, vmax=300.0)
+    win_uv = LineWindowSet.uniform(tempnames=["SiII_1526"], z=0.0, vmin=-300.0, vmax=300.0)
+    win_opt = LineWindowSet.uniform(tempnames=["CaII_3934", "CaII_3969"], z=z, vmin=-300.0, vmax=300.0)
     rng = np.random.default_rng(2)
     flux = jnp.asarray(rng.uniform(0.5, 1.0, wave.size))
     a = build_optical_lsf("hires", wave, win_opt, setup=HIRES_J1553)
@@ -85,8 +85,8 @@ def test_optical_lsf_dispatch_and_combine_with_uv():
     np.testing.assert_allclose(np.asarray(a(flux)), np.asarray(b(flux)), atol=0)
     # windows narrower than each slice, so the COS and HIRES chunks do not touch (touching chunks are merged
     # by tahr.lsf keeping the first kernel -- [private notes] refuses that layout)
-    win_uv = LineWindowSet.uniform(tempnames=["SiII_3"], z=0.0, vmin=-150.0, vmax=150.0)
-    win_opt = LineWindowSet.uniform(tempnames=["CaII_1"], z=z, vmin=-150.0, vmax=150.0)
+    win_uv = LineWindowSet.uniform(tempnames=["SiII_1526"], z=0.0, vmin=-150.0, vmax=150.0)
+    win_opt = LineWindowSet.uniform(tempnames=["CaII_3934"], z=z, vmin=-150.0, vmax=150.0)
     a_uv = build_instrument_lsf(wave, win_uv)
     b = build_hires_lsf(wave, win_opt, setup=HIRES_J1553)
     joint = combine_instrument_lsfs(a_uv, b)
@@ -97,10 +97,10 @@ def test_optical_lsf_dispatch_and_combine_with_uv():
 def test_new_optical_catalog_rows_and_old_rows_unchanged():
     new = {"MgII_2796": 2796.35427, "MgII_2803": 2803.53149, "MgI_2852": 2852.96328, "MnII_2576": 2576.877,
            "MnII_2594": 2594.499, "MnII_2606": 2606.462, "TiII_3073": 3073.8633, "TiII_3242": 3242.9184,
-           "NaI_3303": 3303.369, "NaI_3304": 3303.978, "FeI_3720": 3720.9928}
+           "NaI_3303.3": 3303.369, "NaI_3303.9": 3303.978, "FeI_3720": 3720.9928}
     for k, v in new.items():
         assert CATALOG.df.loc[k, "lam0_aa"] == pytest.approx(v, abs=1e-6)
     # the pre-existing hand-added rows keep their (UV) meaning
-    assert CATALOG.df.loc["MgII_1", "lam0_aa"] == pytest.approx(1239.9253)
-    assert CATALOG.df.loc["CaII_1", "lam0_aa"] == pytest.approx(3934.775)
+    assert CATALOG.df.loc["MgII_1239", "lam0_aa"] == pytest.approx(1239.9253)
+    assert CATALOG.df.loc["CaII_3934", "lam0_aa"] == pytest.approx(3934.775)
     assert CATALOG.df.index.is_unique

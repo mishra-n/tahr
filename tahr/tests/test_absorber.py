@@ -46,7 +46,7 @@ def _hand_tau_single_line(
 
 def test_build_voigt_absorber_lya_single_line():
     absorber = build_voigt_absorber(
-        line_tempnames=["LyA"],
+        line_tempnames=["HI_1215"],
         z=0.0,
         broadening_spec={"kind": "thermal", "T_initial": 1e4, "b_other_initial": 10.0},
         N_initial={"HI": 1e14},
@@ -54,7 +54,7 @@ def test_build_voigt_absorber_lya_single_line():
     )
     assert absorber.n_ions == 1
     assert absorber.distinct_ions == ("HI",)
-    assert absorber.line_tempnames == ("LyA",)
+    assert absorber.line_tempnames == ("HI_1215",)
 
 
 def test_tau_matches_scipy_wofz_lya():
@@ -64,14 +64,14 @@ def test_tau_matches_scipy_wofz_lya():
     N_hi = 1e14
 
     absorber = build_voigt_absorber(
-        line_tempnames=["LyA"],
+        line_tempnames=["HI_1215"],
         z=z,
         broadening_spec={"kind": "thermal", "T_initial": T, "b_other_initial": b_other},
         N_initial={"HI": N_hi},
         v_initial=v,
     )
 
-    line = CATALOG.lookup("LyA")
+    line = CATALOG.lookup("HI_1215")
     # Reference b: total Doppler for HI at T=1e4 K, b_other=10 km/s
     from tahr._constants import THERMAL_B_COEF
 
@@ -92,13 +92,13 @@ def test_tau_matches_scipy_wofz_lya():
 
 def test_tau_at_line_center_is_finite_and_positive():
     absorber = build_voigt_absorber(
-        line_tempnames=["LyA"],
+        line_tempnames=["HI_1215"],
         z=0.5,
         broadening_spec={"kind": "thermal", "T_initial": 1e4, "b_other_initial": 10.0},
         N_initial={"HI": 1e14},
         v_initial=0.0,
     )
-    lam0 = CATALOG.lookup("LyA").lam0_aa * (1.0 + 0.5)
+    lam0 = CATALOG.lookup("HI_1215").lam0_aa * (1.0 + 0.5)
     wave = jnp.asarray([lam0])
     tau = absorber.tau(wave)
     assert jnp.isfinite(tau[0])
@@ -106,16 +106,16 @@ def test_tau_at_line_center_is_finite_and_positive():
 
 
 def test_two_transitions_share_column_density():
-    """LyA + LyB share N(HI). At low-tau, EW ratio = (f_A * λ_A²) / (f_B * λ_B²)."""
+    """HI_1215 + HI_1025 share N(HI). At low-tau, EW ratio = (f_A * λ_A²) / (f_B * λ_B²)."""
     absorber = build_voigt_absorber(
-        line_tempnames=["LyA", "LyB"],
+        line_tempnames=["HI_1215", "HI_1025"],
         z=0.0,
         broadening_spec={"kind": "thermal", "T_initial": 1e4, "b_other_initial": 15.0},
         N_initial={"HI": 1e12},  # low N to stay in linear regime
         v_initial=0.0,
     )
-    lya = CATALOG.lookup("LyA")
-    lyb = CATALOG.lookup("LyB")
+    lya = CATALOG.lookup("HI_1215")
+    lyb = CATALOG.lookup("HI_1025")
 
     # Eval over each line center
     wave_a = jnp.linspace(lya.lam0_aa - 1.0, lya.lam0_aa + 1.0, 401)
@@ -132,7 +132,7 @@ def test_two_transitions_share_column_density():
 
 def test_tau_is_differentiable_with_jit():
     absorber = build_voigt_absorber(
-        line_tempnames=["LyA"],
+        line_tempnames=["HI_1215"],
         z=0.0,
         broadening_spec={"kind": "thermal", "T_initial": 1e4, "b_other_initial": 10.0},
         N_initial={"HI": 1e14},
@@ -156,7 +156,7 @@ def test_tau_is_differentiable_with_jit():
 
 def test_jit_matches_non_jit():
     absorber = build_voigt_absorber(
-        line_tempnames=["LyA"],
+        line_tempnames=["HI_1215"],
         z=0.3,
         broadening_spec={"kind": "thermal", "T_initial": 2e4, "b_other_initial": 12.0},
         N_initial={"HI": 5e13},
@@ -176,7 +176,7 @@ def test_bounds_roundtrip_for_n():
     N parameters use log_bounded (sigmoid in log-space) since they span many decades.
     """
     absorber = build_voigt_absorber(
-        line_tempnames=["LyA"],
+        line_tempnames=["HI_1215"],
         z=0.0,
         broadening_spec={"kind": "thermal", "T_initial": 1e4, "b_other_initial": 10.0},
         N_initial={"HI": 5e14},
@@ -190,11 +190,11 @@ def test_bounds_roundtrip_for_n():
 def test_velocity_shift_blueshifts_observed_wavelength():
     """If v is negative (blueshifted), the line peak moves to shorter observed λ."""
     z = 0.5
-    lam0 = CATALOG.lookup("LyA").lam0_aa
+    lam0 = CATALOG.lookup("HI_1215").lam0_aa
     lam_obs_0 = lam0 * (1.0 + z)
 
     absorber_neg = build_voigt_absorber(
-        line_tempnames=["LyA"],
+        line_tempnames=["HI_1215"],
         z=z,
         broadening_spec={"kind": "thermal", "T_initial": 1e4, "b_other_initial": 5.0},
         N_initial={"HI": 1e15},
@@ -209,7 +209,7 @@ def test_velocity_shift_blueshifts_observed_wavelength():
 
 def test_factory_accepts_quantity_bounds():
     absorber = build_voigt_absorber(
-        line_tempnames=["LyA"],
+        line_tempnames=["HI_1215"],
         z=0.0,
         broadening_spec={"kind": "thermal", "T_initial": 1e4, "b_other_initial": 10.0},
         N_initial={"HI": 1e14},
@@ -228,7 +228,7 @@ def test_factory_accepts_quantity_bounds():
 
 def test_factory_per_ion_total_broadening():
     absorber = build_voigt_absorber(
-        line_tempnames=["LyA", "OVI_1"],
+        line_tempnames=["HI_1215", "OVI_1031"],
         z=0.0,
         broadening_spec={"kind": "per_ion_total", "b_initial": {"HI": 18.0, "OVI": 25.0}},
         N_initial={"HI": 1e14, "OVI": 1e13},
@@ -243,7 +243,7 @@ def test_factory_per_ion_total_broadening():
 
 def test_factory_grouped_thermal():
     absorber = build_voigt_absorber(
-        line_tempnames=["LyA", "CIV_1", "OVI_1"],
+        line_tempnames=["HI_1215", "CIV_1548", "OVI_1031"],
         z=0.0,
         broadening_spec={
             "kind": "grouped_thermal",
@@ -280,7 +280,7 @@ def test_empty_tempnames_raises():
 
 def test_freeze_kwarg_default_empty():
     absorber = build_voigt_absorber(
-        line_tempnames=["LyA"],
+        line_tempnames=["HI_1215"],
         z=0.0,
         broadening_spec={"kind": "thermal", "T_initial": 1e4, "b_other_initial": 10.0},
         N_initial=1e14,
@@ -290,7 +290,7 @@ def test_freeze_kwarg_default_empty():
 
 def test_freeze_kwarg_v_records():
     absorber = build_voigt_absorber(
-        line_tempnames=["LyA"],
+        line_tempnames=["HI_1215"],
         z=0.0,
         broadening_spec={"kind": "frozen", "b_kms": 18.5},
         N_initial=1e14,
@@ -302,7 +302,7 @@ def test_freeze_kwarg_v_records():
 def test_freeze_unknown_name_raises():
     with pytest.raises(ValueError, match="unknown freeze"):
         build_voigt_absorber(
-            line_tempnames=["LyA"],
+            line_tempnames=["HI_1215"],
             z=0.0,
             broadening_spec={"kind": "thermal", "T_initial": 1e4, "b_other_initial": 10.0},
             N_initial=1e14,
@@ -320,14 +320,14 @@ def test_freeze_v_excludes_v_raw_from_default_fit_filter():
     from tahr import AbsorptionPipeline, IdentityLSF
 
     absorber_frozen = build_voigt_absorber(
-        line_tempnames=["LyA"],
+        line_tempnames=["HI_1215"],
         z=0.0,
         broadening_spec={"kind": "frozen", "b_kms": 18.5},
         N_initial=1e14,
         freeze=("v",),
     )
     absorber_free = build_voigt_absorber(
-        line_tempnames=["LyA"],
+        line_tempnames=["HI_1215"],
         z=0.0,
         broadening_spec={"kind": "frozen", "b_kms": 18.5},
         N_initial=1e14,
@@ -357,7 +357,7 @@ def test_freeze_T_excludes_T_raw_in_thermal_broadening():
     from tahr import AbsorptionPipeline, IdentityLSF
 
     absorber = build_voigt_absorber(
-        line_tempnames=["LyA"],
+        line_tempnames=["HI_1215"],
         z=0.0,
         broadening_spec={"kind": "thermal", "T_initial": 1e4, "b_other_initial": 10.0},
         N_initial=1e14,
@@ -378,7 +378,7 @@ _THERMAL = {"kind": "thermal", "T_initial": 1e4, "b_other_initial": 15.0}
 
 def test_build_absorber_components_count_and_v_init():
     comps = build_absorber_components(
-        ["SiII_3", "OI_2"],
+        ["SiII_1526", "OI_1302"],
         z=0.0173,
         v_initials=(5.0, 15.0, 45.0),
         broadening_spec=_THERMAL,
@@ -396,7 +396,7 @@ def test_build_absorber_components_count_and_v_init():
 
 def test_build_absorber_components_n_override_only_hi():
     c = build_absorber_components(
-        ["LyA", "SiII_3"],
+        ["HI_1215", "SiII_1526"],
         z=0.0,
         v_initials=(0.0,),
         broadening_spec=_THERMAL,
@@ -412,7 +412,7 @@ def test_build_absorber_components_n_override_only_hi():
 
 def test_build_absorber_components_explicit_bounds_win_over_default():
     c = build_absorber_components(
-        ["LyA"],
+        ["HI_1215"],
         z=0.0,
         v_initials=(0.0,),
         broadening_spec=_THERMAL,
@@ -427,19 +427,19 @@ def test_build_absorber_components_different_line_sets_in_one_pipeline():
     from tahr import AbsorptionPipeline, IdentityLSF
 
     low = build_absorber_components(
-        ["SiII_3", "OI_2"], z=0.0173, v_initials=(0.0,), broadening_spec=_THERMAL
+        ["SiII_1526", "OI_1302"], z=0.0173, v_initials=(0.0,), broadening_spec=_THERMAL
     )
     high = build_absorber_components(
-        ["NaI_1", "NaI_2"], z=0.0173, v_initials=(0.0, 10.0), broadening_spec=_THERMAL
+        ["NaI_5891", "NaI_5897"], z=0.0173, v_initials=(0.0, 10.0), broadening_spec=_THERMAL
     )
     pipe = AbsorptionPipeline(absorbers=low + high, continuum=None, lsf=IdentityLSF())
     assert len(pipe.absorbers) == 3
-    assert pipe.absorbers[0].line_tempnames == ("SiII_3", "OI_2")
-    assert pipe.absorbers[2].line_tempnames == ("NaI_1", "NaI_2")
+    assert pipe.absorbers[0].line_tempnames == ("SiII_1526", "OI_1302")
+    assert pipe.absorbers[2].line_tempnames == ("NaI_5891", "NaI_5897")
 
 
 def test_build_absorber_components_empty_v_initials_raises():
     with pytest.raises(ValueError):
         build_absorber_components(
-            ["LyA"], z=0.0, v_initials=(), broadening_spec=_THERMAL
+            ["HI_1215"], z=0.0, v_initials=(), broadening_spec=_THERMAL
         )

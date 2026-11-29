@@ -469,8 +469,8 @@ def test_continuum_piece_is_cubic_through_knots():
 
 
 def test_mosaic_from_windows_one_piece_per_window():
-    spec = _make_spectrum(1520.0, 1545.0, 3000)  # SiII_3 ~1526.7 Å
-    win = LineWindowSet.per_line(tempnames=["SiII_3"], z=0.0, default_half_kms=200.0)
+    spec = _make_spectrum(1520.0, 1545.0, 3000)  # SiII_1526 ~1526.7 Å
+    win = LineWindowSet.per_line(tempnames=["SiII_1526"], z=0.0, default_half_kms=200.0)
     mosaic = mosaic_from_windows(spec, win, n_interior_knots=2, domain_pad_kms=100.0)
     assert len(mosaic.pieces) == 1
     assert mosaic.pieces[0].n_interior_knots == 2
@@ -478,9 +478,9 @@ def test_mosaic_from_windows_one_piece_per_window():
 
 def test_mosaic_from_windows_merges_overlapping_doublet():
     z = 0.0
-    c = [CATALOG.lookup(t).lam0_aa for t in ("NaI_1", "NaI_2")]
+    c = [CATALOG.lookup(t).lam0_aa for t in ("NaI_5891", "NaI_5897")]
     spec = _make_spectrum(min(c) - 10.0, max(c) + 10.0, 4000)
-    win = LineWindowSet.per_line(tempnames=["NaI_1", "NaI_2"], z=z, default_half_kms=200.0)
+    win = LineWindowSet.per_line(tempnames=["NaI_5891", "NaI_5897"], z=z, default_half_kms=200.0)
     # padded domains of the ~6 Å-separated doublet overlap → a single shared piece
     mosaic = mosaic_from_windows(spec, win, n_interior_knots=3, domain_pad_kms=150.0)
     assert len(mosaic.pieces) == 1
@@ -488,9 +488,9 @@ def test_mosaic_from_windows_merges_overlapping_doublet():
 
 def test_mosaic_from_windows_per_tempname_knots_and_bc():
     spec = _make_spectrum(1520.0, 1545.0, 3000)
-    win = LineWindowSet.per_line(tempnames=["SiII_3"], z=0.0, default_half_kms=200.0)
+    win = LineWindowSet.per_line(tempnames=["SiII_1526"], z=0.0, default_half_kms=200.0)
     mosaic = mosaic_from_windows(
-        spec, win, n_interior_knots={"SiII_3": 4}, bc_type="clamped"
+        spec, win, n_interior_knots={"SiII_1526": 4}, bc_type="clamped"
     )
     assert mosaic.pieces[0].n_interior_knots == 4
     assert mosaic.pieces[0].bc_type == "clamped"
@@ -498,7 +498,7 @@ def test_mosaic_from_windows_per_tempname_knots_and_bc():
 
 def test_mosaic_from_windows_local_scale_seeds_at_flux_level():
     spec = _make_spectrum(1520.0, 1545.0, 3000, flux_func=lambda w: 1000.0 + 0.0 * w)
-    win = LineWindowSet.per_line(tempnames=["SiII_3"], z=0.0, default_half_kms=200.0)
+    win = LineWindowSet.per_line(tempnames=["SiII_1526"], z=0.0, default_half_kms=200.0)
     mosaic = mosaic_from_windows(
         spec, win, scale="local", init="local_median", n_interior_knots=2
     )
@@ -511,7 +511,7 @@ def test_mosaic_from_windows_local_scale_seeds_at_flux_level():
 
 def test_mosaic_from_windows_unknown_scale_raises():
     spec = _make_spectrum(1520.0, 1545.0, 3000)
-    win = LineWindowSet.per_line(tempnames=["SiII_3"], z=0.0, default_half_kms=200.0)
+    win = LineWindowSet.per_line(tempnames=["SiII_1526"], z=0.0, default_half_kms=200.0)
     with pytest.raises(ValueError, match="scale"):
         mosaic_from_windows(spec, win, scale="bogus")
 
@@ -527,14 +527,14 @@ def test_mosaic_from_windows_local_fit_recovers_continuum_with_lsf():
     )
 
     z = 0.0
-    c = CATALOG.lookup("NaI_1").lam0_aa
+    c = CATALOG.lookup("NaI_5891").lam0_aa
     wave = np.linspace(c - 8.0, c + 8.0, 3000)
     level = 1000.0 + 1.0 * (wave - wave.mean())
     bounds = {"N_NaI": (1e10, 1e15), "v": (-50, 50), "T": (1e3, 1e5), "b_other": (1, 40)}
     truth = AbsorptionPipeline(
         absorbers=(
             build_voigt_absorber(
-                ["NaI_1"],
+                ["NaI_5891"],
                 z=z,
                 broadening_spec={"kind": "thermal", "T_initial": 5e3, "b_other_initial": 8.0},
                 N_initial={"NaI": 5e12},
@@ -547,13 +547,13 @@ def test_mosaic_from_windows_local_fit_recovers_continuum_with_lsf():
     )
     flux = level * np.asarray(truth(jnp.asarray(wave)))
     sp = Spectrum.from_arrays(wave, flux, np.full_like(wave, 5.0))
-    win = LineWindowSet.per_line(tempnames=["NaI_1"], z=z, default_half_kms=200.0)
+    win = LineWindowSet.per_line(tempnames=["NaI_5891"], z=z, default_half_kms=200.0)
     cont = mosaic_from_windows(sp, win, scale="local", n_interior_knots=3, init="local_median")
     lsf = build_gaussian_lsf(wave, win, fwhm_kms=8.0, pad_mode="edge")
     init = AbsorptionPipeline(
         absorbers=(
             build_voigt_absorber(
-                ["NaI_1"],
+                ["NaI_5891"],
                 z=z,
                 broadening_spec={"kind": "thermal", "T_initial": 1e4, "b_other_initial": 12.0},
                 N_initial={"NaI": 1e12},
@@ -648,19 +648,19 @@ def _poisson_spectrum(rate, bkg, *, n=200_000, seed=0, calib=1e-15):
     of ``bkg`` counts/px, background-subtracted (zero-count pixels go negative) and
     flux-calibrated, with a smoothed (constant) error — the FUSE LiF regime.
     Returns ``(spectrum, windows, truth)``."""
-    lam0 = CATALOG.lookup("OVI_1").lam0_aa
+    lam0 = CATALOG.lookup("OVI_1031").lam0_aa
     wave = lam0 * (1.0 + np.linspace(-450.0, 450.0, n) / C_KMS)
     v = (wave / lam0 - 1.0) * C_KMS
     transmission = np.exp(-3.0 * np.exp(-((v / 30.0) ** 2)))
     counts = np.random.default_rng(seed).poisson(rate * transmission + bkg)
     flux = (counts - bkg) * calib
     sigma = np.full(n, np.sqrt(rate + bkg) * calib)
-    win = LineWindowSet.per_line(tempnames=["OVI_1"], z=0.0, default_half_kms=200.0)
+    win = LineWindowSet.per_line(tempnames=["OVI_1031"], z=0.0, default_half_kms=200.0)
     return Spectrum.from_arrays(wave, flux, sigma), win, rate * calib
 
 
 def _out_of_core(spec, core_kms=150.0):
-    v = (spec.wave_aa / CATALOG.lookup("OVI_1").lam0_aa - 1.0) * C_KMS
+    v = (spec.wave_aa / CATALOG.lookup("OVI_1031").lam0_aa - 1.0) * C_KMS
     return (np.abs(v) > core_kms) & (np.abs(v) <= 350.0)   # 200 km/s window + 150 pad
 
 
@@ -705,14 +705,14 @@ def test_local_level_high_snr_unchanged():
     """At S/N 40 the default stays the 90th percentile of the domain bit-for-bit
     (existing fits reproduce), level="auto" picks it, and both it and the mean
     sit on the continuum."""
-    lam0 = CATALOG.lookup("OVI_1").lam0_aa
+    lam0 = CATALOG.lookup("OVI_1031").lam0_aa
     wave = lam0 * (1.0 + np.linspace(-450.0, 450.0, 4000) / C_KMS)
     v = (wave / lam0 - 1.0) * C_KMS
     truth = 2.0e-14
     clean = truth * np.exp(-3.0 * np.exp(-((v / 30.0) ** 2)))
     flux = clean + np.random.default_rng(3).normal(0.0, truth / 40.0, wave.size)
     spec = Spectrum.from_arrays(wave, flux, np.full(wave.size, truth / 40.0))
-    win = LineWindowSet.per_line(tempnames=["OVI_1"], z=0.0, default_half_kms=200.0)
+    win = LineWindowSet.per_line(tempnames=["OVI_1031"], z=0.0, default_half_kms=200.0)
 
     default = mosaic_from_windows(spec, win, scale="local").pieces[0]
     lo, hi = default._domain_aa()
@@ -738,7 +738,7 @@ def test_local_level_high_snr_unchanged():
 def test_local_level_mean_skips_window_gaps_and_unusable_pixels():
     """A contaminant masked out as a gap between a window's velocity ranges, and
     σ = inf pixels (airglow), do not enter the mean level."""
-    lam0 = CATALOG.lookup("OVI_1").lam0_aa
+    lam0 = CATALOG.lookup("OVI_1031").lam0_aa
     wave = lam0 * (1.0 + np.linspace(-500.0, 600.0, 5000) / C_KMS)
     v = (wave / lam0 - 1.0) * C_KMS
     flux = np.where((v > 220.0) & (v < 280.0), 0.0, 1.0e-14)     # saturated interloper
@@ -746,8 +746,8 @@ def test_local_level_mean_skips_window_gaps_and_unusable_pixels():
     sigma[(v > -330.0) & (v < -280.0)] = np.inf
     flux[(v > -330.0) & (v < -280.0)] = 5.0e-14                    # airglow spike
     spec = Spectrum.from_arrays(wave, flux, sigma)
-    win = LineWindowSet.per_line(tempnames=["OVI_1"], z=0.0, default_half_kms=200.0,
-                                 overrides={"OVI_1": [(-200.0, 200.0), (300.0, 400.0)]})
+    win = LineWindowSet.per_line(tempnames=["OVI_1031"], z=0.0, default_half_kms=200.0,
+                                 overrides={"OVI_1031": [(-200.0, 200.0), (300.0, 400.0)]})
     piece = mosaic_from_windows(spec, win, scale="local", level="mean",
                                 level_core_kms=(-50.0, 50.0)).pieces[0]
     assert _box_centre(piece) == pytest.approx(1.0e-14, rel=1e-12)

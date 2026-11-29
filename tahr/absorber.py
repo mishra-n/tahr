@@ -390,7 +390,7 @@ def build_voigt_absorber(
     Parameters
     ----------
     line_tempnames : sequence of str
-        Tempnames (e.g. ``["LyA", "LyB", "OVI_1"]``) to include in this absorber. All
+        Tempnames (e.g. ``["HI_1215", "HI_1025", "OVI_1031"]``) to include in this absorber. All
         must be present in ``catalog``.
     z : float
         Absorber redshift. Static — not a fitted parameter (use ``v`` for offsets).
@@ -494,7 +494,7 @@ def build_voigt_absorber(
         line_ion_idx=ion_idx,
         distinct_ions=tuple(distinct_ions),
         n_ions=n_ions,
-        line_tempnames=tuple(line_tempnames),
+        line_tempnames=tuple(r.tempname for r in refs),  # canonical names
         N_lo_per_ion=tuple(N_lo_list),
         N_hi_per_ion=tuple(N_hi_list),
         v_lo=v_lo,

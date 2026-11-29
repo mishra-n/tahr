@@ -54,7 +54,7 @@ _HI_BOUNDS = {"N_HI": (1e12, 1e17), "v": (-200.0, 200.0),
 
 def _absorber(logN=13.8, v=-10.0, T=2e4, b=12.0, freeze=()):
     return build_voigt_absorber(
-        line_tempnames=["LyA"], z=0.0,
+        line_tempnames=["HI_1215"], z=0.0,
         broadening_spec={"kind": "thermal", "T_initial": T, "b_other_initial": b},
         N_initial={"HI": 10.0 ** logN}, v_initial=v, bounds=_HI_BOUNDS, freeze=freeze)
 
@@ -89,7 +89,7 @@ def _make_problem_ingredients(seed=5, n_px=700, lsf_mode=None, freeze=()):
     """
     rng = np.random.default_rng(seed)
     wave = np.linspace(1209.0, 1222.0, n_px)
-    windows = LineWindowSet.uniform(tempnames=["LyA"], z=0.0, vmin=-400.0, vmax=400.0)
+    windows = LineWindowSet.uniform(tempnames=["HI_1215"], z=0.0, vmin=-400.0, vmax=400.0)
 
     piece = piece_from_spectrum(
         _flat_spectrum(wave), rest_wavelength_aa=1215.67, z=0.0,

@@ -16,7 +16,7 @@ from tahr import (
 )
 from tahr.constraints import constraint_rows
 
-_IONS = ["LyA", "NaI_1"]
+_IONS = ["HI_1215", "NaI_5891"]
 
 
 def _abs(N_HI, N_NaI, v):
@@ -201,7 +201,7 @@ from tahr.constraints import (  # noqa: E402
     invert_reparameterizations,
 )
 
-_RANK_LINES = ["LyA", "NaI_1", "OI_1"]
+_RANK_LINES = ["HI_1215", "NaI_5891", "OI_1355"]
 _RANK_BOUNDS = {"N_HI": (1e12, 1e20), "N_NaI": (1e9, 1e14),
                 "N_OI": (1e11, 1e17), "v": (-100.0, 100.0)}
 

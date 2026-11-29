@@ -7,7 +7,7 @@ velocities) is accepted in :meth:`LineWindowSet.from_mask_dict` for back-compat.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Iterable, Mapping, Sequence
 
 import numpy as np
@@ -122,6 +122,16 @@ class LineWindowSet:
     windows: tuple = field(default=())
     catalog: LineCatalog = field(default_factory=lambda: CATALOG)
 
+    def __post_init__(self) -> None:
+        # Store canonical line names, so that windows match absorbers and per-line settings
+        # by name whatever alias the caller used. Unknown names are left for the lookup at
+        # mask time to report.
+        wins = []
+        for w in self.windows:
+            name = self.catalog.canonical(w.tempname, strict=False)
+            wins.append(w if name == w.tempname else replace(w, tempname=name))
+        object.__setattr__(self, "windows", tuple(wins))
+
     @classmethod
     def from_mask_dict(cls, mask_dict: Mapping, catalog: LineCatalog = CATALOG) -> "LineWindowSet":
         """Convert the legacy ``mask_dict`` schema.
@@ -130,12 +140,14 @@ class LineWindowSet:
 
             {'redshifts': [
                 {'label': 'Main', 'z': 0.5717,
-                 'lines': ['LyA', 'LyB', ...],
-                 'vrange': {'LyA': [(-500*u.km/u.s, 500*u.km/u.s)], ...}},
+                 'lines': ['HI_1215', 'HI_1025', ...],
+                 'vrange': {'HI_1215': [(-500*u.km/u.s, 500*u.km/u.s)], ...}},
                 ...
             ]}
 
-        Velocity tuples may be astropy Quantities (legacy) or plain floats (new).
+        Velocity tuples may be astropy Quantities (legacy) or plain floats (new). Line names
+        in ``lines`` and in the ``vrange`` keys may be canonical names or aliases; an unknown
+        name raises ``KeyError``. A line with no ``vrange`` entry gets ``(-500, 500)`` km/s.
         """
         windows: list[LineWindow] = []
         if "redshifts" not in mask_dict:
@@ -143,8 +155,8 @@ class LineWindowSet:
         for entry in mask_dict["redshifts"]:
             z = float(entry["z"])
             label = entry.get("label")
-            lines = entry.get("lines", [])
-            vrange_map = entry.get("vrange", {})
+            lines = [catalog.canonical(t) for t in entry.get("lines", [])]
+            vrange_map = catalog.canonical_keys(entry.get("vrange", {}), "mask_dict vrange")
             for tempname in lines:
                 ranges = vrange_map.get(tempname, [(-500.0, 500.0)])
                 # Normalize ranges to tuple of (lo, hi) plain floats
@@ -209,7 +221,8 @@ class LineWindowSet:
         re-implement for each fit. Combine sets from different ``default_half_kms`` (e.g.
         a UV group and an optical group) with :meth:`merge` or ``+``.
         """
-        overrides = overrides or {}
+        overrides = catalog.canonical_keys(overrides or {}, "per_line overrides")
+        names = [catalog.canonical(t) for t in tempnames]
         windows = tuple(
             LineWindow(
                 tempname=t,
@@ -217,7 +230,7 @@ class LineWindowSet:
                 velocity_ranges_kms=_resolve_window_spec(overrides.get(t), default_half_kms),
                 label=label,
             )
-            for t in tempnames
+            for t in names
         )
         return cls(windows=windows, catalog=catalog)
 

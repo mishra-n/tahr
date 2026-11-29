@@ -20,14 +20,14 @@ from tahr.mcmc.axis import x_to_y
 
 # Two well-separated transitions of the same ion: one inside the offset range, one
 # outside. That is what makes an offset identifiable rather than degenerate with v.
-_IN_RANGE = 1025.7223      # LyB
-_OUT_RANGE = 1215.6701     # LyA
+_IN_RANGE = 1025.7223      # HI_1025
+_OUT_RANGE = 1215.6701     # HI_1215
 _SPLIT = 1100.0
 
 
 def _absorber(v=0.0, N=3e14, b=15.0):
     return build_voigt_absorber(
-        line_tempnames=["LyA", "LyB"], z=0.0,
+        line_tempnames=["HI_1215", "HI_1025"], z=0.0,
         broadening_spec={"kind": "thermal", "T_initial": 1e4, "b_other_initial": b},
         N_initial={"HI": N}, v_initial=v,
     )
@@ -51,7 +51,7 @@ def _synthetic(dv_true, noise=0.01, seed=0):
 
 
 def _windows():
-    return LineWindowSet.uniform(tempnames=["LyA", "LyB"], z=0.0, vmin=-400.0, vmax=400.0)
+    return LineWindowSet.uniform(tempnames=["HI_1215", "HI_1025"], z=0.0, vmin=-400.0, vmax=400.0)
 
 
 def test_offset_shifts_only_inside_its_range():
@@ -137,7 +137,7 @@ def test_offset_over_a_subset_of_lines_is_identified():
     spectrum = _synthetic(0.0)
     pipe = AbsorptionPipeline(
         absorbers=(_absorber(),), continuum=None, lsf=IdentityLSF(),
-        wave_offsets=(build_wave_offset("fuse_dv", 900.0, _SPLIT),),  # LyB only
+        wave_offsets=(build_wave_offset("fuse_dv", 900.0, _SPLIT),),  # HI_1025 only
     )
     res = least_squares_fit(pipe, spectrum, _windows(), max_steps=200)
     assert abs(_corr(res, "fuse_dv", "absorber_0_v")) < 0.9

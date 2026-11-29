@@ -165,7 +165,7 @@ def test_build_voigt_absorber_accepts_physical_bounds():
 
     def mk(**bounds):
         return build_voigt_absorber(
-            line_tempnames=["LyA", "OI_1"], z=0.0,
+            line_tempnames=["HI_1215", "OI_1355"], z=0.0,
             broadening_spec={"kind": "turb_frac", "b_ref_initial": 15.0,
                              "f_turb_initial": 0.3},
             N_initial={"HI": 1e14, "OI": 1e14}, v_initial=0.0,
@@ -229,14 +229,14 @@ def _prior_only_samples(T_prior, b_prior, *, delta_f=0.0, seed=0,
     from tahr.mcmc.problem import build_problem
 
     a = build_voigt_absorber(
-        line_tempnames=["LyA"], z=0.0,
+        line_tempnames=["HI_1215"], z=0.0,
         broadening_spec={"kind": "turb_frac", "b_ref_initial": 15.0, "f_turb_initial": 0.3},
         N_initial={"HI": 1e14}, v_initial=0.0,
         bounds={"T": (1e2, 1e7), "b_NT": (0.0, 60.0)})
     pipe = AbsorptionPipeline(absorbers=(a,), continuum=None, lsf=IdentityLSF())
     w = np.linspace(1210.0, 1222.0, 400)
     spec = Spectrum.from_arrays(w, np.asarray(pipe(w)), 0.01 * np.ones_like(w))
-    win = LineWindowSet.uniform(tempnames=["LyA"], z=0.0, vmin=-300.0, vmax=300.0)
+    win = LineWindowSet.uniform(tempnames=["HI_1215"], z=0.0, vmin=-300.0, vmax=300.0)
     prob = build_problem(pipe, spec, win,
                          priors=PriorSpec(broadening=BroadeningPrior(T=T_prior, b_NT=b_prior)))
     t = prob.derived_broadening[0]
@@ -327,14 +327,14 @@ def _problem(bounds, prior, b_ref_init=15.0, f_turb_init=0.3):
                       build_voigt_absorber)
     from tahr.mcmc.problem import build_problem
     a = build_voigt_absorber(
-        line_tempnames=["LyA"], z=0.0,
+        line_tempnames=["HI_1215"], z=0.0,
         broadening_spec={"kind": "turb_frac", "b_ref_initial": b_ref_init,
                          "f_turb_initial": f_turb_init},
         N_initial={"HI": 1e14}, v_initial=0.0, bounds=bounds)
     pipe = AbsorptionPipeline(absorbers=(a,), continuum=None, lsf=IdentityLSF())
     w = np.linspace(1210.0, 1222.0, 400)
     spec = Spectrum.from_arrays(w, np.asarray(pipe(w)), 0.01 * np.ones_like(w))
-    win = LineWindowSet.uniform(tempnames=["LyA"], z=0.0, vmin=-300.0, vmax=300.0)
+    win = LineWindowSet.uniform(tempnames=["HI_1215"], z=0.0, vmin=-300.0, vmax=300.0)
     return build_problem(pipe, spec, win, priors=prior)
 
 
@@ -399,14 +399,14 @@ def _nested_inputs():
     from tahr import (AbsorptionPipeline, IdentityLSF, LineWindowSet, Spectrum,
                       build_voigt_absorber)
     a = build_voigt_absorber(
-        line_tempnames=["LyA"], z=0.0,
+        line_tempnames=["HI_1215"], z=0.0,
         broadening_spec={"kind": "turb_frac", "b_ref_initial": 15.0, "f_turb_initial": 0.3},
         N_initial={"HI": 1e14}, v_initial=0.0,
         bounds={"T": (1e3, 1e6), "b_NT": (0.0, 30.0)})
     pipe = AbsorptionPipeline(absorbers=(a,), continuum=None, lsf=IdentityLSF())
     w = np.linspace(1210.0, 1222.0, 400)
     spec = Spectrum.from_arrays(w, np.asarray(pipe(w)), 0.01 * np.ones_like(w))
-    win = LineWindowSet.uniform(tempnames=["LyA"], z=0.0, vmin=-300.0, vmax=300.0)
+    win = LineWindowSet.uniform(tempnames=["HI_1215"], z=0.0, vmin=-300.0, vmax=300.0)
     return pipe, spec, win
 
 

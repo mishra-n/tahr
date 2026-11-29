@@ -35,14 +35,14 @@ def _trainable_flat_size(pipeline) -> int:
 
 def _thermal(**kw):
     return build_voigt_absorber(
-        line_tempnames=["LyA"], z=0.0,
+        line_tempnames=["HI_1215"], z=0.0,
         broadening_spec={"kind": "thermal", "T_initial": 1e4, "b_other_initial": 10.0},
         N_initial={"HI": 1e14}, **kw)
 
 
 def _grouped():
     return build_voigt_absorber(
-        line_tempnames=["LyA", "CIV_1", "OVI_1"], z=0.0,
+        line_tempnames=["HI_1215", "CIV_1548", "OVI_1031"], z=0.0,
         broadening_spec={"kind": "grouped_thermal",
                          "groups": {"low": ["HI"], "high": ["CIV", "OVI"]},
                          "T_initial": {"low": 1e4, "high": 1e5}, "b_other_initial": 5.0},
@@ -51,14 +51,14 @@ def _grouped():
 
 def _per_ion():
     return build_voigt_absorber(
-        line_tempnames=["LyA", "OVI_1"], z=0.0,
+        line_tempnames=["HI_1215", "OVI_1031"], z=0.0,
         broadening_spec={"kind": "per_ion_total", "b_initial": {"HI": 18.0, "OVI": 25.0}},
         N_initial={"HI": 1e14, "OVI": 1e13})
 
 
 def _frozen_broad():
     return build_voigt_absorber(
-        line_tempnames=["LyA"], z=0.0,
+        line_tempnames=["HI_1215"], z=0.0,
         broadening_spec={"kind": "frozen", "b_kms": 30.0}, N_initial={"HI": 1e14})
 
 
