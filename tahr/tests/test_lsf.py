@@ -335,11 +335,25 @@ def test_combine_instrument_lsfs_all_identity():
 
 # --- MIKE LSF (data-file driven) ----------------------------------------------
 
+# A per-arm table in the format build_mike_lsf reads (the bundled MIKE table is site data).
+_MIKE_TABLE = """# test table
+arm,wave_min_aa,wave_max_aa,fwhm_kms,resolution
+blue,3313.0,5065.0,9.8,30500
+red,4811.0,9416.0,12.0,25100
+"""
 
-def test_load_mike_lsf_table():
+
+@pytest.fixture
+def mike_table(tmp_path):
+    path = tmp_path / "mike_lsf.csv"
+    path.write_text(_MIKE_TABLE)
+    return path
+
+
+def test_load_mike_lsf_table(mike_table):
     from tahr.lsf import _load_mike_lsf_table
 
-    table = _load_mike_lsf_table()
+    table = _load_mike_lsf_table(mike_table)
     arms = {row[0] for row in table}
     assert {"blue", "red"} <= arms
     for arm, wlo, whi, fwhm, res in table:
@@ -360,7 +374,7 @@ def test_build_gaussian_lsf_accepts_callable_fwhm():
     )
 
 
-def test_build_mike_lsf_routes_by_arm():
+def test_build_mike_lsf_routes_by_arm(mike_table):
     """build_mike_lsf looks the FWHM up by observed wavelength: a Na I (red-arm)
     line gets the 12.0 km/s kernel, a Ca II (blue-arm) line the 9.8 km/s one —
     matching build_gaussian_lsf called with those explicit FWHMs."""
@@ -374,12 +388,12 @@ def test_build_mike_lsf_routes_by_arm():
     blue_flux = jnp.asarray(rng.uniform(0.5, 1.0, len(blue_grid)))
 
     np.testing.assert_allclose(
-        np.asarray(build_mike_lsf(red_grid, red_win)(red_flux)),
+        np.asarray(build_mike_lsf(red_grid, red_win, table=mike_table)(red_flux)),
         np.asarray(build_gaussian_lsf(red_grid, red_win, fwhm_kms=12.0)(red_flux)),
         atol=1e-12,
     )
     np.testing.assert_allclose(
-        np.asarray(build_mike_lsf(blue_grid, blue_win)(blue_flux)),
+        np.asarray(build_mike_lsf(blue_grid, blue_win, table=mike_table)(blue_flux)),
         np.asarray(build_gaussian_lsf(blue_grid, blue_win, fwhm_kms=9.8)(blue_flux)),
         atol=1e-12,
     )
@@ -388,12 +402,12 @@ def test_build_mike_lsf_routes_by_arm():
 # --- build_joint_lsf + pad_mode -----------------------------------------------
 
 
-def test_build_joint_lsf_mike_only_is_instrument_lsf():
+def test_build_joint_lsf_mike_only_is_instrument_lsf(mike_table):
     wave = np.linspace(5880.0, 6090.0, 40000)
     mike = LineWindowSet.per_line(
         tempnames=["NaI_1", "NaI_2"], z=0.0173, default_half_kms=300.0
     )
-    lsf = build_joint_lsf(wave, mike_windows=mike)
+    lsf = build_joint_lsf(wave, mike_windows=mike, mike_kwargs={"table": mike_table})
     assert isinstance(lsf, InstrumentLSF)
 
 
@@ -402,7 +416,7 @@ def test_build_joint_lsf_empty_returns_identity():
     assert isinstance(build_joint_lsf(wave), IdentityLSF)
 
 
-def test_build_joint_lsf_combines_cos_and_mike():
+def test_build_joint_lsf_combines_cos_and_mike(mike_table):
     # UV grid for COS lines + optical grid for MIKE lines on one merged array, with a
     # realistic wavelength gap between them (as in a real COS+MIKE merge) so the two
     # instrument chunks stay distinct.
@@ -413,7 +427,7 @@ def test_build_joint_lsf_combines_cos_and_mike():
     cos_win = LineWindowSet.per_line(tempnames=["SiII_3"], z=0.0, default_half_kms=200.0)
     mike_win = LineWindowSet.per_line(tempnames=["NaI_1"], z=0.0, default_half_kms=200.0)
     lsf = build_joint_lsf(wave, cos_windows=cos_win, mike_windows=mike_win,
-                          cos_kwargs={"cos_lifetime_position": 1})
+                          cos_kwargs={"cos_lifetime_position": 1}, mike_kwargs={"table": mike_table})
     assert isinstance(lsf, InstrumentLSF)
     # one chunk per instrument region (COS + MIKE)
     assert len(lsf.kernel_lengths) == 2
