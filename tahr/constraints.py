@@ -101,6 +101,28 @@ class ColumnCoupling:
         return float(self.strength) * float(r_min) if self.relative else float(self.strength)
 
     def residual_rows(self, pipeline, r_min: float = 1.0) -> jnp.ndarray:
+        """Penalty rows for ``pipeline``: one per pair of the selected components.
+
+        For components ``i < j`` with log-column contrasts ``d_a = log10 N_a,i -
+        log10 N_a,j`` and ``d_b`` likewise, the row is
+        ``strength * max(margin * |d_a| - s * d_a * d_b, 0)`` with ``s = +1`` for
+        ``direction="same"`` and ``-1`` for ``"opposite"``: zero when the two ions
+        rank the pair the required way by at least ``margin`` dex in ``ion_b``.
+
+        Parameters
+        ----------
+        pipeline : AbsorptionPipeline or JointPipeline
+            Model whose ``absorbers`` are read; each selected absorber must model
+            both ions.
+        r_min : float, default 1.0
+            The fit's binding threshold (:func:`binding_threshold`); used only when
+            ``relative=True`` (see :meth:`scaled_strength`).
+
+        Returns
+        -------
+        jax array, shape ``(n_pairs,)``
+            Empty when fewer than two components are selected.
+        """
         absorbers = pipeline.absorbers
         comps = (tuple(range(len(absorbers))) if self.components is None
                  else tuple(self.components))
@@ -128,8 +150,8 @@ class ColumnCoupling:
                 # own boundary, so with margin=0 the fit converges to "exactly
                 # tied" and never strictly past it -- and when the penalty is
                 # small next to the likelihood, LM's ftol test stops it short of
-                # even that. Measured on a dwarf-galaxy test system: margin=0, strength=3 took
-                # an 18.9x BACKWARDS N(HI) split down to 1.03x backwards and
+                # even that. Measured on a two-component fit: margin=0, strength=3
+                # took an 18.9x BACKWARDS N(HI) split down to 1.03x backwards and
                 # stopped there, because the penalty was 4e-6 of the total loss.
                 need = self.margin * jnp.abs(d_a)
                 rows.append(strength * jnp.maximum(need - sign * d_a * d_b, 0.0))

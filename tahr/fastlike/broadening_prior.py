@@ -1,7 +1,7 @@
 """Priors stated on the DERIVED broadening quantities (T, b_NT).
 
 ``TurbFractionBroadening`` samples ``(b_ref, f_turb)`` because that geometry
-mixes — on a dwarf-galaxy test system fit it gave R-hat 1.04 / ESS 2906 against 1.30 / 500
+mixes — on one multi-ion fit it gave R-hat 1.04 / ESS ~2900 against 1.30 / ~500
 for sampling ``(T, b_other)`` directly. But nobody has physical intuition in
 those coordinates: a box of ``b_ref in (2, 120)``, ``f_turb in (0, 1)`` at a
 hydrogen reference mass is really the statement "T anywhere in [0, 8.7e5] K and

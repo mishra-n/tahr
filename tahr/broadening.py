@@ -101,8 +101,9 @@ def pipeline_to_turbfrac(pipeline, *, T_bounds, b_NT_bounds):
     box — independent bijectors, no enclosure slop — which is what a least-squares
     fit needs, since it has no priors and would otherwise be free to stop anywhere
     inside a merely-enclosing box. In ``(b_ref, f_turb)`` that same rectangle is a
-    curved wedge, but the geometry mixes: R-hat 1.04 / ESS 2906 against 1.30 / 500
-    on a dwarf-galaxy test system fit. So: descend in Cartesian, sample in polar.
+    curved wedge, but an ensemble sampler mixes far better there (on one multi-ion
+    fit: R-hat 1.04 and ESS ~2900, against 1.30 and ~500 when sampling
+    ``(T, b_other)``). So: descend in Cartesian, sample in polar.
 
     The value map is exact (it is the inverse of :func:`turbfrac_to_T` /
     :func:`turbfrac_to_b_turb`) and the flat parameter ORDER is unchanged — both
@@ -170,6 +171,20 @@ class Broadening(eqx.Module):
     def b_per_line(
         self, line_mass_amu: jax.Array, line_ion_idx: jax.Array
     ) -> jax.Array:  # pragma: no cover (abstract)
+        """Total Doppler ``b`` (km/s) of every line.
+
+        Parameters
+        ----------
+        line_mass_amu : array, shape ``(n_lines,)``
+            Atomic mass of each line's ion, in amu (sets the thermal width).
+        line_ion_idx : int array, shape ``(n_lines,)``
+            Index of each line's ion in the parent absorber's table of distinct ions.
+
+        Returns
+        -------
+        array, shape ``(n_lines,)``
+            Doppler parameter per line, km/s.
+        """
         raise NotImplementedError
 
     def param_specs(
@@ -199,6 +214,7 @@ class ThermalBroadening(Broadening):
     b_other_hi: float = eqx.field(static=True)
 
     def b_per_line(self, line_mass_amu: jax.Array, line_ion_idx: jax.Array) -> jax.Array:
+        """Thermal width at ``T`` for each line's mass, in quadrature with ``b_other`` (km/s)."""
         T = log_bounded(self.T_raw, self.T_lo, self.T_hi)
         b_other = bounded(self.b_other_raw, self.b_other_lo, self.b_other_hi)
         b_th = THERMAL_B_COEF * jnp.sqrt(T / line_mass_amu)
@@ -206,6 +222,8 @@ class ThermalBroadening(Broadening):
 
     def param_specs(self, *, prefix, frozen, distinct_ions, select_broadening,
                     include_frozen=False):
+        """``<prefix>_T`` (log axis, freeze key ``"T"``) then ``<prefix>_b_other`` (linear
+        axis, freeze key ``"b"``). See :meth:`Broadening.param_specs`."""
         specs = []
         if include_frozen or "T" not in frozen:
             specs.append(ParamSpec(
@@ -237,8 +255,8 @@ class TurbFractionBroadening(Broadening):
 
     Why it exists: with ``(T, b_other)`` a single ion only constrains
     ``b_total² = b_th(T)² + b_other²`` — a curved ridge that runs into the
-    prior-box corner where the sigmoid metric is singular (the measured killer
-    of sampler mixing; see ``[private notes]`` findings). ``(b_ref, f_turb)``
+    prior-box corner where the sigmoid metric is singular, which is what stops
+    an ensemble sampler from mixing. ``(b_ref, f_turb)``
     makes that direction axis-aligned: ``b_ref`` is what the data constrain,
     ``f_turb`` is a bounded rectangular direction that can be flat without
     railing anything.
@@ -249,7 +267,7 @@ class TurbFractionBroadening(Broadening):
     geometry: pass ``bounds={"T": ..., "b_NT": ...}`` to
     :func:`tahr.build_voigt_absorber` (see :func:`physical_to_turbfrac_box`) and
     ``PriorSpec(broadening=BroadeningPrior(...))`` for the density, applied with
-    the exact change-of-variables Jacobian. ``ThermalBroadening`` is no longer
+    the exact change-of-variables Jacobian, so ``ThermalBroadening`` is not
     needed merely to bound ``T``. ``freeze=("b",)`` freezes the
     whole module (both parameters); ``freeze=("T",)`` has no effect here.
     ``ref_mass_amu`` defaults (in the factory) to the lightest ion in the
@@ -262,20 +280,23 @@ class TurbFractionBroadening(Broadening):
     b_ref_hi: float = eqx.field(static=True)
     f_turb_raw: jax.Array
     ref_mass_amu: float = eqx.field(static=True)
-    # Defaults keep every existing construction valid. Statics are not pytree
-    # leaves, so adding them does not disturb the flat parameter order that
+    # The default (0, 1) is the full range. Statics are not pytree leaves, so
+    # these two bounds do not enter the flat parameter order that
     # tahr/_params.py depends on. Narrowed only when the caller states T and
     # b_NT bounds (see physical_to_turbfrac_box).
     f_turb_lo: float = eqx.field(static=True, default=0.0)
     f_turb_hi: float = eqx.field(static=True, default=1.0)
 
     def b_per_line(self, line_mass_amu: jax.Array, line_ion_idx: jax.Array) -> jax.Array:
+        """``b_ref * sqrt(f_turb + (1 - f_turb) * ref_mass_amu / m)`` per line (km/s)."""
         b_ref = bounded(self.b_ref_raw, self.b_ref_lo, self.b_ref_hi)
         f = bounded(self.f_turb_raw, self.f_turb_lo, self.f_turb_hi)
         return b_ref * jnp.sqrt(f + (1.0 - f) * self.ref_mass_amu / line_mass_amu)
 
     def param_specs(self, *, prefix, frozen, distinct_ions, select_broadening,
                     include_frozen=False):
+        """``<prefix>_b_ref`` then ``<prefix>_f_turb``, both on linear axes and both under
+        the freeze key ``"b"``. See :meth:`Broadening.param_specs`."""
         specs = []
         if include_frozen or "b" not in frozen:
             specs.append(ParamSpec(
@@ -308,6 +329,8 @@ class GroupedThermalBroadening(Broadening):
     ion_to_group_idx: tuple = eqx.field(static=True)
 
     def b_per_line(self, line_mass_amu: jax.Array, line_ion_idx: jax.Array) -> jax.Array:
+        """Thermal width at the temperature of each line's ion group, in quadrature with
+        the shared ``b_other`` (km/s)."""
         T_lo = jnp.asarray(self.T_lo_per_group)
         T_hi = jnp.asarray(self.T_hi_per_group)
         idx = jnp.asarray(self.ion_to_group_idx)
@@ -320,6 +343,8 @@ class GroupedThermalBroadening(Broadening):
 
     def param_specs(self, *, prefix, frozen, distinct_ions, select_broadening,
                     include_frozen=False):
+        """``<prefix>_T_group{k}`` per group (log axis, freeze key ``"T"``; all share one
+        array leaf) then ``<prefix>_b_other``. See :meth:`Broadening.param_specs`."""
         specs = []
         if include_frozen or "T" not in frozen:
             for k in range(len(self.T_raw_per_group)):
@@ -345,6 +370,7 @@ class PerIonTotalBroadening(Broadening):
     b_hi_per_ion: tuple = eqx.field(static=True)
 
     def b_per_line(self, line_mass_amu: jax.Array, line_ion_idx: jax.Array) -> jax.Array:
+        """Each line takes its ion's own total ``b`` (km/s); the masses are not used."""
         b = bounded(
             self.b_raw_per_ion, jnp.asarray(self.b_lo_per_ion), jnp.asarray(self.b_hi_per_ion)
         )
@@ -352,6 +378,8 @@ class PerIonTotalBroadening(Broadening):
 
     def param_specs(self, *, prefix, frozen, distinct_ions, select_broadening,
                     include_frozen=False):
+        """``<prefix>_b_<ion>`` per distinct ion (linear axis, freeze key ``"b"``; all
+        share one array leaf). See :meth:`Broadening.param_specs`."""
         specs = []
         if include_frozen or "b" not in frozen:
             for k, ion in enumerate(distinct_ions):
@@ -369,8 +397,10 @@ class FrozenBroadening(Broadening):
     b_kms: float = eqx.field(static=True)
 
     def b_per_line(self, line_mass_amu: jax.Array, line_ion_idx: jax.Array) -> jax.Array:
+        """``b_kms`` for every line."""
         return jnp.full(line_mass_amu.shape, self.b_kms)
 
     def param_specs(self, *, prefix, frozen, distinct_ions, select_broadening,
                     include_frozen=False):
+        """Empty list: this module has no free parameters."""
         return []  # no free parameters

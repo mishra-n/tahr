@@ -12,9 +12,9 @@ likelihood, and the prior corrections.
 With numba, every line's optical depth is ONE fused kernel call per evaluation
 (``fastlike.voigt.tau_fused``; the per-absorber path stays as the reference/fallback).
 
-(*) exact up to (a) wofz-vs-rewofz — measured |Δ log-posterior| ~0.1 on the
-22-param GTO fit, far below posterior width; (b) sigmoid-inverse clipping within
-~1e-9 of a hard bound. Both are asserted and attributed in
+(*) exact up to (a) wofz-vs-rewofz — measured |Δ log-posterior| ~0.1 on a
+22-parameter multi-ion fit, far below posterior width; (b) sigmoid-inverse clipping
+within ~1e-9 of a hard bound. Both are asserted and attributed in
 ``tahr/tests/test_fastlike.py``.
 
 This module MUST NOT import jax or tahr (enforced by a subprocess test) — that
@@ -666,10 +666,10 @@ class NumpyLogPosterior:
         # minimum-gap projection only to SAMPLED location groups, because it
         # exists to tame the ordered-transform's collapsed-knot corner. Frozen
         # locations (e.g. an LM fit's, which routinely sit closer than the
-        # 1e-3·domain gap) are used verbatim there, so projecting them here made
-        # the twin evaluate a different spline than the model it mirrors —
-        # measured as a 2.07 log-posterior mismatch on the production GTO fit,
-        # while an unfitted pipeline with evenly spaced knots agreed to 1e-13.
+        # 1e-3·domain gap) are used verbatim there, so projecting them here would
+        # make the twin evaluate a different spline than the model it mirrors: a
+        # ~2 nat log-posterior mismatch on a fitted multi-ion model, invisible on
+        # an unfitted pipeline with evenly spaced knots (which agrees to 1e-13).
         if any(kind == "x" for kind, _ in piece.loc_src):
             interior = _sep_positions_np(interior, piece.dom_lo, piece.dom_hi)
         if piece.anchor_edges:
@@ -756,25 +756,26 @@ class NumpyLogPosterior:
         fill of the over-read tail, per-chunk 'same' convolution, tail restore
         from the ORIGINAL input, sequential writes in chunk order.
 
-        The padding is not cosmetic. This used to clamp the slice start to
-        ``n - max_chunk_len``, mirroring what the JAX operator did at the time. The JAX
-        side now PADS the working array by the overrun instead (``tahr/lsf.py``, the
-        ``overrun`` block in ``InstrumentLSF.__call__``, sliced back off at the return)
-        and this must match it exactly, or the two disagree whenever
+        The padding is not cosmetic. The JAX operator PADS the working array by the
+        overrun (``tahr/lsf.py``, the ``overrun`` block in ``InstrumentLSF.__call__``,
+        sliced back off at the return) and this must match it exactly. The tempting
+        alternative, clamping the slice start to ``n - max_chunk_len``, disagrees with
+        it whenever
 
             max(chunk_starts) + max_chunk_len > n_wave
 
-        and agree bit-for-bit otherwise. A clamped start does three wrong things at once:
+        and agrees bit-for-bit otherwise. A clamped start does three wrong things at once:
         it convolves the WRONG pixels (those between the clamped and true start) with this
         chunk's kernel, leaves the chunk's real pixels unconvolved, and restores ``orig``
         over a later region -- undoing an earlier chunk's convolution.
 
-        This is easy to meet and not exotic: ``max_chunk_len`` is a GLOBAL maximum over
-        chunks, so one short trailing chunk (a spliced MIKE arm, or just a window near the
-        red end of a COS grid) inherits a slice length set by the widest chunk somewhere
-        else entirely. It cost J0154's joint COS+MIKE model 120 nats -- all of it on the
-        103 Mg II pixels -- and silently drifted [system]'s sampled posterior by tens of
-        nats while the single-point build check still passed.
+        The overrun case is easy to meet and not exotic: ``max_chunk_len`` is a GLOBAL
+        maximum over chunks, so one short trailing chunk (a spliced optical arm, or just a
+        window near the red end of a UV grid) inherits a slice length set by the widest
+        chunk somewhere else entirely. On a joint UV+optical model a clamped start cost
+        ~120 nats, all of it on the ~100 pixels of the trailing optical chunk, and it can
+        shift a sampled posterior by tens of nats while a single-point build check still
+        passes.
         """
         s = self.s
         n = flux_full.shape[0]
@@ -1068,8 +1069,8 @@ class NumpyLogPosterior:
                 # Same overrun rule as _lsf_apply: take the chunk's TRUE span, clipped to
                 # the grid, never a clamped start. With marginalize_continuum=True the
                 # whole line profile lives in these columns (c0_eval is zero at every
-                # masked pixel), so a clamped start here is what actually carried the
-                # 120-nat J0154 error.
+                # masked pixel), so a clamped start here would carry the whole of the
+                # error described in _lsf_apply.
                 start = int(s.chunk_starts[cc])
                 stop = min(start + s.max_chunk_len, s.n_wave)
                 colfull[start:stop] = conv[start:stop]
@@ -1098,6 +1099,13 @@ class NumpyLogPosterior:
         return np.array([self.loglike_from_x(row) for row in x], np.float64)
 
     def loglike_from_x(self, x):
+        """Log-likelihood of ONE point ``x`` (shape ``(n,)``) on the sampling axis.
+
+        Gaussian over the likelihood pixels (``spec.flux_sel``, ``spec.inv_var_sel``).
+        With a marginalized continuum (``spec.continuum.marginal``) the knot
+        coefficients are integrated out exactly (:meth:`_marginal_ll`); with sampled
+        coefficients, or no continuum, it is the plain Gaussian likelihood of the full
+        model. No transform Jacobian and no prior terms are included."""
         s = self.s
         e = self._absorption(x)                       # at eval pixels
         cont = s.continuum
@@ -1191,12 +1199,15 @@ class JointNumpyLogPosterior:
         return self.loglike_from_x(x) + logjac + t0._prior_correction(x) + dp
 
     def loglike_x(self, x):
+        """Batched joint log-likelihood on the sampling axis: ``(n,) -> float`` or
+        ``(B, n) -> (B,)``. Same contract as :meth:`NumpyLogPosterior.loglike_x`."""
         x = np.asarray(x, np.float64)
         if x.ndim == 1:
             return self.loglike_from_x(x)
         return np.array([self.loglike_from_x(row) for row in x], np.float64)
 
     def loglike_from_x(self, x):
+        """Sum over datasets of :meth:`NumpyLogPosterior.loglike_from_x` at one point ``x``."""
         return float(sum(t.loglike_from_x(x) for t in self.twins))
 
 

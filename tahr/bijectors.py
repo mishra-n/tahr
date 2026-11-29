@@ -138,10 +138,9 @@ def monotone_increasing(
     unit-sized spacing is appended at the end and the full vector is cumulatively
     summed and rescaled to span ``(lo, hi)``. The appended unit gap pins down the
     parameterization's scale so ``raw`` has no redundant degrees of freedom — ``n``
-    raw parameters produce exactly ``n`` interior positions. (An older version of
-    this function took length ``n + 1`` raw; the parameterization had one
-    redundant scaling direction that LM could exploit but that did not change the
-    output. The current version drops that redundancy.)
+    raw parameters produce exactly ``n`` interior positions. (With ``n + 1`` free
+    spacings the map would have one redundant scaling direction: an optimizer could
+    move along it without changing the output.)
 
     Parameters
     ----------

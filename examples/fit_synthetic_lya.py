@@ -1,7 +1,8 @@
 """Self-contained end-to-end example: fit synthetic LyA absorption.
 
-A simpler analogue of spec §8's J2135 z=0.57 CIII example, but using synthetic
-data so it runs out-of-the-box without requiring observational FITS files.
+Builds one absorber under a tilted continuum, adds noise, and recovers it with a
+Levenberg-Marquardt fit that also fits the continuum. The data are synthetic, so
+the script runs out-of-the-box without any observational FITS files.
 
 Run with ``python examples/fit_synthetic_lya.py``.
 """
@@ -26,6 +27,7 @@ from tahr import (
 
 
 def main() -> None:
+    """Build the synthetic spectrum, fit it, print the summary and save a quicklook plot."""
     rng = np.random.default_rng(0)
 
     # 1) Truth model: one LyA absorber at z=0.0 with a mild continuum tilt.

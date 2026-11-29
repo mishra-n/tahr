@@ -3,8 +3,8 @@
 Both the Levenberg-Marquardt fit (:mod:`tahr.fit`) and the MCMC layer
 (:mod:`tahr.mcmc`) need to know *what* free parameters a pipeline has, with their
 names, bounds, log/linear axis, and (for the fit) which leaf to freeze. That
-knowledge used to be duplicated across several string-dispatch sites. It now lives
-with each model component: :class:`~tahr.broadening.Broadening` subclasses,
+knowledge lives in one place, with each model component:
+:class:`~tahr.broadening.Broadening` subclasses,
 :class:`~tahr.absorber.VoigtAbsorber`, and :class:`~tahr.continuum.ContinuumMosaic`
 each expose a ``param_specs`` method, and :func:`walk_param_specs` stitches them
 together in flat order.

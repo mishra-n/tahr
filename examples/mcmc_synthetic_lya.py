@@ -1,7 +1,7 @@
 """End-to-end demo of the tahr MCMC layer (emcee).
 
-Builds two blended LyA absorbers, generates noisy COS-free synthetic data,
-warm-starts with a Levenberg-Marquardt fit, then samples the posterior with
+Builds two blended LyA absorbers, generates noisy synthetic data (no instrument
+LSF), warm-starts with a Levenberg-Marquardt fit, then samples the posterior with
 emcee — demonstrating per-parameter priors, a velocity-ordering constraint, and
 the corner / diagnostics plots.
 
@@ -45,6 +45,7 @@ def _absorber(logN, v, T, b):
 
 
 def main():
+    """Fit two blended components with LM, sample with emcee, print and plot the posterior."""
     rng = np.random.default_rng(2026)
     wave = np.linspace(1208.0, 1224.0, 1000)
 
