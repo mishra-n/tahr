@@ -32,7 +32,7 @@ with the optical depth of each transition
 ```
 
 evaluated in the rest frame of the component, `λ_rest = λ / ((1 + z)(1 + v/c))`.
-The Voigt-Hjerting function uses the exojax Faddeeva routines, switching to their
+The Voigt-Hjerting function uses the ExoJAX Faddeeva routines (vendored in `tahr/_faddeeva.py`), switching to their
 asymptotic form far from the core so that damping wings of high-column lines are kept.
 
 The pipeline has no hidden state: the same parameters always give the same flux, and the

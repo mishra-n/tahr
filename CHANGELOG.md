@@ -31,6 +31,11 @@ First public release preparation.
   the earlier scheme the Greek names `LyD` and `LyG` were swapped (`LyD` was 972 Å); as
   aliases they now follow the standard convention (`LyG` = `HI_972`, `LyD` = `HI_949`).
 - Site-specific paths are no longer built into the package; see the configuration above.
+- The Faddeeva routines used by the Voigt profile are vendored from ExoJAX 1.1.3
+  (`tahr/_faddeeva.py`, MIT), so ExoJAX is no longer a dependency; later ExoJAX releases
+  removed `rewofzs2`. Results are unchanged.
+- `mcmc_fit(seed=...)` and `fit_cloudy(seed=...)` now also seed emcee's proposals, so a chain
+  is reproducible from its seed. Prior bounds clipped to the model's hard bounds now warn.
 - The MCMC diagnostics figure is titled "MCMC diagnostics" (it said "NUTS diagnostics").
 
 ### Deprecated

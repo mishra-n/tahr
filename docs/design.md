@@ -48,7 +48,7 @@ live inside the model.
 
 ## The Voigt profile
 
-`H(a, u)` is the real part of the Faddeeva function from exojax: the Algorithm 916 routine
+`H(a, u)` is the real part of the Faddeeva function (`tahr/_faddeeva.py`, vendored from ExoJAX): the Algorithm 916 routine
 in the core (`|z|² < 112`) and its asymptotic expansion outside. The core routine alone
 drops the Lorentzian wings to zero beyond `u ~ 50`, which would remove the damping wings of
 high-column lines; the asymptotic branch is accurate to about 1e-6. Both branches are

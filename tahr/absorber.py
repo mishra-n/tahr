@@ -5,7 +5,7 @@ The single user-facing entry point is :func:`build_voigt_absorber`, which constr
 optional bounds. The absorber's :meth:`VoigtAbsorber.tau` evaluates the total optical
 depth at a vector of observed-frame wavelengths.
 
-This is the only module that imports :func:`exojax.special.faddeeva.rewofz`.
+The Faddeeva routines come from :mod:`tahr._faddeeva` (vendored from ExoJAX 1.1.3).
 """
 
 from __future__ import annotations
@@ -18,9 +18,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from astropy import units as u
-from exojax.special.faddeeva import rewofz, rewofzs2
-
 from ._constants import C_AS, C_KMS, PREFACTOR_TAU_CM2_HZ, SQRT_PI, THERMAL_B_COEF
+from ._faddeeva import rewofz, rewofzs2
 from ._params import ParamSpec
 from ._units import _strip_units
 from .atomic import CATALOG, LineCatalog
