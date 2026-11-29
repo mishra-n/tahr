@@ -54,17 +54,37 @@ def save_fit_result(
 
     Writes two files:
 
-    * ``<prefix>_model.npz`` — ``wave``, ``flux``, ``sigma``, the fitted ``model`` flux,
-      and the boolean fit ``mask``.
-    * ``<prefix>.json`` — fit metadata (convergence, steps, loss) and a
-      ``params`` table of physical value ± σ from :func:`tahr.physical_summary`.
-
-    ``extra`` is merged into the JSON (e.g. ``{"elapsed_seconds": ...}``). Returns the
-    JSON dict.
+    * ``<prefix>_model.npz`` — ``wave``, ``flux``, ``sigma``, the fitted ``model`` flux
+      on the full spectrum grid, and the boolean fit-window ``mask``.
+    * ``<prefix>.json`` — ``n_free_params``, ``n_pixels_in_mask``, ``converged``,
+      ``termination_reason``, ``n_steps``, ``final_loss``, and a ``params`` table of
+      physical value ± σ from :func:`tahr.physical_summary`.
 
     For a :class:`tahr.JointPipeline` result pass the sequences of spectra and window
     sets: one ``<prefix>_<label>_model.npz`` is written per dataset, and the JSON
     gains a ``datasets`` table (pixels per dataset).
+
+    Parameters
+    ----------
+    result : FitResult
+        Output of :func:`tahr.least_squares_fit`.
+    spectrum : Spectrum, or sequence of Spectrum
+        The data that were fitted (one per dataset for a joint pipeline).
+    windows : LineWindowSet, or sequence of LineWindowSet
+        The fit windows; they define ``mask`` and the pixel counts.
+    out_dir : str
+        Output directory, created if needed. Existing files are overwritten.
+    prefix : str, default "tahr"
+        File-name prefix.
+    extra : mapping, optional
+        Merged into the top level of the JSON (e.g. ``{"elapsed_seconds": ...}``);
+        NumPy scalars and arrays are converted to JSON types. Keys that collide
+        with the standard ones replace them.
+
+    Returns
+    -------
+    dict
+        The JSON content as written.
     """
     from .joint import as_dataset_lists, is_joint
 
@@ -116,11 +136,33 @@ def save_fit_result(
 def save_mcmc_result(mcmc_result, out_dir: str, *, prefix: str = "tahr") -> dict:
     """Save an emcee :class:`~tahr.MCMCResult` to ``out_dir``.
 
-    Writes ``<prefix>_mcmc.json`` (sampler settings, diagnostics, per-parameter
-    posterior quantiles from :func:`tahr.physical_samples_summary`),
-    ``<prefix>_mcmc_samples.npz`` (the physical-axis samples per parameter), and — if
-    ``corner``/``arviz`` are installed — ``<prefix>_corner.png`` and
-    ``<prefix>_mcmc_diagnostics.png``. Returns the JSON dict.
+    Writes ``<prefix>_mcmc.json`` (``sampler``, ``n_walkers``, ``n_steps``, ``burn``,
+    ``wall_s``, the ``diagnostics`` dict, and per-parameter posterior summaries from
+    :func:`tahr.physical_samples_summary` under ``params``),
+    ``<prefix>_mcmc_samples.npz`` (``samples_physical``: one ``(n_walkers,
+    n_samples)`` array per parameter, on the sampling axis, i.e. log10 for N and T),
+    and, if ``corner`` and ``arviz`` are installed, ``<prefix>_corner.png`` and
+    ``<prefix>_mcmc_diagnostics.png``. A plotting failure is logged as a warning and
+    does not raise.
+
+    Parameters
+    ----------
+    mcmc_result : MCMCResult
+        Output of :func:`tahr.mcmc_fit`.
+    out_dir : str
+        Output directory, created if needed. Existing files are overwritten.
+    prefix : str, default "tahr"
+        File-name prefix.
+
+    Returns
+    -------
+    dict
+        The JSON content as written.
+
+    Notes
+    -----
+    The raw-space samples, ``log_prob``, ``continuum_samples`` and ``final_y`` are
+    not saved; keep the result object (or save them yourself) to continue a chain.
     """
     os.makedirs(out_dir, exist_ok=True)
     from .mcmc import physical_samples_summary

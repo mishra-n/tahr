@@ -1,9 +1,9 @@
-"""Fork process pool over the NumPy log-posterior — the 64-core walker engine.
+"""Fork process pool over the NumPy log-posterior — the many-core walker engine.
 
 Workers are plain Python processes running :class:`NumpyLogPosterior` — one
 compute thread each, no XLA, no thread pools — so N processes genuinely use N
-cores (the property the JAX worker pool measurably cannot deliver on this
-jaxlib; see [private notes]).
+cores. A pool of JAX workers does not: each worker's XLA runtime keeps its own
+thread pools, and in benchmarks it scaled worse than a single JAX process.
 
 Start method: ``fork`` by default (the spec transfers by copy-on-write; workers
 never touch JAX state, so the only fork exposure is the fork moment itself) with
@@ -89,7 +89,7 @@ class NumpyPoolBackend:
                 # different order and the last ~3 ulp differ. That is float
                 # non-determinism, not a wrong likelihood — an absolute-only
                 # tolerance rejects it as soon as |log-posterior| exceeds ~1e4
-                # (measured: rel 4.4e-13 = abs 1.3e-8 on the GTO fit). A real
+                # (measured: rel 4.4e-13 = abs 1.3e-8 on a 22-parameter fit). A real
                 # mismatch is orders of magnitude larger (rel ~1e-5).
                 if not np.allclose(got, ref, rtol=1e-9, atol=1e-6):
                     raise RuntimeError(
@@ -131,6 +131,7 @@ class NumpyPoolBackend:
         return np.concatenate([np.asarray(o) for o in out], axis=0)
 
     def close(self):
+        """Shut the worker pool down (idempotent); later calls evaluate serially."""
         if self._pool is not None:
             self._pool.close()
             self._pool.join()

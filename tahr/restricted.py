@@ -259,6 +259,7 @@ class RestrictedPlan:
                                   getattr(model, "wave_offsets", ()))
 
     def tau(self, model):
+        """Total optical depth of ``model``'s absorbers at the evaluation pixels."""
         wave_tau = self.wave_tau(model)
         tau = jnp.zeros_like(wave_tau)
         for a in model.absorbers:
@@ -271,6 +272,7 @@ class RestrictedPlan:
         return self.model_at_sel_from_tau(model, self.tau(model))
 
     def model_at_sel_from_tau(self, model, tau):
+        """:meth:`model_at_sel` from a precomputed optical depth ``tau``."""
         e = jnp.exp(-tau)
         if model.continuum is not None:
             e = e * model.continuum(jnp.asarray(self.wave_eval))
@@ -282,6 +284,7 @@ class RestrictedPlan:
         return self.affine_parts_from_tau(model, self.tau(model))
 
     def affine_parts_from_tau(self, model, tau):
+        """:meth:`affine_parts_at_sel` from a precomputed optical depth ``tau``."""
         if self.pieces is None:
             raise ValueError("this plan was built without a continuum")
         e = jnp.exp(-tau)
@@ -352,6 +355,7 @@ class RestrictedPlan:
         return fp
 
     def describe(self) -> dict:
+        """Plan sizes (grid, likelihood and evaluation pixels, runs, columns) for logging."""
         d = dict(n_wave=self.n_wave, n_sel=self.n_sel, n_eval=int(self.eval_idx.size),
                  identity=self.identity)
         if not self.identity:

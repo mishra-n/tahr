@@ -58,8 +58,8 @@ _log = logging.getLogger(__name__)
 
 
 # Default COS G130M/G160M kernel boundary. Correct for a standard coadd whose G130M
-# arm runs to ~1470 A. A coadd spliced somewhere else -- e.g. the HASP products for
-# HE1003+0149, where the G130M segment stops at 1405.85 A -- must pass its own value,
+# arm runs to ~1470 A. A coadd spliced somewhere else -- e.g. a HASP product whose
+# G130M segment stops at ~1406 A -- must pass its own value,
 # or the 1406-1480 A stretch is convolved with the wrong grating's kernel. Measured
 # cost of getting it wrong at 1470 A: the G130M kernel is 6.98 px FWHM against G160M's
 # 7.25 px, so a line comes out 0.7-1.8% too deep in normalized flux (equivalent width
@@ -539,10 +539,10 @@ class InstrumentLSF(eqx.Module):
         # DIFFERENT pixel range, and its own window comes out at infinite resolution. It
         # bites whenever the reddest fit window sits within max_chunk_len pixels of the
         # end of the grid, which is common: max_chunk_len is set by the WIDEST chunk.
-        # Measured on [private notes][system].py, whose Ly-alpha chunk starts
-        # 2037 px from the end of a 65626-px grid against max_chunk_len = 6614: the slice
-        # clamped to [59012, 65626) and convolved 1697-1721 A instead, leaving a delta at
-        # 1792.268 A completely unbroadened.
+        # Example: a Ly-alpha chunk starting 2037 px from the end of a 65626-px grid,
+        # against max_chunk_len = 6614, has its slice clamped to [59012, 65626); that
+        # convolves 1697-1721 A instead and leaves a delta at 1792.268 A completely
+        # unbroadened.
         #
         # Padding the WORKING array by exactly the overrun puts every slice back in range;
         # the result is sliced off at the end. Chunks that already fit are bit-identical,
@@ -604,8 +604,8 @@ def _assemble_instrument_lsf(
     **CRITICAL**: kernels are padded SYMMETRICALLY so the peak stays at the
     array centre. ``jax.scipy.signal.convolve(..., mode="same")`` treats the
     kernel as centred at index ``max_klen // 2``; an asymmetric pad would shift
-    the convolved flux by ``(max_klen - L) // 2`` pixels — a real bug found in
-    the legacy comparison (see [private notes]).
+    the convolved flux by ``(max_klen - L) // 2`` pixels (a real bug, found when
+    comparing against the predecessor code).
     """
     chunks = _merge_overlapping_chunks(chunks)
     if not chunks:

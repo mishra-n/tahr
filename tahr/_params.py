@@ -37,18 +37,21 @@ class ParamSpec:
     name : str
         Canonical flat-order name, e.g. ``"absorber_0_N_HI"``, ``"continuum_0_coef2"``.
     raw : float
-        Current value in the unconstrained (raw) space the fit operates in.
+        Current value in the unconstrained (raw) space the fit operates in. For
+        ``continuum_loc`` entries it is instead the knot's current PHYSICAL
+        position (Å).
     lo, hi : float
         Physical hard bounds (the bijector's range). For ``continuum_loc`` entries
-        these are the sentinel ``(0.0, 1.0)`` — see ``logical_kind == "loc"``.
+        they are the piece's wavelength domain (Å), shared by all its knots.
     uses_log : bool
         Whether the bijector is ``log_bounded`` (True, for N and T) or linear
         ``bounded`` (False). Also the MCMC sampling axis (log10 vs linear).
     kind : str
-        Registry kind: ``"absorber"`` | ``"continuum_loc"`` | ``"continuum_coef"``.
+        Registry kind: ``"absorber"`` | ``"continuum_loc"`` | ``"continuum_coef"`` |
+        ``"wave_offset"``.
     logical_kind : str
         Coarse kind for prior selection: ``"N"`` | ``"v"`` | ``"T"`` | ``"b"`` |
-        ``"coef"`` | ``"loc"``.
+        ``"fturb"`` | ``"coef"`` | ``"loc"`` | ``"dv"``.
     freeze_key : str | None
         The ``frozen_params`` token gating this leaf (``"N"``/``"v"``/``"T"``/
         ``"b"``), or None for continuum parameters (which are not freezable).

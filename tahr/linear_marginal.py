@@ -69,7 +69,7 @@ class ContinuumPrior:
     ``mean=None`` (default) centers each coefficient on its piece's
     ``coef_bounds`` box center — the local flux level for ``scale="local"``
     pieces, 1.0 for unity-normalized pieces. ``sigma_frac`` sets
-    ``sigma_k = sigma_frac · |mean_k|`` (default 0.1: the old ±15% sigmoid box
+    ``sigma_k = sigma_frac · |mean_k|`` (default 0.1: a ±15% sigmoid box
     sits at 1.5σ); ``sigma_abs`` overrides with an absolute value.
 
     ``sigma_rel_box`` overrides both with ``sigma_k = sigma_rel_box · (hi−lo)/2``
@@ -169,8 +169,8 @@ def model_affine_parts(model, wavelengths_aa, *, chunk_idx=None, lsf_base=None):
     wave_pts = wavelengths_aa[chunk_idx] if chunk_idx is not None else wavelengths_aa
     # Wavecal offsets shift tau only; the continuum basis stays on observed lambda.
     # This mirrors AbsorptionPipeline.__call__ — omitting it would make fitted
-    # offsets silently inert on the VarPro/marginalized path, which is the one the
-    # production LM actually uses.
+    # offsets silently inert on the VarPro/marginalized path (the MCMC likelihood
+    # with a marginalized continuum, and the LM with marginalize_continuum=True).
     wave_tau = apply_wave_offsets(wave_pts, getattr(model, "wave_offsets", ()))
     tau = jnp.zeros_like(wave_tau)
     for a in model.absorbers:

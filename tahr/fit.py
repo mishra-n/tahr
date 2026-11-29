@@ -232,8 +232,8 @@ _LM_JACOBIAN = "auto"
 #   False -- they are arguments as well, so one program also serves other data on the
 #            same pixels, other frozen values and other settings. XLA generates
 #            different code for a parameter than for a constant, though: the fit then
-#            moves at the rounding level ([private benchmarks]: 9e-14 relative on
-#            J0154, 6.7e-11 relative = 9e-12 sigma on a dwarf-galaxy test system), same steps.
+#            moves at the rounding level (relative changes of 1e-13 to 1e-10, i.e.
+#            ~1e-11 sigma, on real multi-ion fits), same steps.
 _LM_BAKE = True
 
 
@@ -429,8 +429,8 @@ def least_squares_fit(
         # NOTE (behaviour, deliberately unchanged): the non-VarPro residual keeps one
         # row per spectrum pixel -- zero outside the likelihood mask -- and rms_norm
         # averages the Cauchy test over ALL of them, so that test is diluted by
-        # sqrt(n_rows / n_masked) relative to a mask-only residual (7.9x on J0154,
-        # 2.3x on [galaxy]). Dropping the zero rows would change when LM stops.
+        # sqrt(n_rows / n_masked) relative to a mask-only residual (2-8x on real
+        # multi-ion systems). Dropping the zero rows would change when LM stops.
         chosen_norm = norm if norm is not None else optx.rms_norm
         solver_ = optx.LevenbergMarquardt(rtol=rtol, atol=atol, norm=chosen_norm)
     else:
@@ -1084,8 +1084,8 @@ def _dense_jacobian(rc_fn, template):
     Optimistix linearizes the residual every LM iteration and keeps the
     linearization's saved residuals -- every chunk pixel's Voigt and LSF
     intermediates -- in the solver state that the while loop carries (twice: the
-    f_info and the descent state). That is what took the [galaxy] DLA LM past 6 GB
-    and the GTO LM to 34 GB. Under this rule the only thing ``jax.linearize`` saves
+    f_info and the descent state). On large multi-window fits that state alone
+    reached 6-34 GB. Under this rule the only thing ``jax.linearize`` saves
     is ``J`` (n_rows x n_params); the operator the QR step materializes is a matmul
     with it; and the final state hands back J, the residual and the aux (VarPro ĉ,
     chol L) at the optimum, with no post-fit evaluation. Same derivatives, same LM
@@ -1204,13 +1204,20 @@ def physical_summary(fit_result: FitResult) -> dict[str, dict]:
     """Convert the raw-space covariance into a per-parameter physical-space summary.
 
     For each scalar fitted parameter on the pipeline (column density per ion,
-    velocity offset, broadening pieces) returns a dict::
+    velocity offset, broadening pieces, continuum knots, wavelength offsets),
+    keyed by its flat-order name (``"absorber_0_N_HI"``, ``"continuum_0_loc1"``,
+    ``"continuum_0_coef2"``, ...), returns a dict::
 
-        {"value": float (physical),
+        {"value": float (physical, linear: cm^-2 for N, not log10),
          "sigma": float (physical, from 1D Jacobian transform of σ_raw),
          "lo": float, "hi": float}
 
-    Continuum knots are summarized as ``"continuum_<i>_knot_<j>"`` entries.
+    ``lo``/``hi`` are the hard bounds. ``sigma`` is a linearization at the optimum
+    (the raw covariance's diagonal pushed through each parameter's 1-D bijector
+    Jacobian), so it is not a reliable interval for a parameter near a bound or
+    along a non-linear degeneracy. Marginalized continuum
+    coefficients (``marginalize_continuum=True``) are reported from their
+    conditional solution ĉ and its covariance.
     """
     summary: dict[str, dict] = {}
     cov = fit_result.cov_raw

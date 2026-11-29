@@ -52,6 +52,7 @@ class WaveOffset(eqx.Module):
     name: str = eqx.field(static=True)
 
     def dv_kms(self) -> jax.Array:
+        """The current offset in km/s (through the bounded bijector)."""
         return bounded(self.dv_raw, self.dv_lo, self.dv_hi)
 
     def factor(self, wavelengths_aa: jax.Array) -> jax.Array:
@@ -65,6 +66,9 @@ class WaveOffset(eqx.Module):
         return jnp.where(inside, 1.0 + self.dv_kms() / C_KMS, 1.0)
 
     def param_specs(self, *, index: int) -> list[ParamSpec]:
+        """One :class:`~tahr._params.ParamSpec` named ``self.name`` (linear axis, kind
+        ``"wave_offset"``, not freezable); ``index`` is this offset's position in
+        the pipeline's ``wave_offsets``."""
         return [ParamSpec(
             self.name, float(self.dv_raw), float(self.dv_lo), float(self.dv_hi),
             uses_log=False, kind="wave_offset", logical_kind="dv", freeze_key=None,

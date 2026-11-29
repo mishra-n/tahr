@@ -180,20 +180,20 @@ def voigt_H(a: np.ndarray, u: np.ndarray) -> np.ndarray:
 # without its (n_px x n_lines) temporaries (u, H, coef*H) and separate sum/exp passes.
 # Per line, H is evaluated in two passes:
 #
-# 1. branch-free over all pixels: the asymptotic value (Zaghloul 2018, the old kernel's
+# 1. branch-free over all pixels: the asymptotic value (Zaghloul 2018, the per-line kernel's
 #    else-branch) written in REAL arithmetic,
 #        Re[i/(sqrt(pi) z) (1 + az(1 + az(3 + 15 az)))] = (y Pr - x Pi) / (sqrt(pi) |z|^2),
-#    az = 1/(2 z^2), added only where NOT (|z|^2 < 112) -- the old kernel's predicate on
+#    az = 1/(2 z^2), added only where NOT (|z|^2 < 112) -- the per-line kernel's predicate on
 #    the same x, so NaN propagates exactly as before;
-# 2. the inner series (the old kernel's if-branch, verbatim) where |z|^2 < 112. With
+# 2. the inner series (the per-line kernel's if-branch, verbatim) where |z|^2 < 112. With
 #    monotone wavelengths, x is monotone in the pixel index (every step is a correctly
 #    rounded monotone operation), so that set is one contiguous range found by bisection;
 #    otherwise (wave offsets breaking monotonicity) a full scan.
 #
 # error_model="numpy" drops numba's per-division zero checks; no fastmath (strict IEEE).
-# Differences from the old kernel are rounding only: the real-arithmetic asymptotic branch,
+# Differences from the per-line kernel are rounding only: the real-arithmetic asymptotic branch,
 # the per-absorber accumulation order over lines, and libm exp vs numpy's exp (measured
-# |d exp(-tau)| <= ~4e-16). The old kernel stays the reference and the fallback (no numba,
+# |d exp(-tau)| <= ~4e-16). The per-line kernel stays the reference and the fallback (no numba,
 # TAHR_FASTLIKE_VOIGT=wofz, or a failed self-check).
 # ---------------------------------------------------------------------------------------
 _tau_fused_kernel = None

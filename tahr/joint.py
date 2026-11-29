@@ -74,6 +74,7 @@ class JointPipeline(eqx.Module):
 
     @property
     def n_datasets(self) -> int:
+        """Number of datasets (spectra) the pipeline spans."""
         return len(self.labels)
 
     def view(self, k: int) -> AbsorptionPipeline:
@@ -83,6 +84,7 @@ class JointPipeline(eqx.Module):
             wave_offsets=tuple(self.wave_offsets[i] for i in self.offset_map[k]))
 
     def views(self) -> tuple[AbsorptionPipeline, ...]:
+        """:meth:`view` of every dataset, in dataset order."""
         return tuple(self.view(k) for k in range(self.n_datasets))
 
     def piece_offsets(self) -> tuple[int, ...]:
@@ -94,6 +96,7 @@ class JointPipeline(eqx.Module):
         return tuple(out)
 
     def index_of(self, label: str) -> int:
+        """Dataset index of ``label`` (``ValueError`` if absent)."""
         return self.labels.index(label)
 
     def __call__(self, wavelengths_aa):
@@ -144,10 +147,12 @@ def make_joint_pipeline(absorbers: Sequence, *, labels: Sequence[str],
 
 
 def is_joint(pipeline) -> bool:
+    """True if ``pipeline`` is a :class:`JointPipeline`."""
     return isinstance(pipeline, JointPipeline)
 
 
 def has_continuum(pipeline) -> bool:
+    """True if the pipeline (any dataset, for a joint pipeline) has a continuum."""
     if is_joint(pipeline):
         return any(c is not None for c in pipeline.continua)
     return pipeline.continuum is not None

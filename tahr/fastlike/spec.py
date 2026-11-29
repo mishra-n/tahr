@@ -24,6 +24,8 @@ Source = tuple
 
 @dataclass(frozen=True)
 class AbsorberSpec:
+    """One absorber frozen for the NumPy twin: line data plus parameter sources."""
+
     z: float
     lam0_aa: np.ndarray          # (n_lines,)
     gamma_hz: np.ndarray
@@ -92,6 +94,7 @@ class ContinuumSpec:
 
     @property
     def locations_static(self) -> bool:
+        """True if every piece's knot locations are frozen constants (none sampled)."""
         return all(kind == "const" for p in self.pieces for kind, _ in p.loc_src)
 
 
@@ -101,6 +104,11 @@ MarginalContinuumSpec = ContinuumSpec
 
 @dataclass(frozen=True)
 class FrozenModelSpec:
+    """Everything :class:`tahr.fastlike.model.NumpyLogPosterior` needs, as plain
+    NumPy data: the sampling transforms, the likelihood pixels, the LSF, the
+    absorbers and the continuum. Built by :func:`tahr.mcmc.backends.freeze_model_spec`;
+    picklable, so it can be sent to worker processes."""
+
     # --- sampled-space transforms (mirror tahr.mcmc.axis / ordering) ---
     n_params: int
     param_names: tuple
