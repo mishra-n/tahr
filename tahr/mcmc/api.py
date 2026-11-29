@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import jax
 import jax.numpy as jnp
 import numpy as np
 
@@ -11,6 +10,7 @@ from .diagnostics import compute_diagnostics
 from .ordering import VelocityOrder
 from .problem import build_problem
 from .result import MCMCResult
+from .rowmap import RowMap
 from .sampler import SAMPLER_REGISTRY, default_n_walkers
 
 __all__ = ["mcmc_fit"]
@@ -129,6 +129,16 @@ def mcmc_fit(pipeline, spectrum, windows, *,
     n = problem.n_params
     names = problem.param_names
     nw = int(n_walkers) if n_walkers else default_n_walkers(n)
+    # Chain conversions y -> axis -> pipeline raw, traced ONCE per run at a fixed chunk
+    # shape. The controller converts the growing post-burn chain after every window; a
+    # fresh jax.vmap / jax.jit per window compiled a new executable each time and leaked
+    # LLVM code mappings until vm.max_map_count ran out (J2339, 2026-10-24: 78 windows).
+    # "eager" reproduces the un-jitted jax.vmap these sites always used, bit for bit.
+    y_to_x_rows = RowMap(problem.y_to_x_full, n, mode="eager")
+    _lo = jnp.asarray(problem.extras["pipe_lo"])
+    _hi = jnp.asarray(problem.extras["pipe_hi"])
+    _al = jnp.asarray(problem.axis_log)
+    x_to_raw_rows = RowMap(lambda x: axis_to_raw(x, _lo, _hi, _al), n, mode="eager")
     if init_y is not None and init_y_names is not None and tuple(init_y_names) != tuple(names):
         # a warm start from a DIFFERENT model would silently scramble every walker
         missing = sorted(set(names) - set(init_y_names))
@@ -145,7 +155,7 @@ def mcmc_fit(pipeline, spectrum, windows, *,
         from .controller import ConvergenceConfig, judge_merged
         cc = convergence or ConvergenceConfig()
         prefix = {k: np.asarray(convergence_prefix[k], dtype=float) for k in names}
-        y_to_x = jax.jit(jax.vmap(problem.y_to_x_full))
+        y_to_x = RowMap(problem.y_to_x_full, n, mode="jit")   # = jit(vmap), compiled once
 
         def _merged_diag(samples_named):
             return compute_diagnostics(samples_named, accept_prob=float("nan"), num_warmup=0,
@@ -154,7 +164,7 @@ def mcmc_fit(pipeline, spectrum, windows, *,
 
         def merged_check_fn(chain_post):            # (n_stored_post, nw, n) y-space
             ns, nwk, _ = chain_post.shape
-            x = np.asarray(y_to_x(jnp.asarray(chain_post.reshape(-1, n)))).reshape(ns, nwk, n)
+            x = y_to_x(chain_post.reshape(-1, n)).reshape(ns, nwk, n)
             merged = {k: np.concatenate([prefix[k], x[:, :, i].T], axis=1)
                       for i, k in enumerate(names)}
             return judge_merged(merged, cc, _merged_diag)
@@ -186,12 +196,8 @@ def mcmc_fit(pipeline, spectrum, windows, *,
     if checkpoint_fn is not None and n_steps == "auto":
         def ckpt(chain_post, final_y, entry):          # chain_post (n_post, nw, n) y-space
             ns, nwk, _ = chain_post.shape
-            fy = jnp.asarray(np.transpose(chain_post, (1, 0, 2)).reshape(-1, n))
-            fx = np.asarray(jax.vmap(problem.y_to_x_full)(fy))
-            lo = jnp.asarray(problem.extras["pipe_lo"])
-            hi = jnp.asarray(problem.extras["pipe_hi"])
-            al = jnp.asarray(problem.axis_log)
-            fr = np.asarray(jax.vmap(lambda x: axis_to_raw(x, lo, hi, al))(jnp.asarray(fx)))
+            fx = y_to_x_rows(np.transpose(chain_post, (1, 0, 2)).reshape(-1, n))
+            fr = x_to_raw_rows(fx)
             sx, sr = fx.reshape(nwk, ns, n), fr.reshape(nwk, ns, n)
             checkpoint_fn({names[i]: sx[..., i] for i in range(n)}, sr, final_y,
                           tuple(names), entry)
@@ -209,14 +215,9 @@ def mcmc_fit(pipeline, spectrum, windows, *,
 
     # chain_y (nw, n_post, n) -> axis-space samples (apply ordered y->x)
     nwk, npost, _ = out.chain_y.shape
-    flat_y = jnp.asarray(out.chain_y.reshape(-1, n))
-    flat_x = np.asarray(jax.vmap(problem.y_to_x_full)(flat_y))
+    flat_x = y_to_x_rows(out.chain_y.reshape(-1, n))
     samples_x = flat_x.reshape(nwk, npost, n)
-
-    pipe_lo = jnp.asarray(problem.extras["pipe_lo"])
-    pipe_hi = jnp.asarray(problem.extras["pipe_hi"])
-    axis_log = jnp.asarray(problem.axis_log)
-    flat_raw = np.asarray(jax.vmap(lambda x: axis_to_raw(x, pipe_lo, pipe_hi, axis_log))(jnp.asarray(flat_x)))
+    flat_raw = x_to_raw_rows(flat_x)
     samples_raw = flat_raw.reshape(nwk, npost, n)
 
     samples_physical = {names[i]: samples_x[..., i] for i in range(n)}
