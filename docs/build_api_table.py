@@ -44,19 +44,7 @@ PUBLIC_MODULES = [
 OUT = Path(__file__).resolve().parent / "api.md"
 # One-liners for public names that have no docstring of their own (constants, a few helpers).
 # A docstring in the code always wins; remove an entry here once the code has one.
-FALLBACK = {
-    "__version__": "Package version string.",
-    "DELTA_LNL": "Drop in log-likelihood from the profile maximum for each named confidence level (`\"68\"`, `\"95\"`, `\"95_upper\"`).",
-    "ASPLUND09": "Asplund et al. (2009) solar abundances, `12 + log10(X/H)` per element.",
-    "CLOUDY_DEFAULT": "Cloudy's default solar abundance set (`default.abn`), `12 + log10(X/H)` per element.",
-    "DEFAULT_ELEMENTS": "Elements whose atomic ions `assemble_grid` keeps by default.",
-    "SETTINGS": "Map of each `(section, key)` setting to the environment variables consulted, in order.",
-    "creation_energy_ev": "Ionization energy (eV) needed to create an ion, used to order ions in plots.",
-    "list_grids": "Names of the grids in the configured grid store.",
-    "element_of": "Element symbol of an ion name (`\"SiIII\"` -> `\"Si\"`).",
-    "CloudModel": "Phases, observation keys and priors: maps sampled cloud parameters to predicted columns, priors and derived quantities.",
-    "LikelihoodTerms": "Vectorised log-likelihood of predicted columns given a `SystemObs`, compiled once per key order.",
-}
+FALLBACK: dict[str, str] = {}
 
 HEADER = """# API reference
 
@@ -156,6 +144,8 @@ def collect() -> dict[str, list[tuple[str, str]]]:
         attr_docs = _attribute_docs(ns)
         for name in getattr(module, "__all__", ()):
             obj = getattr(module, name)
+            if not inspect.isclass(obj) and hasattr(obj, "__wrapped__"):  # e.g. functools.lru_cache
+                obj = inspect.unwrap(obj)
             home = _home(obj, name, ns)
             if home not in PUBLIC_MODULES:
                 print(f"skipped {ns}.{name} (defined in {home})", file=sys.stderr)

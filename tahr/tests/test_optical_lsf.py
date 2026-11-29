@@ -16,8 +16,36 @@ from tahr.lsf import (
 )
 from tahr.windows import LineWindowSet
 
-HIRES_J1553 = "KOA_2012-04-13_U059Hb_C1_UV"
-HIRES_J0209 = "KOA_2008-08-22_CS280Hr_C1_RED"
+# Small per-setup tables in the format build_hires_lsf / build_xshooter_lsf read (real tables
+# are site data, passed with table=). FWHM is constant in velocity within each row.
+_HIRES_TABLE = """# test table
+setup,ccd,wave_min_aa,wave_max_aa,fwhm_kms,fwhm_scatter_kms,n_lines,resolution
+night1_blue,ccd1,3100.0,3900.0,6.1,0.3,400,49100
+night1_blue,ccd2,3970.0,4910.0,5.9,0.3,600,50800
+night2_red,ccd1,4020.0,5420.0,5.6,0.3,300,53500
+night2_red,ccd2,5500.0,7000.0,5.3,0.3,200,56600
+"""
+_XSHOOTER_TABLE = """# test table
+setup,arm,slit_arcsec,wave_min_aa,wave_max_aa,fwhm_kms,resolution,source
+UVB_1.0,UVB,1.0,3000.0,5500.0,55.0,5450,test
+VIS_0.9,VIS,0.9,5500.0,10000.0,34.0,8800,test
+"""
+HIRES_A = "night1_blue"
+HIRES_B = "night2_red"
+
+
+@pytest.fixture
+def hires_table(tmp_path):
+    path = tmp_path / "hires_lsf.csv"
+    path.write_text(_HIRES_TABLE)
+    return path
+
+
+@pytest.fixture
+def xshooter_table(tmp_path):
+    path = tmp_path / "xshooter_lsf.csv"
+    path.write_text(_XSHOOTER_TABLE)
+    return path
 
 
 def _measured_fwhm_kms(wave, out, centre, half=200):
@@ -31,64 +59,64 @@ def _measured_fwhm_kms(wave, out, centre, half=200):
     return 2.3548 * sig / mu * C_KMS
 
 
-@pytest.mark.parametrize("setup,ref", [(HIRES_J1553, 5.745), (HIRES_J0209, 5.548)])
-def test_hires_lsf_recovers_tabulated_fwhm(setup, ref):
+@pytest.mark.parametrize("setup,z,ref", [(HIRES_A, 0.1, 5.9), (HIRES_B, 0.4, 5.3)])
+def test_hires_lsf_recovers_tabulated_fwhm(hires_table, setup, z, ref):
     """A 1-pixel absorption convolved with build_hires_lsf has the tabulated FWHM (to 1 %)."""
-    z = 0.08292 if setup == HIRES_J1553 else 0.390472
     lam = CATALOG.df.loc["CaII_3969", "lam0_aa"] * (1 + z)
     wave = lam * np.exp(np.arange(-3000, 3001) * 0.25 / C_KMS)      # 0.25 km/s pixels
     win = LineWindowSet.uniform(tempnames=["CaII_3969"], z=z, vmin=-300.0, vmax=300.0)
     flux = np.ones(wave.size)
     flux[3000] = 0.0
-    out = build_hires_lsf(wave, win, setup=setup)(jnp.asarray(flux))
-    tab = [r for r in _load_setup_lsf_table("hires") if r["setup"] == setup
+    out = build_hires_lsf(wave, win, setup=setup, table=hires_table)(jnp.asarray(flux))
+    tab = [r for r in _load_setup_lsf_table("hires", hires_table) if r["setup"] == setup
            and r["wave_min_aa"] <= lam <= r["wave_max_aa"]]
-    exp = tab[0]["fwhm_kms"] if tab else ref
-    assert _measured_fwhm_kms(wave, out, 3000) == pytest.approx(exp, rel=0.01)
+    assert len(tab) == 1 and tab[0]["fwhm_kms"] == ref
+    assert _measured_fwhm_kms(wave, out, 3000) == pytest.approx(ref, rel=0.01)
 
 
-def test_xshooter_lsf_matches_explicit_gaussian_and_scale():
-    wave = np.linspace(3240.0, 3330.0, 6000)
-    win = LineWindowSet.uniform(tempnames=["FeII_2382"], z=0.390472, vmin=-500.0, vmax=500.0)
+def test_xshooter_lsf_matches_explicit_gaussian_and_scale(xshooter_table):
+    wave = np.linspace(3290.0, 3380.0, 6000)
+    win = LineWindowSet.uniform(tempnames=["FeII_2382"], z=0.4, vmin=-500.0, vmax=500.0)
     rng = np.random.default_rng(1)
     flux = jnp.asarray(rng.uniform(0.5, 1.0, wave.size))
-    row = [r for r in _load_setup_lsf_table("xshooter") if r["setup"] == "UVB_1.0_header"][0]
-    assert row["fwhm_kms"] == pytest.approx(C_KMS / 5453.0, rel=1e-4)
+    row = [r for r in _load_setup_lsf_table("xshooter", xshooter_table) if r["setup"] == "UVB_1.0"][0]
+    assert row["fwhm_kms"] == 55.0
     for scale in (1.0, 0.84):
         np.testing.assert_allclose(
-            np.asarray(build_xshooter_lsf(wave, win, setup="UVB_1.0_header", fwhm_scale=scale)(flux)),
+            np.asarray(build_xshooter_lsf(wave, win, setup="UVB_1.0", fwhm_scale=scale,
+                                          table=xshooter_table)(flux)),
             np.asarray(build_gaussian_lsf(wave, win, fwhm_kms=scale * row["fwhm_kms"])(flux)),
             atol=1e-12)
 
 
-def test_unknown_setup_and_instrument_raise():
-    wave = np.linspace(4200.0, 4320.0, 4000)
-    win = LineWindowSet.uniform(tempnames=["CaII_3934"], z=0.08292, vmin=-300.0, vmax=300.0)
+def test_unknown_setup_and_instrument_raise(hires_table):
+    wave = np.linspace(4270.0, 4390.0, 4000)
+    win = LineWindowSet.uniform(tempnames=["CaII_3934"], z=0.1, vmin=-300.0, vmax=300.0)
     with pytest.raises(ValueError, match="unknown setup"):
-        build_hires_lsf(wave, win, setup="nope")
+        build_hires_lsf(wave, win, setup="nope", table=hires_table)
     with pytest.raises(ValueError, match="unknown instrument"):
         build_optical_lsf("uves", wave, win)
 
 
-def test_optical_lsf_dispatch_and_combine_with_uv():
+def test_optical_lsf_dispatch_and_combine_with_uv(hires_table):
     """build_optical_lsf('hires') == build_hires_lsf; combining with a COS LSF keeps both parts."""
-    z = 0.08292
+    z = 0.1
     uv = np.linspace(1480.0, 1575.0, 3000)
-    opt = np.linspace(4245.0, 4310.0, 6000)
+    opt = np.linspace(4315.0, 4380.0, 6000)
     wave = np.concatenate([uv, opt])
     win_uv = LineWindowSet.uniform(tempnames=["SiII_1526"], z=0.0, vmin=-300.0, vmax=300.0)
     win_opt = LineWindowSet.uniform(tempnames=["CaII_3934", "CaII_3969"], z=z, vmin=-300.0, vmax=300.0)
     rng = np.random.default_rng(2)
     flux = jnp.asarray(rng.uniform(0.5, 1.0, wave.size))
-    a = build_optical_lsf("hires", wave, win_opt, setup=HIRES_J1553)
-    b = build_hires_lsf(wave, win_opt, setup=HIRES_J1553)
+    a = build_optical_lsf("hires", wave, win_opt, setup=HIRES_A, table=hires_table)
+    b = build_hires_lsf(wave, win_opt, setup=HIRES_A, table=hires_table)
     np.testing.assert_allclose(np.asarray(a(flux)), np.asarray(b(flux)), atol=0)
-    # windows narrower than each slice, so the COS and HIRES chunks do not touch (touching chunks are merged
-    # by tahr.lsf keeping the first kernel -- [private notes] refuses that layout)
+    # windows narrower than each slice, so the COS and HIRES chunks do not touch (touching chunks
+    # are merged by tahr.lsf keeping the first kernel)
     win_uv = LineWindowSet.uniform(tempnames=["SiII_1526"], z=0.0, vmin=-150.0, vmax=150.0)
     win_opt = LineWindowSet.uniform(tempnames=["CaII_3934"], z=z, vmin=-150.0, vmax=150.0)
     a_uv = build_instrument_lsf(wave, win_uv)
-    b = build_hires_lsf(wave, win_opt, setup=HIRES_J1553)
+    b = build_hires_lsf(wave, win_opt, setup=HIRES_A, table=hires_table)
     joint = combine_instrument_lsfs(a_uv, b)
     assert len(joint.kernel_lengths) == 2
     np.testing.assert_allclose(np.asarray(joint(flux))[3000:], np.asarray(b(flux))[3000:], atol=1e-12)

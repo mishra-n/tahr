@@ -196,10 +196,10 @@ def nested_fit(pipeline, spectrum, windows, *, priors=None, ordering="auto",
     n = problem.n_params
     notes: list[str] = list(problem.ordering_notes)
     if n >= COLLAPSE_WARN_DIM:
-        msg = (f"nested_fit: {n} sampled parameters >= {COLLAPSE_WARN_DIM} — the "
-               "2026-08 matrix measured nested-sampler recovery COLLAPSE at this "
-               "scale; treat this logZ as unreliable (marginalize the continuum "
-               "and/or split into per-region subproblems)")
+        msg = (f"nested_fit: {n} sampled parameters >= {COLLAPSE_WARN_DIM} — "
+               "nested-sampler recovery was measured to COLLAPSE at this scale on "
+               "synthetic multi-component problems; treat this logZ as unreliable "
+               "(marginalize the continuum and/or split into per-region subproblems)")
         warnings.warn(msg)
         notes.append(msg)
 

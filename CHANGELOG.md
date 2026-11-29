@@ -36,6 +36,12 @@ First public release preparation.
   removed `rewofzs2`. Results are unchanged.
 - `mcmc_fit(seed=...)` and `fit_cloudy(seed=...)` now also seed emcee's proposals, so a chain
   is reproducible from its seed. Prior bounds clipped to the model's hard bounds now warn.
+- The MCMC diagnostics figure is titled "MCMC diagnostics" (it said "NUTS diagnostics").
+
+### Deprecated
+
+- `plot_nuts_diagnostics`: use `plot_mcmc_diagnostics`. The old name still works and emits a
+  `DeprecationWarning`.
 
 ## 0.1.0
 
