@@ -57,11 +57,13 @@ def quicklook(
     """
     import matplotlib.pyplot as plt
 
-    if line_tempnames is None:
+    if line_tempnames is not None:
+        line_tempnames = [CATALOG.canonical(t) for t in line_tempnames]
+    else:
         seen = set()
         line_tempnames = []
         for a in pipeline.absorbers:
-            for t in a.line_tempnames:
+            for t in (CATALOG.canonical(n, strict=False) for n in a.line_tempnames):
                 if t not in seen:
                     seen.add(t)
                     line_tempnames.append(t)
@@ -86,7 +88,7 @@ def quicklook(
             # use first absorber that has this line
             z = 0.0
             for a in pipeline.absorbers:
-                if t in a.line_tempnames:
+                if t in (CATALOG.canonical(n, strict=False) for n in a.line_tempnames):
                     z = float(a.z)
                     break
         lam0 = CATALOG.lookup(t).lam0_aa

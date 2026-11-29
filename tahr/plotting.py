@@ -53,15 +53,16 @@ _COMPONENT_COLORS = (
 # ----------------------------------------------------------------------------
 
 
-def _collect_lines(absorbers, indices):
-    """Return a set of (tempname, z) covered by the given absorbers."""
+def _collect_lines(absorbers, indices, catalog=None):
+    """Return a set of (canonical tempname, z) covered by the given absorbers."""
+    catalog = CATALOG if catalog is None else catalog
     out = set()
     for idx in indices:
         if not (0 <= idx < len(absorbers)):
             continue
         a = absorbers[idx]
         for tn in a.line_tempnames:
-            out.add((tn, float(a.z)))
+            out.add((catalog.canonical(tn, strict=False), float(a.z)))
     return out
 
 
@@ -293,7 +294,7 @@ def plot_ion_panels(
     if catalog is None:
         catalog = CATALOG
 
-    main_keys = _collect_lines(pipeline.absorbers, main_absorber_indices)
+    main_keys = _collect_lines(pipeline.absorbers, main_absorber_indices, catalog)
     main_panels, cont_panels = _section_panels(windows, main_keys)
 
     # Evaluate model + mask once on the full spectrum.
