@@ -48,8 +48,9 @@ def mcmc_fit(pipeline, spectrum, windows, *,
     temperatures, linear otherwise) inside a box, through a smooth unconstrained
     map: a sigmoid per parameter plus an ordered (stick-breaking) transform for
     each ordering group, with the exact Jacobian. Nothing returns ``-inf`` inside
-    the box, so acceptance stays high and the same target suits gradient-based
-    samplers.
+    the box (the one exception is a derived ``(T, b_NT)`` prior, which is zero
+    outside its stated support), so acceptance stays high and the same target
+    suits gradient-based samplers.
 
     Parameters
     ----------
