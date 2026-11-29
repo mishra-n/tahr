@@ -49,8 +49,11 @@ writes:
 **`<prefix>_corner.png`** and **`<prefix>_mcmc_diagnostics.png`**, when `corner` and
 `arviz` are installed.
 
-Not saved: `final_y` (the ensemble state needed to continue a chain), `continuum_samples`
-and `log_prob`. Store them yourself (`np.save`) if you need them. The
+**`<prefix>_mcmc_state.npz`**: what is needed to continue or re-analyse the chain:
+`free_param_names`, `samples_raw` (shape `(n_walkers, n_post, n_params)`, the pipeline's raw
+coordinates), and, when the result has them, `final_y` (the last ensemble state; pass it as
+`mcmc_fit(init_y=..., init_y_names=...)` to continue), `log_prob`, and one
+`continuum__<name>` array per marginalised continuum coefficient. The
 `prior_spec` entry is what tells a later reader which prior each posterior was drawn
 under; `tahr.cloudy.from_tahr_mcmc` reads both files and relies on it.
 

@@ -141,7 +141,10 @@ def save_mcmc_result(mcmc_result, out_dir: str, *, prefix: str = "tahr") -> dict
     :func:`tahr.physical_samples_summary` under ``params``),
     ``<prefix>_mcmc_samples.npz`` (``samples_physical``: one ``(n_walkers,
     n_samples)`` array per parameter, on the sampling axis, i.e. log10 for N and T),
-    and, if ``corner`` and ``arviz`` are installed, ``<prefix>_corner.png`` and
+    ``<prefix>_mcmc_state.npz`` (what is needed to continue or re-analyse the chain:
+    ``free_param_names``, ``samples_raw``, and ``final_y``, ``log_prob`` and
+    ``continuum__<name>`` arrays when the result has them), and, if ``corner`` and
+    ``arviz`` are installed, ``<prefix>_corner.png`` and
     ``<prefix>_mcmc_diagnostics.png``. A plotting failure is logged as a warning and
     does not raise.
 
@@ -161,8 +164,10 @@ def save_mcmc_result(mcmc_result, out_dir: str, *, prefix: str = "tahr") -> dict
 
     Notes
     -----
-    The raw-space samples, ``log_prob``, ``continuum_samples`` and ``final_y`` are
-    not saved; keep the result object (or save them yourself) to continue a chain.
+    To continue a saved chain::
+
+        st = np.load(f"{out_dir}/{prefix}_mcmc_state.npz")
+        mcmc_fit(..., init_y=st["final_y"], init_y_names=list(st["free_param_names"]))
     """
     os.makedirs(out_dir, exist_ok=True)
     from .mcmc import physical_samples_summary
@@ -184,6 +189,18 @@ def save_mcmc_result(mcmc_result, out_dir: str, *, prefix: str = "tahr") -> dict
         os.path.join(out_dir, f"{prefix}_mcmc_samples.npz"),
         **{name: np.asarray(s) for name, s in mcmc_result.samples_physical.items()},
     )
+
+    state = {
+        "free_param_names": np.asarray(mcmc_result.free_param_names, dtype=str),
+        "samples_raw": np.asarray(mcmc_result.samples_raw),
+    }
+    for key in ("final_y", "log_prob"):
+        value = getattr(mcmc_result, key, None)
+        if value is not None:
+            state[key] = np.asarray(value)
+    for name, draws in (getattr(mcmc_result, "continuum_samples", None) or {}).items():
+        state[f"continuum__{name}"] = np.asarray(draws)
+    np.savez(os.path.join(out_dir, f"{prefix}_mcmc_state.npz"), **state)
 
     # Plots are best-effort: corner/arviz are optional MCMC extras.
     try:

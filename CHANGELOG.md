@@ -34,6 +34,10 @@ First public release preparation.
 - The Faddeeva routines used by the Voigt profile are vendored from ExoJAX 1.1.3
   (`tahr/_faddeeva.py`, MIT), so ExoJAX is no longer a dependency; later ExoJAX releases
   removed `rewofzs2`. Results are unchanged.
+- `save_mcmc_result` also writes `<prefix>_mcmc_state.npz` (raw samples, the final ensemble
+  state for resuming, log-probabilities and continuum draws).
+- `fit_cloudy`'s default `init_jitter` is 0.05 (was 0.3): a wide initial ball could strand
+  a walker far below the others and stall convergence.
 - `mcmc_fit(seed=...)` and `fit_cloudy(seed=...)` now also seed emcee's proposals, so a chain
   is reproducible from its seed. Prior bounds clipped to the model's hard bounds now warn.
 - The MCMC diagnostics figure is titled "MCMC diagnostics" (it said "NUTS diagnostics").
