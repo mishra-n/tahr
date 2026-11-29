@@ -1,6 +1,5 @@
 """Tests for tahr.fit.least_squares_fit."""
 
-import platform
 import time
 
 import jax
@@ -503,9 +502,6 @@ def test_clipped_coef_pieces_matches_the_eager_per_piece_inverse():
         refs.append(bounded_inv(jnp.asarray(np.clip(v, lo, hi)), lo, hi))
     new, clipped = _F._clipped_coef_pieces(pieces, np.concatenate(vals))
     assert clipped
-    exact = platform.machine().lower() in ("x86_64", "amd64")   # other CPUs/XLA builds: a few ulp
+    # identical up to a few ulp (exact equality depends on the JAX/XLA release)
     for q, ref in zip(new, refs):
-        if exact:
-            np.testing.assert_array_equal(np.asarray(q.knot_coef_raw), np.asarray(ref))
-        else:
-            np.testing.assert_allclose(np.asarray(q.knot_coef_raw), np.asarray(ref), rtol=1e-13, atol=1e-15)
+        np.testing.assert_allclose(np.asarray(q.knot_coef_raw), np.asarray(ref), rtol=1e-13, atol=1e-15)
