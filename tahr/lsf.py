@@ -42,6 +42,7 @@ __all__ = [
     "build_mike_lsf",
     "build_hires_lsf",
     "build_xshooter_lsf",
+    "build_cos_nuv_lsf",
     "build_optical_lsf",
     "combine_instrument_lsfs",
     "build_joint_lsf",
