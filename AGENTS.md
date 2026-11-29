@@ -3,7 +3,7 @@
 Instructions for AI coding agents working with tahr, either on the package itself or using
 it to fit spectra. Humans should start at [README.md](README.md).
 
-## What tahr is
+## What this is
 
 A Python package for fitting absorption lines in quasar spectra. The forward model (Voigt
 absorbers × spline continuum, convolved with an instrumental LSF) is a pure JAX function of
@@ -12,7 +12,7 @@ an equinox parameter pytree. On top of it: Levenberg-Marquardt fitting
 (`nested_fit`), profile likelihoods (`tahr.mcmc.profile`), and Cloudy photoionization grids
 and inference (`tahr.cloudy`, NumPy only).
 
-## Repository map
+## Map
 
 | Path | Contents |
 |---|---|
@@ -21,7 +21,7 @@ and inference (`tahr.cloudy`, NumPy only).
 | `tahr/fit.py`, `linear_marginal.py`, `restricted.py`, `constraints.py` | least-squares fitting |
 | `tahr/mcmc/` | sampling: `api.py` (`mcmc_fit`), `priors.py`, `ordering.py`, `controller.py`, `nested.py`, `profile.py`, `backends.py` |
 | `tahr/fastlike/` | NumPy copy of the log-posterior for the process-pool backend (must not import JAX) |
-| `tahr/cloudy/` | Cloudy grids and ionization inference (must not import JAX) |
+| `tahr/cloudy/` | Cloudy grids and ionization inference (must not import JAX); `patterns.py` is the abundance-pattern extension point |
 | `tahr/data/` | line catalog (`lines.csv`), alias tables, bundled LSF kernels |
 | `tahr/tests/` | pytest suite |
 | `docs/` | user documentation (Markdown), `build_api_table.py`, `check_docs.py` |
@@ -40,9 +40,46 @@ python docs/check_docs.py                                 # run doc code blocks,
 python docs/build_api_table.py                            # regenerate docs/api.md
 python tutorials/build_notebooks.py                       # regenerate the notebooks
 cd tutorials && jupyter nbconvert --to notebook --execute --inplace 0*.ipynb
+python tutorials/build_notebooks.py --text 03             # update a tutorial's text only
 ```
 
-## Conventions you must follow in code
+## Working with a user's data
+
+- **Ask before choosing** the number of components, the broadening mode, the LSF
+  (instrument, COS lifetime position from the `LIFE_ADJ` header keyword, STIS grating) and
+  the priors. These are science decisions, not defaults.
+- **Load data in vacuum Å**, strictly increasing (`Spectrum.from_arrays`,
+  `Spectrum.concatenate`; `air_to_vacuum` for ground-based spectra). Keep COS data at native
+  sampling: the bundled COS kernels are per detector pixel.
+- **Bad pixels** are excluded by giving them non-finite or zero `sigma` or by `Exclude`
+  ranges in the windows; `Spectrum.mask` is not used by the fitters.
+- **Build windows before LSFs.** LSF builders read the windows to place their kernels.
+- **Run long chains in the background** with `n_steps="auto"` and a `checkpoint_fn`, and
+  save the result with `save_mcmc_result` (also keep `result.final_y` if the chain may need
+  to be continued). On shared machines, pin and nice the process and set `n_processes` for
+  the pool backend.
+- The step-by-step workflow is in [skills/tahr-voigt-fit/SKILL.md](skills/tahr-voigt-fit/SKILL.md)
+  and, for ionization modelling, [skills/tahr-cloudy/SKILL.md](skills/tahr-cloudy/SKILL.md).
+
+## Rules when reporting results
+
+- **Show the LM fit figure** (`plot_ion_panels` or `quicklook`) to the user and get it
+  approved before launching any MCMC run longer than a minute or two.
+- **Check whether the data or the prior set each number before quoting it.** Compare every
+  marginal with its prior box (`result.diagnostics["prior_spec"]`). A posterior that piles
+  against a bound, fills its box, or moves when a box edge moves is a limit or the prior,
+  not a measurement. Use ± only for measured parameters; give upper or lower limits as
+  limits (non-detections: linear-N prior, 95.45th percentile). Symptoms (asymmetric
+  intervals, posteriors spanning their box, LM parameters at a bound) are reasons to run
+  the check, not to explain the number away. See [docs/limits.md](docs/limits.md).
+- **Give the prior** of every quoted parameter (form, bounds, flat in what) and the kind of
+  each number: measured, upper or lower limit, or set by the prior.
+- **Report convergence** with any posterior result: `max_rhat`, `min_ess_bulk`, and the
+  controller's `converged` flag.
+- `physical_summary` σ values are curvature estimates at the LM optimum, not posterior
+  uncertainties; do not quote them as results.
+
+## Rules when changing code
 
 - **Modules are immutable pytrees.** Every model component is an `equinox.Module`. Change a
   value with `equinox.tree_at` or by building a new object, never by attribute assignment.
@@ -61,37 +98,16 @@ cd tutorials && jupyter nbconvert --to notebook --execute --inplace 0*.ipynb
 - **Line names are canonical**: `<Ion>_<truncated wavelength>` (`HI_1215`, `CIV_1548`,
   `NI_1200.7`). Greek Lyman names (`LyA`, `LyB`, ...) are input aliases only. Never infer a
   rest wavelength from a name; look it up in `tahr.CATALOG`.
-- **Build windows before LSFs.** LSF builders read the windows to place their kernels.
-- **Bad pixels** are excluded by giving them non-finite or zero `sigma` or by `Exclude`
-  ranges; `Spectrum.mask` is not used by the fitters.
 - **The flat parameter order** (`tahr._params.walk_param_specs`) indexes the LM covariance,
   the MCMC samples and the NumPy twin. Any new parameter type must extend `param_specs` on
   its component and keep that order.
 - **Layering.** `tahr.fastlike` and `tahr.cloudy` must not import JAX (tests scan the
-  sources). New behaviour needs a test; a fast path needs an exactness test against the
-  plain computation.
+  sources). Public modules never import private ones.
+- **Tests.** New behaviour needs a test; a fast path needs an exactness test against the
+  plain computation; a bug fix needs a test that fails without it.
+- More gotchas with their reasons: [docs/design.md](docs/design.md#conventions-and-gotchas).
 
-## Conventions you must follow when fitting data
-
-- **Ask before choosing** the number of components, the broadening mode, the LSF
-  (instrument, COS lifetime position from the `LIFE_ADJ` header keyword, STIS grating) and
-  the priors. These are science decisions, not defaults.
-- **Show the LM fit figure** (`plot_ion_panels` or `quicklook`) to the user and get it
-  approved before launching any MCMC run longer than a minute or two.
-- **Run long chains in the background** with `n_steps="auto"` and a `checkpoint_fn`, and
-  save the result with `save_mcmc_result` (also keep `result.final_y` if the chain may need
-  to be continued).
-- **Check whether the data or the prior set each number before quoting it.** Compare every
-  marginal with its prior box (`result.diagnostics["prior_spec"]`). A posterior that piles
-  against a bound, fills its box, or moves when a box edge moves is a limit or the prior,
-  not a measurement. Use ± only for measured parameters; give upper or lower limits as
-  limits (non-detections: linear-N prior, 95.45th percentile). Symptoms (asymmetric
-  intervals, posteriors spanning their box, LM parameters at a bound) are reasons to run
-  the check, not to explain the number away. See [docs/limits.md](docs/limits.md).
-- **Report convergence** with any posterior result: `max_rhat`, `min_ess_bulk`, and the
-  controller's `converged` flag.
-
-## Where things are documented
+## Where to look
 
 - User documentation: [docs/README.md](docs/README.md), one page per topic.
 - Worked examples: [tutorials/](tutorials/).

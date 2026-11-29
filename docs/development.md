@@ -60,7 +60,11 @@ cd tutorials && jupyter nbconvert --to notebook --execute --inplace 0*.ipynb
 
 Every tutorial must run top to bottom in a few minutes on a laptop CPU with fixed seeds. A
 tutorial that quotes a posterior number must say whether the data or the prior set it
-([limits.md](limits.md)).
+([limits.md](limits.md)). Sampler runs are seeded but not bit-reproducible (multi-threaded
+floating-point reductions), so numbers quoted in a tutorial's text are taken from its
+executed outputs: after executing, update the text with
+`python tutorials/build_notebooks.py --text NN`, which replaces only the markdown cells and
+refuses if a code cell differs from the builder.
 
 ## Release conventions
 
