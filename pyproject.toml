@@ -70,6 +70,8 @@ include = ["tahr*"]
     "data/lsf/stis/*.txt",
     "data/lsf/stis/*.fits",
     "data/lsf/mike/*.csv",
+    "data/lsf/hires/*.csv",
+    "data/lsf/xshooter/*.csv",
 ]
 
 [tool.pytest.ini_options]

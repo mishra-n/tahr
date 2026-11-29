@@ -218,6 +218,20 @@ def _parity_case(name):
                                   continuum=cont, lsf=lsf)
         spec = _spectrum_for(pipe, wave, 4)
         prob = build_problem(pipe, spec, windows)          # marginalize=False
+    elif name == "chunked_linear_N":
+        # a non-detection sampled UNIFORM IN LINEAR N (in-fit upper limits, 2026-11-07) next to
+        # a log-uniform detection, with a marginalized continuum whose knot locations are sampled
+        # (the cfk error model): the twin must add the same +ln10*x term as the jax side.
+        from tahr.mcmc.priors import ParamPrior, PriorSpec
+        lsf = build_gaussian_lsf(wave, windows, fwhm_kms=12.0, pad_mode="constant")
+        a0, a1 = _abs("turb_frac", v=-30.0), _abs("turb_frac", v=60.0, logN=12.6)
+        cont = ContinuumMosaic(pieces=(_piece(wave, (1.02, 0.99, 1.01, 0.98, 1.02)),))
+        pipe = AbsorptionPipeline(absorbers=(a0, a1), continuum=cont, lsf=lsf)
+        spec = _spectrum_for(pipe, wave, 13)
+        prob = build_problem(pipe, spec, windows, marginalize_continuum=True,
+                             continuum_prior=ContinuumPrior(sigma_frac=0.10),
+                             priors=PriorSpec(by_name={"absorber_1_N_HI": ParamPrior(scale="linear")}))
+        assert prob.prior_spec["absorber_1_N_HI"].startswith("Uniform"), prob.prior_spec
     elif name == "identity_marg_locs":
         cont = ContinuumMosaic(pieces=(_piece(wave, (1.02, 0.97, 1.04, 0.99, 1.01)),))
         pipe = AbsorptionPipeline(absorbers=(_abs("thermal", v=-5.0),),
@@ -236,7 +250,8 @@ def _parity_case(name):
 CASES = ["identity_thermal_colorder", "chunked_marg_constant",
          "chunked_marg_edge", "chunked_mixed_kinds", "chunked_sampledcont",
          "identity_marg_locs", "chunked_derived_prior",
-         "chunked_end_of_grid", "chunked_end_of_grid_edge", "chunked_grouped_thermal"]
+         "chunked_end_of_grid", "chunked_end_of_grid_edge", "chunked_grouped_thermal",
+         "chunked_linear_N"]
 
 
 @pytest.mark.parametrize("case", ["chunked_end_of_grid", "chunked_end_of_grid_edge"])

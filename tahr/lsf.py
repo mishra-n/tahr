@@ -40,6 +40,9 @@ __all__ = [
     "build_instrument_lsf",
     "build_gaussian_lsf",
     "build_mike_lsf",
+    "build_hires_lsf",
+    "build_xshooter_lsf",
+    "build_optical_lsf",
     "combine_instrument_lsfs",
     "build_joint_lsf",
 ]
@@ -933,6 +936,195 @@ def build_mike_lsf(
         catalog=catalog,
         pad_mode=pad_mode,
     )
+
+
+def _load_setup_lsf_table(instrument: str) -> list[dict]:
+    """Rows of ``tahr/data/lsf/<instrument>/<instrument>_lsf.csv`` (``#`` comments skipped).
+
+    Each row is a dict of the CSV header columns; ``wave_min_aa``, ``wave_max_aa`` and
+    ``fwhm_kms`` are floats. Used by the per-setup Gaussian LSFs (HIRES, X-shooter), whose
+    width depends on the night and slit, so a row is selected by its ``setup`` string.
+    """
+    path = files(f"tahr.data.lsf.{instrument}") / f"{instrument}_lsf.csv"
+    with path.open("r") as fh:
+        lines = [l.strip() for l in fh if l.strip() and not l.lstrip().startswith("#")]
+    if len(lines) < 2:
+        raise ValueError(f"{instrument}_lsf.csv contained no data rows")
+    cols = [c.strip() for c in lines[0].split(",")]
+    rows = []
+    for raw in lines[1:]:
+        row = dict(zip(cols, (v.strip() for v in raw.split(","))))
+        for k in ("wave_min_aa", "wave_max_aa", "fwhm_kms"):
+            row[k] = float(row[k])
+        rows.append(row)
+    return rows
+
+
+def _build_setup_lsf(
+    instrument: str,
+    spectrum_wave_aa: np.ndarray,
+    windows: LineWindowSet,
+    *,
+    setup: str,
+    fwhm_scale: float,
+    grouping_delta_aa: float,
+    catalog,
+    pad_mode: str,
+) -> "InstrumentLSF | IdentityLSF":
+    rows = [r for r in _load_setup_lsf_table(instrument) if r["setup"] == setup]
+    if not rows:
+        known = sorted({r["setup"] for r in _load_setup_lsf_table(instrument)})
+        raise ValueError(f"{instrument} LSF: unknown setup {setup!r}; known: {known}")
+
+    def fwhm_fn(central_aa: float) -> float:
+        # a line between two CCDs / outside the table takes the nearest row's width
+        for r in rows:
+            if r["wave_min_aa"] <= central_aa <= r["wave_max_aa"]:
+                return fwhm_scale * r["fwhm_kms"]
+        nearest = min(rows, key=lambda r: min(abs(central_aa - r["wave_min_aa"]),
+                                              abs(central_aa - r["wave_max_aa"])))
+        return fwhm_scale * nearest["fwhm_kms"]
+
+    return build_gaussian_lsf(
+        spectrum_wave_aa,
+        windows,
+        fwhm_kms=fwhm_fn,
+        grouping_delta_aa=grouping_delta_aa,
+        catalog=catalog,
+        pad_mode=pad_mode,
+    )
+
+
+def build_hires_lsf(
+    spectrum_wave_aa: np.ndarray,
+    windows: LineWindowSet,
+    *,
+    setup: str,
+    fwhm_scale: float = 1.0,
+    grouping_delta_aa: float = 10.0,
+    catalog=None,
+    pad_mode: str = "constant",
+) -> "InstrumentLSF | IdentityLSF":
+    """Keck/HIRES Gaussian LSF for one observing ``setup`` from ``tahr/data/lsf/hires/hires_lsf.csv``.
+
+    The FWHM per CCD was measured from the ThAr arc of the same night (KOA lev1 ``Arc_Lamp``);
+    e.g. ``setup="KOA_2012-04-13_U059Hb_C1_UV"`` (J1553, 5.75 km/s) or
+    ``"KOA_2008-08-22_CS280Hr_C1_RED"`` (J0209, 5.53 km/s). ``fwhm_scale`` multiplies the
+    tabulated width (LSF-systematic variants). See :func:`build_gaussian_lsf`.
+    """
+    return _build_setup_lsf("hires", spectrum_wave_aa, windows, setup=setup, fwhm_scale=fwhm_scale,
+                            grouping_delta_aa=grouping_delta_aa, catalog=catalog, pad_mode=pad_mode)
+
+
+def build_xshooter_lsf(
+    spectrum_wave_aa: np.ndarray,
+    windows: LineWindowSet,
+    *,
+    setup: str,
+    fwhm_scale: float = 1.0,
+    grouping_delta_aa: float = 10.0,
+    catalog=None,
+    pad_mode: str = "constant",
+) -> "InstrumentLSF | IdentityLSF":
+    """VLT/X-shooter Gaussian LSF for one arm/slit ``setup`` from ``tahr/data/lsf/xshooter/xshooter_lsf.csv``.
+
+    ``"UVB_1.0_header"`` (55.0 km/s, ESO Phase-3 nominal; probably an upper bound -- fit with
+    ``fwhm_scale`` 1.0 and 0.84), ``"VIS_0.9_telluric_J0209"`` (28.2 km/s, measured on telluric
+    lines) or ``"VIS_0.9_header"`` (33.6 km/s). See :func:`build_gaussian_lsf`.
+    """
+    return _build_setup_lsf("xshooter", spectrum_wave_aa, windows, setup=setup, fwhm_scale=fwhm_scale,
+                            grouping_delta_aa=grouping_delta_aa, catalog=catalog, pad_mode=pad_mode)
+
+
+COS_NUV_LSF_TABLE = "<local path>"
+COS_G230L_DISP_AA = 0.39     # native G230L dispersion (A per detector pixel), COS IHB
+
+
+def _load_cos_nuv_table(path: str) -> tuple[np.ndarray, np.ndarray]:
+    """STScI COS NUV model LSF: header row of wavelengths (A), then one row per native pixel offset."""
+    with open(path) as fh:
+        lam = np.array([float(x) for x in fh.readline().split()])
+        prof = np.loadtxt(fh)
+    if prof.shape[1] != lam.size or prof.shape[0] % 2 != 1:
+        raise ValueError(f"{path}: expected an odd number of rows x {lam.size} wavelength columns, got {prof.shape}")
+    return lam, prof
+
+
+def _cos_nuv_kernel(central_aa: float, dpix_aa: float, lam: np.ndarray, prof: np.ndarray,
+                    native_disp_aa: float) -> np.ndarray:
+    """The tabulated NUV profile at ``central_aa`` (linear in wavelength between columns), resampled from native
+    detector pixels onto data pixels of width ``dpix_aa``; odd length, sum-normalized."""
+    j = int(np.clip(np.searchsorted(lam, central_aa) - 1, 0, lam.size - 2))
+    t = float(np.clip((central_aa - lam[j]) / (lam[j + 1] - lam[j]), 0.0, 1.0))
+    col = (1.0 - t) * prof[:, j] + t * prof[:, j + 1]
+    half_native = (col.size - 1) // 2
+    x_native = np.arange(-half_native, half_native + 1) * native_disp_aa
+    half = max(1, int(np.floor(half_native * native_disp_aa / dpix_aa)))
+    x = np.arange(-half, half + 1) * dpix_aa
+    k = np.interp(x, x_native, col, left=0.0, right=0.0)
+    k = np.clip(k, 0.0, None)
+    return k / k.sum()
+
+
+def build_cos_nuv_lsf(
+    spectrum_wave_aa: np.ndarray,
+    windows: LineWindowSet,
+    *,
+    table: str = COS_NUV_LSF_TABLE,
+    native_disp_aa: float = COS_G230L_DISP_AA,
+    grouping_delta_aa: float = 10.0,
+    catalog=None,
+    pad_mode: str = "constant",
+) -> "InstrumentLSF | IdentityLSF":
+    """COS NUV (G230L) LSF from the STScI tabulated model profile, one kernel per line group.
+
+    Added 2026-11-07 so low-resolution CG230L non-detections can enter a Voigt fit as in-fit upper limits (user rule:
+    every limit from the fit). The table's rows are native detector pixels (``native_disp_aa`` per pixel, 0.39 A for
+    G230L); each chunk's kernel is the column interpolated to the chunk's central wavelength and resampled onto the
+    data's local pixel width. Combine with the FUV LSF on the same grid via :func:`combine_instrument_lsfs` (or as the
+    ``"cosnuv"`` group of :func:`build_optical_lsf`).
+    """
+    if catalog is None:
+        from .atomic import CATALOG as _C
+
+        catalog = _C
+    wave = np.asarray(spectrum_wave_aa, dtype=np.float64)
+    if len(windows) == 0:
+        return IdentityLSF()
+    lam, prof = _load_cos_nuv_table(table)
+    line_obs_aa = sorted({catalog.lookup(w.tempname).lam0_aa * (1.0 + w.z) for w in windows.windows})
+    chunks: list[_ChunkSpec] = []
+    for group in _group_line_wavelengths(line_obs_aa, grouping_delta_aa):
+        start, stop = _wave_to_pixel_indices(wave, group[0] - 2.0 * grouping_delta_aa,
+                                             group[-1] + 2.0 * grouping_delta_aa)
+        start, stop = max(0, start), min(len(wave), stop)
+        if stop - start < 2:
+            continue
+        central = 0.5 * (group[0] + group[-1])
+        dpix = float(np.median(np.diff(wave[start:stop])))
+        if dpix <= 0:
+            continue
+        chunks.append(_ChunkSpec(start, stop, _cos_nuv_kernel(central, dpix, lam, prof, native_disp_aa)))
+    return _assemble_instrument_lsf(chunks, len(wave), pad_mode=pad_mode)
+
+
+def build_optical_lsf(
+    instrument: str,
+    spectrum_wave_aa: np.ndarray,
+    windows: LineWindowSet,
+    **kwargs,
+) -> "InstrumentLSF | IdentityLSF":
+    """Dispatch to the optical Gaussian LSF builders: ``"mike"``, ``"hires"`` or ``"xshooter"``.
+
+    ``kwargs`` go to :func:`build_mike_lsf` / :func:`build_hires_lsf` / :func:`build_xshooter_lsf`
+    (HIRES and X-shooter need ``setup=``). Combine with a UV LSF built on the same grid via
+    :func:`combine_instrument_lsfs`.
+    """
+    builders = {"mike": build_mike_lsf, "hires": build_hires_lsf, "xshooter": build_xshooter_lsf,
+                "cosnuv": build_cos_nuv_lsf}
+    if instrument not in builders:
+        raise ValueError(f"build_optical_lsf: unknown instrument {instrument!r}; use one of {sorted(builders)}")
+    return builders[instrument](spectrum_wave_aa, windows, **kwargs)
 
 
 def _chunkspecs_from_lsf(lsf: "InstrumentLSF") -> list[_ChunkSpec]:
