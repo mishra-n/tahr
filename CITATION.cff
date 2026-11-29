@@ -1,27 +1,65 @@
 cff-version: 1.2.0
-message: "If you use tahr, please cite the paper that introduced it (preferred-citation below)."
-title: "tahr"
+message: "If you use tahr, please cite the software and the papers below."
 type: software
+title: tahr
+version: 0.2.0
+repository-code: "https://github.com/mishra-n/tahr"
 authors:
   - family-names: Mishra
     given-names: Nishant
-version: 0.2.0
-repository-code: "https://github.com/mishra-n/tahr"
-keywords:
-  - astronomy
-  - spectroscopy
-  - absorption lines
-  - Voigt profile
-  - circumgalactic medium
-  - JAX
 preferred-citation:
   type: article
   authors:
     - family-names: Mishra
       given-names: Nishant
-  # TODO(citation): add the co-authors of the paper.
-  title: "TODO(citation): full title of CUBS XI"
-  journal: "TODO(citation): journal"
-  year: 2026
-  doi: "TODO(citation): DOI"
-  notes: "CUBS XI"
+    - family-names: Johnson
+      given-names: Sean D.
+    - family-names: Rudie
+      given-names: Gwen C.
+    - family-names: Chen
+      given-names: Hsiao-Wen
+    - family-names: Schaye
+      given-names: Joop
+    - family-names: Qu
+      given-names: Zhijie
+    - family-names: Zahedy
+      given-names: Fakhri S.
+    - family-names: Boettcher
+      given-names: Erin T.
+    - family-names: Cantalupo
+      given-names: Sebastiano
+    - family-names: Chen
+      given-names: Mandy C.
+    - family-names: Faucher-Giguère
+      given-names: Claude-André
+    - family-names: Greene
+      given-names: Jenny E.
+    - family-names: Li
+      given-names: Jennifer I-Hsiu
+    - family-names: Liu
+      given-names: Zhuoqi
+    - family-names: Lopez
+      given-names: Sebastian
+    - family-names: Petitjean
+      given-names: Patrick
+  title: "The Cosmic Ultraviolet Baryon Survey (CUBS). IX. The enriched circumgalactic and intergalactic medium around star-forming field dwarf galaxies traced by O VI absorption"
+  journal: "The Astrophysical Journal"
+  year: 2024
+  month: 11
+  volume: 976
+  issue: "1"
+  start: "149"
+  doi: 10.3847/1538-4357/ad7b0a
+  identifiers:
+    - type: other
+      value: "arXiv:2408.11151"
+      description: arXiv identifier
+references:
+  - type: article
+    authors:
+      - family-names: Mishra
+        given-names: Nishant
+      - name: "et al."
+    year: 2026
+    title: "in preparation"
+    status: in-preparation
