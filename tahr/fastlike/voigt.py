@@ -1,5 +1,5 @@
 """Voigt profile for the twin: exact Faddeeva (scipy wofz) or a Numba port of
-exojax's Algorithm-916 (the SAME series the JAX side evaluates).
+the Algorithm-916 series of ``tahr._faddeeva`` (the SAME series the JAX side evaluates).
 
 Backends
 --------
