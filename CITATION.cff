@@ -1,0 +1,27 @@
+cff-version: 1.2.0
+message: "If you use tahr, please cite the paper that introduced it (preferred-citation below)."
+title: "tahr"
+type: software
+authors:
+  - family-names: Mishra
+    given-names: Nishant
+version: 0.2.0
+repository-code: "https://github.com/mishra-n/tahr"
+keywords:
+  - astronomy
+  - spectroscopy
+  - absorption lines
+  - Voigt profile
+  - circumgalactic medium
+  - JAX
+preferred-citation:
+  type: article
+  authors:
+    - family-names: Mishra
+      given-names: Nishant
+  # TODO(citation): add the co-authors of the paper.
+  title: "TODO(citation): full title of CUBS XI"
+  journal: "TODO(citation): journal"
+  year: 2026
+  doi: "TODO(citation): DOI"
+  notes: "CUBS XI"
