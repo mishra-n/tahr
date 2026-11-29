@@ -139,7 +139,15 @@ class Spectrum:
         Per-pixel 1σ uncertainty in the same units as ``flux``. NaN allowed for
         unknown/masked-out pixels.
     mask : np.ndarray or None
-        Optional boolean array of "good" pixels. True = good, False = ignore.
+        Optional boolean array of "good" pixels (True = good). It is stored and
+        checked for shape, but :func:`tahr.least_squares_fit`, :func:`tahr.mcmc_fit`
+        and :func:`tahr.nested_fit` do not apply it: they use every pixel inside the
+        fit windows whose ``sigma`` is finite and > 0. To keep pixels out of a fit,
+        remove their velocity range from the window (:class:`tahr.Exclude` in
+        :meth:`tahr.LineWindowSet.per_line`) or set their ``sigma`` to ``np.inf``
+        (or NaN). The mask is read only by :func:`tahr.mosaic_from_windows` when it
+        sets a continuum level from the data (``scale="local"`` with ``level="mean"``
+        or ``"auto"``).
     """
 
     wave_aa: np.ndarray
