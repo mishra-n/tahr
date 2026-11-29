@@ -66,6 +66,8 @@ DELTA_LNL = {
     "95_upper": 1.3528,   # 95% ONE-SIDED,    Delta chi2 = 2.706
     "99": 3.3174,     # 99% two-sided,    Delta chi2 = 6.635
 }
+"""Drop in log-likelihood from the profile maximum for each named confidence level (``"68"``,
+``"95"``, ``"99"`` two-sided; ``"95_upper"`` one-sided, for limits)."""
 
 
 @dataclass(frozen=True)
