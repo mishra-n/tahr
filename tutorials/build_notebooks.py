@@ -981,8 +981,8 @@ the model's bounds.
     code('''
 result = mcmc_fit(fit.pipeline, spec, windows, marginalize_continuum=True,
                   continuum_prior=ContinuumPrior(sigma_frac=0.03), sample_continuum_loc=False,
-                  n_walkers=24, n_steps="auto", convergence=ConvergenceConfig(max_steps=20_000),
-                  seed=0, progress=False)
+                  n_walkers=32, init_jitter=0.02, n_steps="auto",
+                  convergence=ConvergenceConfig(max_steps=20_000), seed=0, progress=False)
 save_mcmc_result(result, OUT / "run")
 plt.close("all")
 ctrl = result.diagnostics["controller"]
