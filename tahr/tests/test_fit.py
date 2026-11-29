@@ -82,7 +82,7 @@ def test_fit_recovers_velocity_offset_within_3sigma():
 
 
 def test_fit_runs_under_time_budget():
-    """5000-pixel, ~5-parameter problem should complete in <5 s on CPU (spec §6.11)."""
+    """5000-pixel, ~5-parameter problem should complete in <5 s on CPU."""
     spectrum, _ = _synthetic_lya(N=1e14, b_other=15.0, v=-20.0, noise=0.02, n=5000)
     init_absorber = build_voigt_absorber(
         line_tempnames=["LyA"],
@@ -254,8 +254,8 @@ def _sig(res):
 def _assert_same_fit(r, ref, marg):
     """Same LM run up to rounding. Parameters within 1e-8 of the vector's scale: an
     ftol-terminated LM leaves a weakly constrained direction (a knot location) where the
-    trajectory's rounding put it, so an exact-to-1e-12 bound holds for the real systems
-    ([private benchmarks]) but not for every synthetic one; a wrong Jacobian or a wrong
+    trajectory's rounding put it, so an exact-to-1e-12 bound held on real multi-ion
+    systems but not for every synthetic one; a wrong Jacobian or a wrong
     iterate shows up as a different step count or an O(sigma) shift."""
     assert (r.n_steps, r.termination_reason) == (ref.n_steps, ref.termination_reason)
     assert r.final_loss == pytest.approx(ref.final_loss, rel=1e-12)

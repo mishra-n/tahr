@@ -1,10 +1,10 @@
 """Bad pixels (sigma = inf / NaN / <= 0) inside a fit window contribute NOTHING to the
 MCMC log-likelihood, on both backends -- exactly as least_squares_fit gives them weight 0.
 
-REGRESSION (2026-10-09): the JAX likelihood (tahr/mcmc/problem.py) and the fastlike twin
-(tahr/mcmc/backends.py) replaced a bad sigma by 1.0 and kept the pixel, so every bad
+REGRESSION: the JAX likelihood (tahr/mcmc/problem.py) and the fastlike twin
+(tahr/mcmc/backends.py) once replaced a bad sigma by 1.0 and kept the pixel, so every bad
 pixel in a window pulled the model toward whatever flux the loader left there (0 for a
-non-finite flux, the airglow-contaminated value for HE0238's O I 1306 region).
+non-finite flux, or an airglow-contaminated value in a geocoronal O I 1302-1306 region).
 
 The reference is the SAME data with each bad pixel carved out of the windows instead:
 the pipeline (and its LSF, built from the uncarved windows) is shared, so the two

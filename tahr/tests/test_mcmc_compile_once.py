@@ -1,10 +1,10 @@
 """The controller's chain conversions compile ONCE per run, not once per window.
 
-Regression for the 2026-10-24 J2339 DLA abort (exit 134 after 78 windows,
+Regression for an abort on a large chain (exit 134 after 78 windows,
 ``LLVM ERROR: Unable to allocate section memory``): every window converted the
 growing post-burn chain with a fresh ``jax.vmap`` / ``jax.jit``, so each window
 compiled ~27 new XLA executables (2-absorber test problem). Their LLVM code mappings piled
-up until ``vm.max_map_count`` ran out. See [private notes]
+up until ``vm.max_map_count`` ran out.
 """
 
 from __future__ import annotations
@@ -132,7 +132,7 @@ def test_rowmap_compiles_once_for_any_number_of_rows(problem):
 def _controller_case(name, fitted):
     """(pipeline, spectrum, windows, mcmc_fit kwargs) for one controller configuration."""
     if name == "pool_marginal_continuum":
-        # the production shape (J2339): fork pool, continuum coefficients marginalized,
+        # the shape of a large real run: fork pool, continuum coefficients marginalized,
         # knot POSITIONS sampled, an LSF with chunks, a velocity-ordered pair
         from tahr import ContinuumPrior
         from tahr.mcmc.ordering import VelocityOrder

@@ -1,4 +1,4 @@
-"""End-to-end integration test (spec §10).
+"""End-to-end integration test.
 
 Synthetic two-absorber HI fit at z=0.5 with a mild continuum slope and a COS LP4
 LSF. The test is the green-light gate for the substrate: if it passes, the

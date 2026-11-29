@@ -68,8 +68,8 @@ def test_chain_profile_is_calibrated_at_low_D_and_REFUSES_at_high_D():
 
     Truth for l = -|theta|^2/2 is 68% = [-1, 1] exactly, at any D. Measured: width/truth is
     0.99 at D=4, 0.49 at D=16, and the interval COLLAPSES TO A SINGLE BIN at D>=25 -- with a
-    perfect 400k-draw chain. Production fits carry 24-85 sampled parameters, so the high-D
-    branch is the normal case and `reliable()` must say so.
+    perfect 400k-draw chain. Real multi-component fits carry 24-85 sampled parameters, so
+    the high-D branch is the normal case and `reliable()` must say so.
     """
     rng = np.random.default_rng(8)
 
@@ -137,7 +137,7 @@ def test_profile_all_maps_names():
 
 
 def test_profile_beats_the_marginal_on_a_volume_suppressed_parameter():
-    """The situation the module exists for: the J0154 hidden-component geometry.
+    """The situation the module exists for: a hidden-component geometry.
 
     The likelihood is flat in x up to xmax, but large x is reachable only for small b, and b
     has a wide uniform prior. The MARGINAL on x is then suppressed at large x purely by
@@ -366,7 +366,7 @@ def test_support_indicator_is_an_indicator_not_a_density():
 
 
 def _illcond_problem(D=58, cond=1.3e5, seed=0):
-    """Gaussian whose covariance has J0154's measured conditioning.
+    """Gaussian whose covariance has the conditioning measured on a real multi-component fit.
 
     The real posterior spans parameter sd 4.4e-2 .. 9.5 (ratio 210) because b is in km/s
     while log N is in dex, giving cond(cov) = 1.3e5 -- of which only ~232 survives
@@ -397,11 +397,11 @@ def _illcond_problem(D=58, cond=1.3e5, seed=0):
 
 
 def test_illconditioning_alone_does_NOT_break_the_optimizer():
-    """Rules OUT the scaling hypothesis -- recorded because it was my first diagnosis.
+    """Rules OUT the scaling hypothesis -- kept because scaling is the natural first suspect.
 
-    J0154's posterior covariance has cond = 1.3e5, driven almost entirely by unit mismatch
-    (parameter sd spans 4.4e-2 to 9.5 because b is km/s and log N is dex); per-parameter
-    scaling reduces it to 232. That looked like the reason `profile_exact` stalled on the
+    A real multi-component posterior covariance had cond = 1.3e5, driven almost entirely by
+    unit mismatch (parameter sd spans 4.4e-2 to 9.5 because b is km/s and log N is dex);
+    per-parameter scaling reduces it to 232. That looked like the reason `profile_exact` stalled on the
     real problem, so this testbed was built to reproduce the failure before fixing it.
 
     It does not reproduce it. Unpreconditioned L-BFGS-B recovers the analytic parabola to

@@ -219,9 +219,9 @@ def _parity_case(name):
         spec = _spectrum_for(pipe, wave, 4)
         prob = build_problem(pipe, spec, windows)          # marginalize=False
     elif name == "chunked_linear_N":
-        # a non-detection sampled UNIFORM IN LINEAR N (in-fit upper limits, 2026-11-07) next to
-        # a log-uniform detection, with a marginalized continuum whose knot locations are sampled
-        # (the cfk error model): the twin must add the same +ln10*x term as the jax side.
+        # a non-detection sampled UNIFORM IN LINEAR N (an in-fit upper limit) next to a
+        # log-uniform detection, with a marginalized continuum whose knot locations are
+        # sampled: the twin must add the same +ln10*x term as the jax side.
         from tahr.mcmc.priors import ParamPrior, PriorSpec
         lsf = build_gaussian_lsf(wave, windows, fwhm_kms=12.0, pad_mode="constant")
         a0, a1 = _abs("turb_frac", v=-30.0), _abs("turb_frac", v=60.0, logN=12.6)
@@ -435,11 +435,11 @@ def test_cross_backend_posterior_agreement():
 # convolved only within the kernel's reach (_build_column_plan), instead of the
 # whole max_chunk_len slice of every chunk the piece touches on two full-grid
 # temporaries (_marginal_columns_full, the original code, kept as the reference).
-# The geometry below is the one that made the reference path slow on the DLA fits,
-# shrunk: ONE wide chunk sets the global max_chunk_len, so every narrow metal chunk's
-# slice runs far past its own end (over other chunks), and the reddest one overruns
-# the grid. Two kernel widths, per-window pieces, no piece on Ly-alpha. The CGM case
-# is the other family we fit: a COS metal-line system (two components + a foreground
+# The geometry below is the one that makes the reference path slow on damped Ly-alpha
+# (DLA) fits, shrunk: ONE wide chunk sets the global max_chunk_len, so every narrow metal
+# chunk's slice runs far past its own end (over other chunks), and the reddest one overruns
+# the grid. Two kernel widths, per-window pieces, no piece on Ly-alpha. The CGM case is
+# the other common family: a COS metal-line system (two components + a foreground
 # interloper, G130M/G160M kernels, many short windows grouped into several chunks).
 # ---------------------------------------------------------------------------
 _DLA_WAVE = np.linspace(1185.0, 1265.0, 3201)
@@ -452,7 +452,7 @@ _DLA_BOUNDS = {**_BOUNDS, "N_SiII": (1e11, 1e16), "N_SiIII": (1e11, 1e15),
 def _dla_like_case(n_knots, pad, edge_piece=False):
     """(problem, pipeline, spectrum, windows) for the DLA-like chunk geometry.
 
-    ``n_knots`` interior knots per piece (0 = level + tilt, the DLA fits' setting;
+    ``n_knots`` interior knots per piece (0 = level + tilt, the usual DLA setting;
     >0 = sampled knot LOCATIONS). ``edge_piece`` widens the Si II 1260 piece past its
     chunk's last pixel, so the "edge" pad fill reads a piece row (the fill term)."""
     wave = _DLA_WAVE

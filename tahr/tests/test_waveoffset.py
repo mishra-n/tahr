@@ -146,7 +146,7 @@ def test_offset_over_a_subset_of_lines_is_identified():
 def test_offsets_are_live_under_varpro_marginalization():
     """The marginalized/VarPro path is a SEPARATE forward model (model_affine_parts).
 
-    If it ignores wave_offsets the production LM silently fits an inert parameter,
+    If it ignores wave_offsets the VarPro LM silently fits an inert parameter,
     so assert the marginal model actually responds to dv.
     """
     from tahr import ContinuumPrior, mosaic_from_windows

@@ -501,10 +501,9 @@ def test_chunk_at_end_of_grid_is_convolved():
     ``lax.dynamic_slice`` CLAMPS an out-of-range start index and
     ``lax.dynamic_update_slice`` clamps it identically, so before the padding fix such a
     chunk read, convolved and wrote back a DIFFERENT pixel range and its own window came
-    out at infinite resolution. Found on [private notes][system].py, whose
-    Ly-alpha chunk starts 2037 px from the end of a 65626-px grid against
-    max_chunk_len = 6614: a delta at 1792.268 A came back completely unbroadened while
-    1697-1721 A was convolved instead.
+    out at infinite resolution. Example: a Ly-alpha chunk starting 2037 px from the end
+    of a 65626-px grid against max_chunk_len = 6614 left a delta at 1792.268 A completely
+    unbroadened while 1697-1721 A was convolved instead.
     """
     wave = np.arange(1200.0, 1320.0, 0.01)
     z_wide = 1250.0 / 1215.6701 - 1.0     # a wide chunk, which sets max_chunk_len
@@ -527,8 +526,9 @@ def test_stis_grating_override_selects_e230m():
     """``stis_grating`` must override the legacy '< 2800 A -> G230M' rule.
 
     That rule can never select E230M below 2800 A, yet tahr's own pixel-scale reference
-    (data/lsf/stis/of8g59020_x1d.fits) IS an E230M x1d spanning 1984.8-2820.3 A, and every
-    CUBS STIS coadd is E230M. ``None`` must still reproduce the legacy rule bit-for-bit so
+    (data/lsf/stis/of8g59020_x1d.fits) IS an E230M x1d spanning 1984.8-2820.3 A, and
+    E230M is common for near-UV STIS coadds. ``None`` must still reproduce the legacy rule
+    bit-for-bit so
     configs written before this keyword stay on their validated path.
     """
     wave = np.arange(2000.0, 2300.0, 0.0326364)
