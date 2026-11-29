@@ -5,7 +5,6 @@ import pytest
 from astropy import units as u
 from astropy.io import fits
 from astropy.nddata import StdDevUncertainty
-from specutils import Spectrum1D
 
 from tahr._constants import C_KMS
 from tahr.atomic import CATALOG
@@ -60,6 +59,7 @@ def test_rejects_non_monotonic_wavelengths():
 
 
 def test_from_specutils_converts_nm_to_aa():
+    Spectrum1D = pytest.importorskip("specutils").Spectrum1D
     wave_nm = np.linspace(110.0, 120.0, 20)
     flux = np.ones(20)
     sigma = np.ones(20) * 0.02
@@ -74,6 +74,7 @@ def test_from_specutils_converts_nm_to_aa():
 
 
 def test_from_specutils_strips_astropy():
+    Spectrum1D = pytest.importorskip("specutils").Spectrum1D
     wave_aa = np.linspace(1100.0, 1200.0, 20)
     flux = np.ones(20)
     sigma = np.ones(20) * 0.02
@@ -89,6 +90,7 @@ def test_from_specutils_strips_astropy():
 
 
 def test_from_specutils_no_uncertainty_emits_warning_and_nan():
+    Spectrum1D = pytest.importorskip("specutils").Spectrum1D
     wave_aa = np.linspace(1100.0, 1200.0, 20)
     flux = np.ones(20)
     s1d = Spectrum1D(

@@ -73,6 +73,7 @@ dev = [
     "tahr[all,notebooks]",
     "pytest>=7",
     "pytest-cov",
+    "specutils",
     "ruff",
     "black",
     "isort",
