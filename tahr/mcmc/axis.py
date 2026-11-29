@@ -68,10 +68,12 @@ def raw_to_axis(raw, lo_phys, hi_phys, uses_log):
 # --- y (unconstrained) <-> x (axis) sigmoid box ---------------------------------
 
 def y_to_x(y, lo_axis, hi_axis):
+    """Unconstrained ``y`` -> axis value in ``(lo_axis, hi_axis)`` via a sigmoid."""
     return lo_axis + (hi_axis - lo_axis) * jax.scipy.special.expit(y)
 
 
 def x_to_y(x, lo_axis, hi_axis):
+    """Inverse of :func:`y_to_x` (the box fraction is clipped to ``[1e-12, 1 - 1e-12]``)."""
     u = jnp.clip((x - lo_axis) / (hi_axis - lo_axis), 1e-12, 1 - 1e-12)
     return jnp.log(u / (1 - u))
 

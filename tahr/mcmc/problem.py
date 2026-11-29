@@ -1,9 +1,9 @@
-"""Build a `SamplingProblem` (log-posterior + transforms) from a real pipeline.
+"""Build a `SamplingProblem` (log-posterior + transforms) from a pipeline.
 
-This is the validated prototype `build_problem` with the synthetic-data/caching
-stripped out: it takes a real `Spectrum` + `LineWindowSet`, inherits hard bounds
-from the pipeline, applies per-parameter priors and ordering constraints, and
-exposes the JAX log-posterior the sampler walks.
+`build_problem` takes a pipeline, a `Spectrum` and a `LineWindowSet` (or one of each
+per dataset for a `JointPipeline`), inherits hard bounds from the pipeline, applies
+per-parameter priors and ordering constraints, and exposes the JAX log-posterior the
+sampler walks together with the maps between its coordinate systems.
 """
 
 from __future__ import annotations
@@ -38,6 +38,77 @@ _LN10 = float(np.log(10.0))
 
 @dataclass(frozen=True)
 class SamplingProblem:
+    """Everything a sampler needs: the target density and its coordinate maps.
+
+    Three coordinate systems appear. *raw* is the pipeline's own unconstrained
+    parameter space (what :func:`tahr.least_squares_fit` moves). *x* is the
+    sampling axis: log10 of the physical value where ``axis_log`` is True (column
+    densities, temperatures), the physical value otherwise. *y* is unbounded: a
+    sigmoid per parameter maps it onto ``(lo_axis, hi_axis)``, and each ordered
+    group uses an ordered (stick-breaking) transform instead. Samplers walk y.
+
+    Attributes
+    ----------
+    registry : ParamRegistry
+        Every pipeline parameter in flat order, and which of them are sampled.
+    n_params : int
+        Number of sampled parameters.
+    param_names : tuple of str
+        Sampled parameter names, in sampling order (e.g. ``"absorber_0_N_HI"``).
+    lo_axis, hi_axis : ndarray, shape ``(n_params,)``
+        The sampling box on the x axis (prior bounds; within the pipeline's hard
+        bounds).
+    axis_log : ndarray of bool, shape ``(n_params,)``
+        True where x is log10 of the physical value. Fixed by the pipeline.
+    prior_log : ndarray of bool, shape ``(n_params,)``
+        True where the prior is flat in log (Jeffreys), False where flat in the
+        physical value. Where it differs from ``axis_log`` an analytic correction
+        is added to the log-posterior.
+    ordered_groups : tuple of OrderedGroup
+        Ordering constraints, including one automatic group per continuum piece
+        whose knot locations are sampled.
+    ordering_notes : tuple of str
+        Human-readable notes on how the ordering was resolved.
+    prior_spec : dict of str -> str
+        Human-readable prior per parameter (e.g. ``"Uniform(-50, 50)"``), plus
+        entries for derived ``(T, b_NT)`` priors.
+    x_init, y_init : ndarray, shape ``(n_params,)``
+        Starting point taken from the pipeline, strictly inside the box (by 0.1%
+        of its width), ordered within each group and inside any derived-broadening
+        support; in x and y coordinates.
+    forward_from_x : callable
+        ``x -> model flux`` on the full spectrum grid (a list, one per dataset,
+        for a joint pipeline). With a marginalized continuum the conditional-mean
+        continuum is used.
+    log_likelihood_from_x : callable
+        Jitted ``x -> log L`` (Gaussian; exact marginal likelihood when the
+        continuum is marginalized).
+    log_posterior_from_y : callable
+        Jitted ``y -> log posterior`` up to a constant: log-likelihood + log
+        Jacobian of y -> x + prior terms. ``-inf`` outside a derived-broadening
+        support, finite everywhere else.
+    y_to_x_full : callable
+        ``y -> x`` for all sampled parameters, ordered groups included.
+    init_pipeline : AbsorptionPipeline or JointPipeline
+        The pipeline the problem was built from.
+    extras : dict
+        ``"pipe_lo"`` / ``"pipe_hi"`` (pipeline hard bounds of the sampled
+        parameters, physical units; they define the x -> raw map),
+        ``"sampled_idx"`` (positions of the sampled parameters in the full flat
+        vector) and ``"marginal"`` (None, or the marginalized-continuum helpers:
+        coefficient names, prior mean and sigma, and conditional-draw functions).
+    derived_broadening : tuple
+        Derived ``(T, b_NT)`` prior terms from ``PriorSpec.broadening``; empty if
+        none.
+    log_jacobian_from_y : callable or None
+        ``y -> log|dx/dy|``. Exposed so the prior can be sampled without the
+        likelihood (to validate the change of variables) and so the nested
+        sampler can refuse what it cannot represent.
+    log_prior_from_x : callable or None
+        ``x -> log prior`` relative to a prior flat on the x axis (shape
+        corrections plus derived-broadening terms).
+    """
+
     registry: ParamRegistry
     n_params: int
     param_names: tuple[str, ...]
@@ -56,8 +127,8 @@ class SamplingProblem:
     y_to_x_full: Callable
     init_pipeline: AbsorptionPipeline
     extras: dict[str, Any]
-    # DerivedBroadeningPrior terms, if PriorSpec.broadening was given. Empty for
-    # every pre-existing configuration.
+    # DerivedBroadeningPrior terms, if PriorSpec.broadening was given; empty
+    # otherwise.
     derived_broadening: tuple = ()
     # Exposed so the prior can be sampled WITHOUT the likelihood (the test that
     # actually validates the change-of-variables Jacobian) and so nested.py can
@@ -397,9 +468,9 @@ def likelihood_pixel_mask(spectrum, windows) -> np.ndarray:
     sigma > 0.
 
     A pixel with a non-finite or non-positive sigma is excluded outright, exactly as
-    :func:`tahr.least_squares_fit` gives it weight 0. (Until 2026-10-09 such pixels
-    stayed in the likelihood with sigma = 1.0, which pulled the model toward whatever
-    flux the loader left there.) Shared by the JAX likelihood and the fastlike twin
+    :func:`tahr.least_squares_fit` gives it weight 0. (Keeping such pixels with a
+    placeholder sigma would pull the model toward whatever flux the loader left
+    there.) Shared by the JAX likelihood and the fastlike twin
     (:func:`tahr.mcmc.backends.freeze_model_spec`) so the two cannot drift apart."""
     sigma = np.asarray(spectrum.sigma, np.float64)
     good = np.isfinite(sigma) & (sigma > 0)

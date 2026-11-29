@@ -3,10 +3,12 @@
 Backends implement ``__call__((B, n)) -> (B,)`` and ``close()``:
 
 - :class:`JitVmapBackend` — the classic single-process ``jit(vmap(...))``
-  (walkers effectively serialized on CPU; ~90-100 evals/s on the GTO problem).
+  (walkers effectively serialized on CPU; of order 100 evals/s on a
+  22-parameter multi-ion problem).
 - :class:`tahr.fastlike.NumpyPoolBackend` — a fork pool of single-threaded
   NumPy workers built from :func:`freeze_model_spec` (the measured route to
-  using all cores; see [private notes]).
+  using all cores: JAX worker processes each keep their own XLA thread pools
+  and scaled worse than a single process).
 
 ``freeze_model_spec`` walks the pipeline in the canonical flat order, resolves
 every sampled parameter by registry NAME (frozen ones become physical
@@ -34,7 +36,7 @@ __all__ = ["JitVmapBackend", "freeze_model_spec", "freeze_joint_model_spec",
            "make_pool_backend"]
 
 # wofz-vs-rewofz tolerance for the build-time parity check (measured ~0.1-0.2
-# on the 22-param GTO log-posterior; generous margin, still far below any
+# on a 22-parameter multi-ion log-posterior; generous margin, still far below any
 # posterior width)
 _VERIFY_ATOL = 2.0
 # The twin's restricted marginal-column plan vs its full-grid chunked LSF (random O(1)
@@ -74,6 +76,7 @@ class JitVmapBackend:
         return self._fn(y_batch)
 
     def close(self):
+        """No resources to release (present for the backend interface)."""
         pass
 
 
@@ -109,8 +112,8 @@ def _eval_pixels(sel, kernels, chunk_starts, chunk_stops, n_wave, max_chunk_len,
     nothing. Likelihood pixels in no chunk are pass-through and stay at the 1.0
     scatter default, as on the JAX side (``AbsorptionPipeline._call_chunked``).
 
-    ``rule="hull"``: the rule before 2026-10-23, kept for the bit-identity tests and
-    before/after benchmarks -- one ``[min(sel) - k2, max(sel) + k2]`` hull per chunk
+    ``rule="hull"``: the earlier, more conservative rule, kept for the bit-identity
+    tests and before/after benchmarks -- one ``[min(sel) - k2, max(sel) + k2]`` hull per chunk
     across every masked gap, and the whole ``max_chunk_len`` window of a chunk whose
     slice overruns the grid (a rule from when the LSF clamped; it now pads). Also the
     fallback for a chunk layout that is not sorted and disjoint."""
@@ -139,8 +142,9 @@ def _eval_pixels(sel, kernels, chunk_starts, chunk_stops, n_wave, max_chunk_len,
         for c in range(chunk_starts.shape[0]):
             start, stop = int(chunk_starts[c]), int(chunk_stops[c])
             if start < 0 or start + max_chunk_len > n_wave:
-                # this chunk's fixed-size slice used to clamp (window shifts): keep
-                # its whole window rather than reasoning about the shift
+                # this chunk's fixed-size slice overruns the grid (the hull rule
+                # dates from a clamping LSF): keep its whole window rather than
+                # reasoning about the shift
                 sc = min(max(start, 0), n_wave - max_chunk_len)
                 keep.append(np.arange(sc, sc + max_chunk_len, dtype=np.int64))
                 continue
@@ -180,7 +184,7 @@ def freeze_model_spec(problem, pipeline, spectrum, windows, *, verify=True,
     so they cost the twin nothing per step.
 
     ``eval_set`` picks the chunked-LSF evaluation pixels (:func:`_eval_pixels`):
-    "reach" (default) or the pre-2026-10-23 "hull" rule (tests / benchmarks only).
+    "reach" (default) or the earlier "hull" rule (tests / benchmarks only).
     """
     from ..fastlike.spec import (AbsorberSpec, FrozenModelSpec,
                                  MarginalContinuumSpec, WaveOffsetSpec)

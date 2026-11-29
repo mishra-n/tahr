@@ -1,13 +1,13 @@
 """Evidence mode: nested sampling for model selection (component counts).
 
-Validity domain — MEASURED on the fixed geometry (2026-08 retest,
-``[private notes]``), not inherited from May:
+Validity domain, measured on synthetic multi-component problems in the current
+sampling geometry:
 
 - Nested samplers are the LOW-DIMENSION winners (12 sampled params: dynesty
   ~30 min-ESS/s with logZ, nautilus ~8) and give the evidence "for free".
-- They COLLAPSE by ~20 sampled params (both eliminated at 48 with failed truth
-  recovery), hence the hard warning below at ``n_sampled >= 20``. Use
-  marginalized continua and per-region subproblems to stay under it.
+- They COLLAPSE by ~20 sampled params (at 48 both failed to recover the truth),
+  hence the loud warning below at ``n_sampled >= 20``. Use marginalized
+  continua and per-region subproblems to stay under it.
 - Cross-implementation logZ agreement (dynesty vs nautilus, both encoding
   ordering by order statistics): **0.98 nats** — the default cross-check
   tolerance is 1.0 nat. Comparing models with DIFFERENT ordered-group sizes
@@ -34,12 +34,41 @@ from .problem import build_problem
 
 __all__ = ["nested_fit", "NestedResult", "COLLAPSE_WARN_DIM", "LOGZ_XCHECK_TOL"]
 
-COLLAPSE_WARN_DIM = 20      # measured elimination threshold (scale48, 2026-08)
+COLLAPSE_WARN_DIM = 20      # dimension where recovery was measured to collapse
 LOGZ_XCHECK_TOL = 1.0       # nats; measured dynesty-vs-nautilus spread 0.98
 
 
 @dataclass(frozen=True)
 class NestedResult:
+    """Evidence and posterior samples from :func:`nested_fit`.
+
+    Attributes
+    ----------
+    logz : float
+        Natural-log evidence from nautilus (the primary sampler).
+    logz_crosscheck : float or None
+        Natural-log evidence from dynesty on the same problem; None when
+        ``cross_check=False``.
+    logz_ordering_correction : float
+        ``sum_g log(k_g!)`` over the ordered groups (sizes ``k_g``), in nats.
+        Subtract it from ``logz`` before comparing models whose ordered groups
+        differ in size; it cancels between models with the same structure.
+    samples_x : dict of str -> ndarray
+        Up to 4000 equal-weight posterior samples per parameter, resampled from
+        nautilus's weighted points, on the sampling axis (log10 for N and T).
+    n_eval : int
+        Likelihood evaluations, both samplers combined.
+    n_sampled : int
+        Number of sampled parameters.
+    sampler : str
+        ``"nautilus(+dynesty)"`` or ``"nautilus"``.
+    wall_s : float
+        Wall-clock time of the sampling, in seconds.
+    notes : tuple of str
+        Ordering notes and any warnings raised (dimension, cross-check
+        disagreement, ordering correction).
+    """
+
     logz: float
     logz_crosscheck: float | None
     logz_ordering_correction: float     # subtract for cross-structure comparisons
@@ -81,15 +110,54 @@ def nested_fit(pipeline, spectrum, windows, *, priors=None, ordering="auto",
                cross_check=True, seed=0, dlogz=0.5) -> NestedResult:
     """Nested-sampling evidence for a pipeline (nautilus primary, dynesty check).
 
-    Same model/prior geometry as :func:`tahr.mcmc_fit` (marginalized continuum
-    recommended — it is what keeps component-count comparisons low-dimensional).
-    Raises no error above :data:`COLLAPSE_WARN_DIM` sampled parameters, but
-    warns loudly: the 2026-08 matrix measured recovery collapse there, so treat
-    such logZ values as unreliable.
+    Same model and prior geometry as :func:`tahr.mcmc_fit`: a uniform box on each
+    parameter's sampling axis (log-uniform in N and T, uniform otherwise) with
+    ordering imposed by sorting within each group.
 
-    ``maxcall`` caps likelihood evaluations for BOTH the primary (nautilus) and
-    cross-check (dynesty) samplers. Above the collapse dimension a nested run
-    can otherwise fail to terminate at all, so keep it finite.
+    Parameters
+    ----------
+    pipeline, spectrum, windows
+        As for :func:`tahr.mcmc_fit` (sequences of spectra and window sets for a
+        :class:`tahr.JointPipeline`).
+    priors : PriorSpec, optional
+        Bounds only. A ``scale`` that differs from the parameter's axis, or a
+        ``broadening`` prior, cannot be expressed by the nested prior transform
+        and raises ``NotImplementedError`` instead of silently sampling a
+        different prior.
+    ordering : "auto", None, or sequence of ordering specs, default "auto"
+        As for :func:`tahr.mcmc_fit`.
+    sample_continuum_loc : bool, default True
+        Sample free continuum knot locations.
+    marginalize_continuum : bool or None, default None
+        None marginalizes the continuum coefficients whenever the pipeline has a
+        continuum. Recommended: it is what keeps component-count comparisons
+        low-dimensional.
+    continuum_prior : ContinuumPrior, optional
+        Gaussian prior on marginalized coefficients; default ``ContinuumPrior()``.
+    nlive : int, default 400
+        Live points, for both samplers.
+    maxcall : int, default 2_000_000
+        Cap on likelihood evaluations for EACH sampler. Above the collapse
+        dimension a nested run can otherwise fail to terminate, so keep it
+        finite.
+    cross_check : bool, default True
+        Also run dynesty and warn if the two evidences differ by more than
+        :data:`LOGZ_XCHECK_TOL` nats.
+    seed : int, default 0
+        Seeds nautilus and the equal-weight resampling; dynesty uses ``seed + 1``.
+    dlogz : float, default 0.5
+        dynesty's stopping tolerance on the remaining evidence (nautilus uses its
+        own default criterion).
+
+    Returns
+    -------
+    NestedResult
+
+    Notes
+    -----
+    No error is raised at or above :data:`COLLAPSE_WARN_DIM` sampled parameters,
+    but a warning is issued (and recorded in ``notes``): recovery was measured to
+    collapse there, so treat such evidences as unreliable.
     """
     from .api import _auto_velocity_ordering
 

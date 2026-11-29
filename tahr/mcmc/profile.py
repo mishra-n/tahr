@@ -6,8 +6,8 @@ parameters, and the **volume** of nuisance space compatible with each value. Whe
 is only reachable in a thin sliver of the nuisance space, the marginal is suppressed there by
 geometry alone and reads as a constraint the data never imposed.
 
-Measured example that motivated this module ([system]): a hidden H I component's
-marginal 68% upper limit was log N = 14.5, while the likelihood was flat out to 17.7. High
+A measured example of the effect: a hidden H I component in a real multi-component fit had
+a marginal 68% upper limit of log N = 14.5, while the likelihood was flat out to 17.7. High
 column required b < ~20 km/s, which occupies ~3% of a uniform b prior on (2, 100), so the
 marginal was down-weighted ~0.75 dex by volume. Seeded least-squares fits confirmed the
 direction was flat (chi2 spanned 0.52 over 3430 pixels across columns 13.2-14.5).
@@ -327,16 +327,22 @@ class ExactProfileResult:
     status: tuple
 
     def bounds(self, level: str = "68") -> tuple[float, float]:
+        """Outermost grid values whose profile is within ``DELTA_LNL[level]`` of the
+        maximum; ``-inf`` / ``inf`` where that reaches the end of the grid (unbounded
+        there as far as the grid shows), NaN with fewer than 3 finite points."""
         ok = np.isfinite(self.loglik)
         if ok.sum() < 3:
             return float("nan"), float("nan")
         return _bounds(self.grid[ok], self.loglik[ok], DELTA_LNL[level])
 
     def multistart_ok(self, level: str = "68", tol: float = 0.5) -> bool:
+        """True if, at every grid point, the starts agree to within ``tol`` nats (best
+        minus worst). ``level`` is not used."""
         sp = self.start_spread[np.isfinite(self.start_spread)]
         return bool(sp.size and np.nanmax(sp) <= tol)
 
     def n_failed(self) -> int:
+        """Grid points whose status is neither ``"ok"`` nor ``"infeasible"``."""
         return int(sum(1 for st in self.status if st not in ("ok", "infeasible")))
 
 
@@ -543,20 +549,26 @@ class SumProfileResult:
     status: tuple
 
     def bounds(self, level: str = "68"):
+        """Interval in the summed log10 column; same rule as
+        :meth:`ExactProfileResult.bounds`."""
         ok = np.isfinite(self.loglik)
         if ok.sum() < 3:
             return float("nan"), float("nan")
         return _bounds(self.grid[ok], self.loglik[ok], DELTA_LNL[level])
 
     def constraint_error(self) -> float:
+        """Largest ``|t_achieved - grid|`` (dex) over grid points with a result: how
+        well the optimizer held the sum at its fixed value."""
         ok = np.isfinite(self.t_achieved)
         return float(np.max(np.abs(self.t_achieved[ok] - self.grid[ok]))) if ok.any() else np.nan
 
     def multistart_ok(self, tol: float = 0.5) -> bool:
+        """True if, at every grid point, the starts agree to within ``tol`` nats."""
         sp = self.start_spread[np.isfinite(self.start_spread)]
         return bool(sp.size and np.nanmax(sp) <= tol)
 
     def n_failed(self) -> int:
+        """Grid points whose status is neither ``"ok"`` nor ``"infeasible"``."""
         return int(sum(1 for s in self.status if s not in ("ok", "infeasible")))
 
 

@@ -5,8 +5,8 @@ Why this exists
 ``tahr``'s default batched log-prob is ``jax.jit(jax.vmap(log_posterior))`` on a
 single host CPU device. XLA evaluates that batch with its own intra-op thread
 pool, which (for this Voigt workload) does **not** spread one ensemble step
-across many cores well — a 64-core box mostly sits idle while one emcee step
-runs, and stacking ``TAHR_CPU_DEVICES`` + ``pmap`` only buys a modest factor.
+across many cores well — a many-core machine mostly sits idle while one emcee
+step runs, and stacking ``TAHR_CPU_DEVICES`` + ``pmap`` only buys a modest factor.
 
 This module is an *alternative* data-parallel backend: a ``multiprocessing``
 process pool where each worker owns its own single-threaded JAX, rebuilds the
@@ -20,25 +20,29 @@ Design constraints (deliberate)
   a live runtime with its threadpools/file descriptors into the child and
   deadlocks or silently misbehaves. We use a ``spawn`` context and import JAX
   *inside* the worker, after pinning threads.
-* **CPU affinity pinning.** XLA 0.10's CPU backend spawns ~64 Eigen/TFRT threads
-  regardless of ``OMP_NUM_THREADS`` or ``--xla_cpu_multi_thread_eigen=false``.
-  Env-var pinning is therefore insufficient. Instead we use ``psutil`` (or the
-  ``sched_setaffinity`` syscall) in the worker initializer to restrict each
-  worker process to exactly one physical core, *after* XLA has launched its
-  threads. All those threads end up queued on that one core, so N workers drive
-  N cores. A ``multiprocessing.Queue`` pre-filled with CPU indices lets each
-  worker pop a unique index without a shared counter.
+* **CPU affinity pinning.** XLA 0.10's CPU backend spawns one Eigen/TFRT thread
+  per logical CPU regardless of ``OMP_NUM_THREADS`` or
+  ``--xla_cpu_multi_thread_eigen=false``. Env-var pinning is therefore
+  insufficient. Instead we use ``psutil`` (or the ``sched_setaffinity`` syscall)
+  in the worker initializer to restrict each worker process to exactly one core
+  *before* JAX is imported; threads inherit their creator's affinity, so all of
+  XLA's threads end up on that one core and N workers drive N cores. A
+  ``multiprocessing.Queue`` pre-filled with CPU indices lets each worker pop a
+  unique index without a shared counter.
 * **Picklable payload only.** Jitted closures and ``SamplingProblem`` are not
   picklable across spawn, so we ship the *inputs* to ``build_problem``
   (pipeline, spectrum, windows, priors, ordering, flags) — all equinox/dataclass
   /ndarray objects — and each worker calls ``build_problem`` once itself.
-* **Shared compilation cache.** ``jax_compilation_cache_dir`` points every worker
-  at one on-disk cache so the (identical) ``log_posterior`` is compiled once and
-  reused by the other workers, instead of each paying full XLA compile time.
+* **No persistent compilation cache.** Each worker compiles ``log_posterior``
+  itself. A shared on-disk cache can hold executables built for different CPU
+  features than a worker sees, which triggers XLA "machine type doesn't match"
+  (possible SIGILL) warnings and recompile churn.
 
-The backend is **default-off**: ``mcmc_fit(..., n_processes=None)`` keeps the
-original single-device path byte-for-byte. ``n_processes=k`` (k>1) routes the
-batch through a pool of ``k`` workers.
+The backend is **default-off** and only used on the JAX backend (``backend="jax"``,
+or ``"auto"`` when it falls back to JAX):
+``mcmc_fit(..., n_processes=None)`` keeps the single-process path byte-for-byte;
+``n_processes=k`` (k>1) routes the batch through a pool of ``k`` workers. The
+NumPy fork pool (``backend="pool"``) scales better and is preferred.
 """
 
 from __future__ import annotations
@@ -62,7 +66,7 @@ def _set_cpu_affinity(cpu_id: int | None) -> None:
     XLA 0.10 ignores ``OMP_NUM_THREADS`` / ``--xla_cpu_multi_thread_eigen=false``
     at the thread-count level — it still launches its own TFRT/Eigen pool sized to
     the host's logical CPU count. Setting process-level CPU affinity is the only
-    reliable way to prevent N workers from each grabbing all 64 cores. All of the
+    reliable way to prevent N workers from each grabbing every core. All of the
     worker's threads land on that one core; the OS schedules them there, giving the
     worker exactly one core's worth of CPU.
     """
@@ -103,8 +107,8 @@ def _worker_init(build_inputs, cpu_queue) -> None:
     """Pool initializer: set env hints, import JAX, pin CPU affinity, build problem.
 
     ``cpu_queue`` is a ``multiprocessing.Queue`` pre-filled with unique CPU indices
-    (0, 1, 2, …). Each worker pops one index. Affinity is set *after* JAX imports
-    (so XLA can start its threads normally) to lock all those threads to one core.
+    (0, 1, 2, …). Each worker pops one index. Affinity is set *before* JAX is
+    imported, so every thread XLA creates inherits it and stays on that one core.
     """
     _setup_env_hints()
 
@@ -113,8 +117,8 @@ def _worker_init(build_inputs, cpu_queue) -> None:
     # sized to the host CPU count. New threads inherit the *creating* thread's CPU
     # affinity, so we must restrict this process to one core BEFORE jax is imported;
     # then every XLA thread lands on that single core. (Pinning *after* import — the
-    # original bug — leaves the already-spawned pool unpinned → N workers each grab
-    # all 64 cores → catastrophic oversubscription, load ~600 on this box.)
+    # mistake to avoid — leaves the already-spawned pool unpinned → N workers each
+    # grab every core → catastrophic oversubscription, a load of ~10x the core count.)
     cpu_id = None
     try:
         cpu_id = cpu_queue.get_nowait()
@@ -205,6 +209,7 @@ class PoolBatchedLogProb:
         return np.concatenate([np.asarray(r) for r in results], axis=0)
 
     def close(self) -> None:
+        """Shut the worker pool down (idempotent)."""
         if self._pool is not None:
             self._pool.close()
             self._pool.join()

@@ -30,6 +30,57 @@ __all__ = ["ConvergenceConfig", "judge_merged", "run_windowed"]
 
 @dataclass(frozen=True)
 class ConvergenceConfig:
+    """Stopping rule and memory policy for ``mcmc_fit(..., n_steps="auto")``.
+
+    After every window the controller estimates the autocorrelation time τ (in
+    stored steps), discards ``min(ceil(2·τ), 0.9·stored)`` stored steps as burn-in
+    (``burn_frac_floor·stored`` while τ is not yet estimable) and computes split-R̂
+    and bulk ESS on the rest. It stops as converged once at least ``min_windows``
+    windows have run and all three criteria hold; otherwise it stops at
+    ``max_steps`` or ``max_wall_s`` with ``converged=False``.
+
+    Parameters
+    ----------
+    window : int, default 500
+        True sampler steps per window (rounded to a whole number of stored steps
+        after thinning).
+    rhat_target : float, default 1.01
+        Converged requires max split-R̂ ≤ this, over ``rhat_params`` if given,
+        else over every sampled parameter.
+    ess_target : float, default 400.0
+        Converged requires the minimum bulk ESS over ALL parameters ≥ this.
+    tau_factor : float, default 50.0
+        Converged requires the stored chain to be longer than ``tau_factor·max τ``
+        (both in stored steps). Walkers of one ensemble are correlated, so R̂ alone
+        under-detects non-convergence; this guards against that.
+    max_steps : int, default 50000
+        Budget in true sampler steps (burn-in included).
+    max_wall_s : float or None, default None
+        Wall-clock budget in seconds. The run stops cleanly at the end of the
+        window that crosses it and returns its chain, so an unattended run is not
+        lost to an external timeout.
+    rhat_params : tuple of str or None, default None
+        Names of the parameters the R̂ criterion applies to (None: all). The R̂ of
+        the excluded parameters is still computed and reported. Use it when the
+        data leave a genuine degeneracy, e.g. the column density–Doppler parameter
+        trade-off of a saturated or very weak line: that marginal's R̂ may never
+        reach the target however long the chain runs, and gating on it would keep
+        a run going long after the constrained quantities have converged. Unknown
+        names raise ``ValueError``.
+    min_windows : int, default 2
+        Minimum number of windows before the run may stop as converged.
+    memory_budget_gb : float, default 4.0
+        Used to choose ``thin_by`` automatically: the chain, its log-probabilities
+        and working copies (about 3x the raw chain) must fit in this budget at
+        ``max_steps``.
+    thin_by : int or None, default None
+        Store every ``thin_by``-th step; None chooses it from
+        ``memory_budget_gb``. τ, R̂ and ESS are computed on the stored chain.
+    burn_frac_floor : float, default 0.25
+        Fraction of the stored chain discarded as burn-in while τ cannot be
+        estimated yet.
+    """
+
     window: int = 500            # true sampler steps per window
     rhat_target: float = 1.01
     ess_target: float = 400.0    # min bulk ESS across parameters
@@ -40,16 +91,16 @@ class ConvergenceConfig:
                                      # unattended run always returns its chain
                                      # instead of being killed by an external
                                      # timeout and losing everything
-    # Apply rhat_target to THESE parameters only (None -> every parameter, the old
-    # behaviour). An absorption fit can carry a genuine N-b curve-of-growth degeneracy:
-    # for a saturated or weak line, column trades against broadening along a ridge the
-    # DATA do not resolve, so that marginal's R-hat never reaches 1.01 however long the
-    # chain runs -- and testing max_rhat over ALL parameters lets one such direction veto
-    # the entire run. [system] hit its constrained-quantity targets by ~step 32 000
-    # and then burned 12 further hours chasing an R-hat that cannot move. Naming the
+    # Apply rhat_target to THESE parameters only (None -> every parameter). An
+    # absorption fit can carry a genuine N-b curve-of-growth degeneracy: for a
+    # saturated or weak line, column trades against broadening along a ridge the DATA
+    # do not resolve, so that marginal's R-hat never reaches 1.01 however long the
+    # chain runs -- and testing max_rhat over ALL parameters lets one such direction
+    # veto the entire run (a chain can meet its targets for the constrained quantities
+    # and then run for many more hours chasing an R-hat that cannot move). Naming the
     # constrained parameters here stops the run when it is genuinely done. The excluded
-    # parameters' R-hat is still computed and reported -- the point is to stop correctly,
-    # not to stop looking. See [private notes]
+    # parameters' R-hat is still computed and reported -- the point is to stop
+    # correctly, not to stop looking.
     rhat_params: tuple[str, ...] | None = None
     min_windows: int = 2
     memory_budget_gb: float = 4.0

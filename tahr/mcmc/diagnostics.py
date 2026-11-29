@@ -1,8 +1,10 @@
 """Convergence diagnostics for ensemble chains (walkers treated as chains).
 
-Emits the same ``diagnostics`` dict keys that ``tahr.plotting.plot_nuts_diagnostics``
-reads, with NUTS-only keys (step_size, mean_tree_depth, n_divergences) filled by
-sentinels so existing plotting keeps working.
+Builds the ``diagnostics`` dict that :class:`~tahr.mcmc.MCMCResult` carries and that
+``tahr.plotting.plot_nuts_diagnostics`` reads. That plotter predates the emcee
+sampler and was written for a Hamiltonian sampler, so the keys that only make sense
+there (``step_size``, ``mean_tree_depth``, ``n_divergences``) are still emitted, filled
+with sentinels (NaN, NaN, 0).
 """
 
 from __future__ import annotations
@@ -14,7 +16,28 @@ __all__ = ["compute_diagnostics"]
 
 def compute_diagnostics(samples_named, *, accept_prob, num_warmup, prior_spec,
                         ordering_notes=()):
-    """samples_named: dict name -> (n_walkers, n_samples) in the sampling axis."""
+    """Split-R̂ and bulk/tail ESS per parameter (ArviZ), plus run metadata.
+
+    Parameters
+    ----------
+    samples_named : dict of str -> array, shape ``(n_walkers, n_samples)``
+        Post-burn samples on the sampling axis; each walker is treated as a chain.
+    accept_prob : float
+        Mean acceptance fraction, recorded as ``accept_prob``.
+    num_warmup : int
+        Burn-in steps discarded, recorded as ``num_warmup``.
+    prior_spec : dict of str -> str
+        Human-readable prior per parameter, recorded as ``prior_spec``.
+    ordering_notes : sequence of str, optional
+        Notes about the ordering constraints, recorded as ``ordering_notes``.
+
+    Returns
+    -------
+    dict
+        ``r_hat``, ``ess_bulk``, ``ess_tail`` (dicts by name), ``max_rhat``,
+        ``min_ess_bulk``, the recorded inputs above, and the sentinel keys
+        ``n_divergences`` (0), ``step_size`` and ``mean_tree_depth`` (NaN).
+    """
     import arviz as az
 
     names = list(samples_named.keys())

@@ -17,8 +17,8 @@ may be overridden per parameter; overrides should lie WITHIN the pipeline bounds
 (the axis->raw map uses the pipeline's bijector bounds).
 
 Selectors, increasing precedence: ``by_kind`` < ``by_component`` < ``by_name``.
-Logical kinds: ``"N", "v", "T", "b", "fturb", "coef", "loc"`` (derived from the
-parameter name).
+Logical kinds: ``"N", "v", "T", "b", "fturb", "coef", "loc", "dv"`` (each
+parameter's ``ParamSpec.logical_kind``).
 
 Separately, :class:`BroadeningPrior` (via ``PriorSpec.broadening``) states a prior
 on the DERIVED ``(T, b_NT)`` of a ``turb_frac`` absorber while sampling continues
@@ -49,10 +49,35 @@ Scale = Literal["log", "linear", "jeffreys"]
 
 @dataclass(frozen=True)
 class ParamPrior:
+    """Prior shape and bounds for one parameter (or a group selected by kind).
+
+    Parameters
+    ----------
+    scale : {"log", "jeffreys", "linear"} or None, default None
+        ``"log"`` and ``"jeffreys"`` (synonyms) give a prior flat in log, i.e.
+        ``p(x) ∝ 1/x``; ``"linear"`` gives a prior flat in the physical value.
+        None keeps the default, which matches the sampling axis: log for column
+        densities and temperatures, linear for everything else. A log prior
+        needs a strictly positive lower bound, so it is invalid for velocities.
+    bounds : (float, float) or None, default None
+        ``(lo, hi)`` in PHYSICAL units (cm^-2 for N, K for T, km/s for v and b,
+        Å for knot locations), not log10. None keeps the pipeline's hard bounds.
+        Bounds outside the pipeline's hard bounds are clipped to them, because the
+        sampler maps back to the pipeline through its bijector; the clipped box is
+        what appears in ``diagnostics["prior_spec"]``.
+
+    Notes
+    -----
+    The sampling axis itself (log10 or linear) is fixed by the pipeline and not
+    affected by ``scale``; a prior that differs from its axis is applied as an
+    analytic correction to the log-posterior.
+    """
+
     scale: Scale | None = None                      # None -> inherit registry default
     bounds: tuple[float, float] | None = None        # None -> inherit pipeline bounds
 
     def uses_log(self) -> bool | None:
+        """True for a log/Jeffreys prior, False for linear, None if ``scale`` is unset."""
         if self.scale is None:
             return None
         return self.scale in ("log", "jeffreys")
@@ -68,11 +93,26 @@ class BroadeningPrior:
     product you asked for (verified by sampling the prior alone and comparing
     histograms; see ``tahr/tests/test_derived_broadening_prior.py``).
 
-    ``bounds`` are required on both: they are the prior's SUPPORT, which is zero
-    outside — a rectangle in ``(T, b_NT)`` is a curved region in the sampling
-    coordinates and no box can express it. ``scale`` follows ``ParamPrior``
-    ("log"/"jeffreys" vs "linear"); ``None`` means log for ``T`` (it spans
-    decades) and linear for ``b_NT`` (it reaches 0).
+    Parameters
+    ----------
+    T : ParamPrior
+        Prior on the gas temperature in K. ``bounds`` is required. ``scale=None``
+        means log (T spans decades).
+    b_NT : ParamPrior
+        Prior on the non-thermal Doppler component in km/s. ``bounds`` is
+        required. ``scale=None`` means linear (b_NT reaches 0; a log prior needs
+        ``lo > 0``).
+
+    Notes
+    -----
+    The bounds are the prior's SUPPORT: it is zero outside. A rectangle in
+    ``(T, b_NT)`` is a curved region in the sampling coordinates and no box can
+    express it, so the sampling box for ``(b_ref, f_turb)`` is narrowed to the
+    rectangle's enclosure (a warning is issued if the pipeline's hard bounds
+    truncate it). Do not also set a ``by_kind`` / ``by_name`` prior on
+    ``b_ref`` or ``f_turb`` of the same absorber; that raises ``ValueError``.
+    Applies only to absorbers with ``TurbFractionBroadening`` whose broadening is
+    not frozen. Not supported by :func:`tahr.mcmc.nested_fit`.
     """
 
     T: ParamPrior
@@ -81,6 +121,9 @@ class BroadeningPrior:
 
 @dataclass(frozen=True)
 class ResolvedPriors:
+    """Per-parameter prior arrays over the sampled parameters (output of
+    :meth:`PriorSpec.resolve`)."""
+
     lo_phys: np.ndarray          # box bounds (overridable; should be within pipeline bounds)
     hi_phys: np.ndarray
     axis_log: np.ndarray         # FIXED: sampling axis is log10 (from pipeline bijector)
@@ -93,6 +136,36 @@ class ResolvedPriors:
 
 @dataclass(frozen=True)
 class PriorSpec:
+    """Priors for :func:`tahr.mcmc_fit`, selected by kind, component or name.
+
+    Every sampled parameter gets the first match among ``by_name``,
+    ``by_component`` and ``by_kind`` (highest precedence first). Parameters
+    with no match keep the default: flat on their sampling axis within the
+    pipeline's hard bounds.
+
+    Parameters
+    ----------
+    by_kind : dict of str -> ParamPrior, optional
+        Keyed by logical kind: ``"N"``, ``"v"``, ``"T"``, ``"b"``, ``"fturb"``,
+        ``"coef"`` (continuum coefficients), ``"loc"`` (continuum knot
+        locations), ``"dv"`` (wavelength offsets). Applies to every parameter of
+        that kind.
+    by_component : dict of int -> dict of str -> ParamPrior, optional
+        ``{absorber_index: {kind: ParamPrior}}``; applies to that absorber only.
+    by_name : dict of str -> ParamPrior, optional
+        Keyed by full parameter name, e.g. ``"absorber_0_v"`` or
+        ``"absorber_1_N_HI"``.
+    broadening : BroadeningPrior or dict of int -> BroadeningPrior, optional
+        Prior on the derived ``(T, b_NT)`` of ``TurbFractionBroadening``
+        absorbers. A bare :class:`BroadeningPrior` applies to every such absorber
+        (at least one must exist); a dict selects absorbers by index.
+
+    Examples
+    --------
+    >>> priors = PriorSpec(by_kind={"N": ParamPrior(scale="linear")},
+    ...                    by_name={"absorber_0_v": ParamPrior(bounds=(-50.0, 50.0))})
+    """
+
     by_kind: dict[str, ParamPrior] = field(default_factory=dict)
     by_component: dict[int, dict[str, ParamPrior]] = field(default_factory=dict)
     by_name: dict[str, ParamPrior] = field(default_factory=dict)
@@ -110,6 +183,12 @@ class PriorSpec:
         return None
 
     def resolve(self, registry: ParamRegistry, pipeline=None) -> ResolvedPriors:
+        """Per-parameter bounds, prior shapes and descriptions for ``registry``.
+
+        ``pipeline`` is required when ``broadening`` is set (it supplies the
+        broadening module and reference mass). Raises ``ValueError`` for an empty
+        box (``lo >= hi``) or a log prior with ``lo <= 0``.
+        """
         if self.broadening is not None and pipeline is None:
             raise ValueError(
                 "PriorSpec.broadening needs the pipeline (for ref_mass_amu and the "
@@ -161,7 +240,7 @@ def _sampling_box_fill(T_lo, T_hi, bNT_lo, bNT_hi, m, b_lo, b_hi, f_lo, f_hi):
 
     Measured in the SAMPLING coordinates, because that is what predicts wasted
     proposals — not the area ratio in ``(b_th, b_NT)``, which is a different
-    measure and can differ by 25%+ (0.27 vs 0.36 on the production box).
+    measure and can differ by 25%+ (e.g. 0.27 vs 0.36 for one realistic box).
 
     With ``|d(b_th,b_NT)/d(b_ref,f)| = b/(2*sqrt(f(1-f)))`` the rectangle's area
     in ``(b_ref, f)`` is ``int int 2*b_th*b_NT/(b_th^2+b_NT^2)^{3/2}``, which

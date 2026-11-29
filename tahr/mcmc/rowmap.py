@@ -5,15 +5,16 @@ per-window checkpoint and the merged-chain convergence judgement). That chain
 grows every window, and both ``jax.jit(jax.vmap(f))`` and an un-jitted
 ``jax.vmap(f)`` compile a new XLA executable for every new input shape. Each
 executable holds its own LLVM JIT code mappings, which are never released while
-the cache holds it. On 2026-10-24 the J2339 z=0.026 DLA chain (136 params, 274
-walkers) aborted after 78 windows with ``LLVM ERROR: Unable to allocate section
-memory`` because ``vm.max_map_count`` (65530) was exhausted while ~60 GB of RAM
-was free. See [private notes]
+the cache holds it. A long run on a large model (136 params, 274 walkers) aborted
+this way after 78 windows with ``LLVM ERROR: Unable to allocate section memory``:
+the kernel's ``vm.max_map_count`` (65530 by default on Linux) was exhausted while
+~60 GB of RAM was still free.
 
 :class:`RowMap` traces ``vmap(fn)`` ONCE at a fixed chunk shape and applies it to
 any number of rows chunk by chunk (the last chunk is padded with copies of its
 last row, then sliced off). The rows are independent, so chunking changes no
-bits (tested). ``mode`` keeps each call site's historical arithmetic exactly:
+bits (tested). ``mode`` reproduces the arithmetic of the plain call each site would
+otherwise make, exactly:
 
 - ``"jit"``: one fused XLA program, bit-identical to ``jax.jit(jax.vmap(fn))``.
 - ``"eager"``: the traced jaxpr is replayed primitive by primitive, which is
@@ -26,7 +27,8 @@ bits (tested). ``mode`` keeps each call site's historical arithmetic exactly:
 The two modes are NOT interchangeable: fusion lets XLA contract mul+add into an
 FMA, so y->x differs by up to 1 ulp. raw differs by up to ~1e-8 relative because
 the bounded-logit pre-image is ill-conditioned near the bounds. That is why each
-call site in :func:`tahr.mcmc.mcmc_fit` keeps the mode it always used.
+call site in :func:`tahr.mcmc.mcmc_fit` uses the mode that matches the plain vmap
+call it replaces.
 """
 
 from __future__ import annotations
@@ -39,11 +41,10 @@ from jax.extend.core import jaxpr_as_fun
 __all__ = ["RowMap", "CHUNK_ELEMENTS"]
 
 # Default chunk = CHUNK_ELEMENTS // n rows (2^21 float64 = 16 MB per array; 15 420 rows at
-# J2339's 136 params). The eager replay dispatches every primitive once per chunk, and
-# chunks this large also keep XLA's intra-op threading: measured on a 2x10^6-row, 8-param
-# chain, 4096-row chunks took ~5.5 s against ~1-2 s for the old whole-chain eager vmap,
-# while 2^19-2^21-element chunks took ~2 s ([private benchmarks]). Padding a short chain to one
-# chunk costs < 0.1 s.
+# 136 params). The eager replay dispatches every primitive once per chunk, and chunks this
+# large also keep XLA's intra-op threading: measured on a 2x10^6-row, 8-param chain,
+# 4096-row chunks took ~5.5 s against ~1-2 s for a whole-chain eager vmap, while
+# 2^19-2^21-element chunks took ~2 s. Padding a short chain to one chunk costs < 0.1 s.
 CHUNK_ELEMENTS = 2 ** 21
 
 

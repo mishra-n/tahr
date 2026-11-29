@@ -1,5 +1,5 @@
-"""Sampler drivers. emcee is the production sampler; the registry/interface is
-kept minimal so zeus / nested / gradient samplers can be added later."""
+"""Sampler drivers. emcee is the sampler; the registry/interface is kept minimal
+so other ensemble or gradient-based samplers can be added later."""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ __all__ = ["SamplerOutput", "EmceeSampler", "SAMPLER_REGISTRY", "default_n_walke
 
 
 def default_n_walkers(n_params: int) -> int:
+    """Default ensemble size: ``max(32, 2 * n_params + 2)``."""
     return max(32, 2 * n_params + 2)
 
 
@@ -69,7 +70,7 @@ def _resolve_moves(moves):
     these curved/correlated Voigt posteriors far better than the default stretch
     move — without the boundary-pinning that would otherwise trouble DE. The
     blend below benchmarked at ~1.5x min-ESS/sec (and markedly better R-hat) on a
-    24-param multi-component fit vs. pure stretch; see ``[private benchmarks]``.
+    24-param multi-component fit vs. pure stretch.
 
     Accepts ``"de"`` (the blend, default), ``"stretch"`` / ``None`` (emcee's
     default StretchMove, for reproducing older runs), or a raw emcee moves
@@ -86,6 +87,9 @@ def _resolve_moves(moves):
 
 @dataclass(frozen=True)
 class SamplerOutput:
+    """What a sampler driver returns to :func:`tahr.mcmc_fit` (y-space chain plus
+    bookkeeping); converted there into an :class:`~tahr.mcmc.MCMCResult`."""
+
     chain_y: np.ndarray          # (n_walkers, n_post, n_params) post-burn, y-space
     accept_fraction: float
     n_eval: int
@@ -102,6 +106,8 @@ class SamplerOutput:
 
 
 class EmceeSampler:
+    """emcee ``EnsembleSampler`` driver (vectorized log-posterior)."""
+
     name = "emcee"
 
     def run(self, problem, *, n_walkers, n_steps, burn, seed, init_jitter=0.3,
@@ -109,6 +115,16 @@ class EmceeSampler:
             store_log_prob=False, n_processes=None, pool_inputs=None,
             convergence=None, log_prob_backend=None, init_y=None,
             merged_check_fn=None, checkpoint_fn=None) -> SamplerOutput:
+        """Run the ensemble on ``problem.log_posterior_from_y``.
+
+        Arguments are those :func:`tahr.mcmc_fit` documents. ``pool_inputs`` are
+        the picklable ``build_problem`` arguments for the experimental JAX worker
+        pool; ``log_prob_backend`` is a pre-built batched log-posterior (e.g. the
+        NumPy pool), which this method closes when it finishes;
+        ``merged_check_fn`` judges the merged chain for ``convergence_prefix``.
+        Raises ``RuntimeError`` if any initial walker has a non-finite
+        log-posterior.
+        """
         import emcee
 
         n = problem.n_params
@@ -125,8 +141,8 @@ class EmceeSampler:
             rng = np.random.default_rng(seed)
             if init_y is not None:
                 # Warm start: continue from an existing ensemble state (e.g. the
-                # last step of a previous chain). Skips burn-in entirely when the
-                # sampled-parameter vector is unchanged.
+                # last step of a previous chain). Burn-in is still applied (the
+                # ``burn`` steps, or the controller's automatic burn).
                 p0 = np.asarray(init_y, dtype=float)
                 if p0.shape != (n_walkers, n):
                     raise ValueError(
@@ -135,7 +151,7 @@ class EmceeSampler:
             elif init_from_pipeline:
                 p0 = problem.y_init[None, :] + init_jitter * rng.standard_normal((n_walkers, n))
             else:
-                # draw uniformly across the axis box, mapped to y
+                # Gaussian ball around y = 0, the centre of every unordered box
                 p0 = init_jitter * rng.standard_normal((n_walkers, n))
             # The box/ordering scheme alone gives a fully-smooth target, but a
             # derived (T, b_NT) prior is exactly zero outside its rectangle --

@@ -4,12 +4,12 @@ Each constraint is enforced by a smooth, invertible **ordered transform** on the
 sampling axis (no ``-inf`` rejection): an unconstrained group maps bijectively to
 a strictly-increasing sequence within a shared ``[lo, hi]``, with a tractable
 triangular log-Jacobian. This keeps acceptance high AND gradients defined, so the
-same machinery serves emcee now and HMC later.
+same machinery would serve a gradient-based sampler as well as emcee.
 
 A group shares ONE ``[lo, hi]`` (the transform couples its members). Velocity
-groups already share the v window; column groups should share an N range — if
-members' axis bounds differ we widen to the common envelope ``[min lo, max hi]``
-and record a note.
+groups already share the v window; column groups must share an N range. If
+members' axis bounds differ, :func:`resolve_ordering` raises rather than widen
+them to the common envelope, which would silently discard a narrower prior.
 """
 
 from __future__ import annotations
@@ -33,12 +33,36 @@ Direction = Literal["increasing", "decreasing"]
 
 @dataclass(frozen=True)
 class VelocityOrder:
+    """Order the velocities of the listed absorbers.
+
+    Parameters
+    ----------
+    components : sequence of int or None, default None
+        Absorber indices, in the order their ``v`` must increase. None takes
+        every absorber with a sampled ``v``, in index order.
+    direction : {"increasing", "decreasing"}, default "increasing"
+        "decreasing" reverses the listed order.
+    """
+
     components: Sequence[int] | None = None     # None -> all absorbers with a free v
     direction: Direction = "increasing"
 
 
 @dataclass(frozen=True)
 class ColumnOrder:
+    """Order the column densities of one ion across the listed absorbers.
+
+    Parameters
+    ----------
+    ion : str
+        Ion name as it appears in the parameter names (``absorber_{i}_N_{ion}``).
+    components : sequence of int or None, default None
+        Absorber indices, in the order ``N(ion)`` must increase. None takes every
+        absorber with a sampled column of that ion, in index order.
+    direction : {"increasing", "decreasing"}, default "increasing"
+        "decreasing" reverses the listed order.
+    """
+
     ion: str                                    # e.g. "HI"
     components: Sequence[int] | None = None
     direction: Direction = "increasing"
@@ -46,12 +70,29 @@ class ColumnOrder:
 
 @dataclass(frozen=True)
 class GenericOrder:
+    """Order an explicit list of sampled parameters.
+
+    Parameters
+    ----------
+    param_names : sequence of str
+        Parameter names (e.g. ``"absorber_2_v"``) in the order they must increase.
+        They should share the same bounds on the sampling axis.
+    direction : {"increasing", "decreasing"}, default "increasing"
+        "decreasing" reverses the listed order.
+    """
+
     param_names: Sequence[str]                  # explicit, in desired (increasing) order
     direction: Direction = "increasing"
 
 
 @dataclass(frozen=True)
 class OrderedGroup:
+    """A resolved ordering constraint: sampled indices sharing one axis interval.
+
+    ``indices`` point into the sampled vector in ascending-target order; ``lo`` and
+    ``hi`` are the shared bounds on the sampling axis.
+    """
+
     indices: tuple[int, ...]    # into sampled vector, in ascending-target order
     lo: float                   # shared axis lower bound
     hi: float                   # shared axis upper bound
@@ -60,6 +101,11 @@ class OrderedGroup:
 # --- the validated ordered transforms (operate on the AXIS) ---------------------
 
 def ordered_y_to_x_group(yg, lo, hi):
+    """Unconstrained ``yg`` -> strictly increasing ``x`` in ``(lo, hi)``.
+
+    Stick-breaking: each element takes the fraction ``expit(y_j)`` of the
+    remaining gap between the previous element (``lo`` for the first) and ``hi``.
+    """
     z = jax.scipy.special.expit(yg)
 
     def step(prev, zj):
@@ -71,6 +117,7 @@ def ordered_y_to_x_group(yg, lo, hi):
 
 
 def ordered_logjac_group(yg, lo, hi):
+    """``log|det dx/dy|`` of :func:`ordered_y_to_x_group` (triangular Jacobian)."""
     z = jax.scipy.special.expit(yg)
 
     # Floor each log argument at a tiny positive value. The cumulative ordered map
@@ -94,12 +141,18 @@ def ordered_logjac_group(yg, lo, hi):
 
 
 def ordered_x_to_y_group(xg, lo, hi):
+    """Inverse of :func:`ordered_y_to_x_group` (gap fractions clipped to
+    ``[1e-9, 1 - 1e-9]``)."""
     prev = jnp.concatenate([jnp.asarray([lo], dtype=xg.dtype), xg[:-1]])
     z = jnp.clip((xg - prev) / (hi - prev), 1e-9, 1 - 1e-9)
     return jnp.log(z / (1 - z))
 
 
 def plain_logjac_idx(yg, lo, hi):
+    """Summed ``log|dx/dy|`` of the independent sigmoid map onto ``(lo, hi)``.
+
+    Used to swap a group's default per-parameter Jacobian for the ordered one.
+    """
     sig = jax.scipy.special.expit(yg)
     # Same flooring rationale as ordered_logjac_group: a saturated sigmoid makes
     # log(sig)/log1p(-sig) overflow to -inf (fine) but combined arithmetic can
@@ -158,9 +211,8 @@ def resolve_ordering(specs, registry: ParamRegistry, lo_axis, hi_axis):
             # This SILENTLY DISCARDS a narrower per-parameter prior: the ordered
             # transform spans one shared interval, so a member whose bounds were
             # tightened (e.g. by_name={"absorber_0_v": ParamPrior(bounds=...)})
-            # gets the widest member's box back. It used to be recorded only in a
-            # note that nothing reads. Raise instead -- a prior that is quietly
-            # ignored is worse than a failed run.
+            # gets the widest member's box back. Raise instead of recording a note
+            # -- a prior that is quietly ignored is worse than a failed run.
             per = ", ".join(f"{registry.names[i]}=[{lo_axis[i]:g}, {hi_axis[i]:g}]"
                             for i in idx)
             raise ValueError(

@@ -44,67 +44,167 @@ def mcmc_fit(pipeline, spectrum, windows, *,
              n_processes=None, checkpoint_fn=None) -> MCMCResult:
     """Sample the posterior of a tahr pipeline with emcee.
 
-    Bounds default to the model's hard bounds (inherited from the fitted pipeline);
-    override per-parameter via ``priors`` (PriorSpec). Impose ordering with
-    ``ordering=[VelocityOrder([...]), ColumnOrder("HI", [...])]``. Constraints are
-    fully smooth (sigmoid box + ordered transform; no -inf), so acceptance stays
-    high and the scheme is gradient-ready for future samplers.
+    Every free parameter is sampled on its *axis* (log10 for column densities and
+    temperatures, linear otherwise) inside a box, through a smooth unconstrained
+    map: a sigmoid per parameter plus an ordered (stick-breaking) transform for
+    each ordering group, with the exact Jacobian. Nothing returns ``-inf`` inside
+    the box, so acceptance stays high and the same target suits gradient-based
+    samplers.
 
-    ``ordering="auto"`` (the default) applies a ``VelocityOrder`` to every group
-    of >=2 free-``v`` absorbers sharing the same ``(z, v_lo, v_hi)`` — the
-    label-switching fix for multi-component fits. Pass ``ordering=None`` (or
-    ``()``) to sample unordered (reproduces pre-auto runs), or an explicit list
-    to replace the automatic choice entirely.
+    Parameters
+    ----------
+    pipeline : AbsorptionPipeline or JointPipeline
+        The model, usually the fitted pipeline from :func:`tahr.least_squares_fit`.
+        Its parameter values seed the walkers (``init_from_pipeline``), its hard
+        bounds are the default prior box, and its frozen parameters stay fixed.
+    spectrum : Spectrum, or sequence of Spectrum
+        Observed data; one per dataset for a :class:`tahr.JointPipeline`.
+    windows : LineWindowSet, or sequence of LineWindowSet
+        Fit windows (one set per dataset for a joint pipeline). A pixel enters the
+        likelihood when it lies inside a window and has a finite ``sigma > 0``.
+    priors : PriorSpec, optional
+        Per-parameter prior shapes and bounds, and optionally a prior on the
+        derived ``(T, b_NT)`` of ``turb_frac`` absorbers. Default: flat on each
+        parameter's axis within the pipeline's hard bounds (log-uniform in N and
+        T, uniform otherwise).
+    ordering : "auto", None, or sequence of ordering specs, default "auto"
+        ``"auto"`` applies a :class:`VelocityOrder` to every group of two or more
+        free-``v`` absorbers that share the same ``(z, v_lo, v_hi)`` (the
+        components :func:`tahr.build_absorber_components` makes), which breaks
+        their label-switching symmetry. ``None`` or ``()`` samples unordered. An
+        explicit list of :class:`VelocityOrder`, :class:`ColumnOrder` or
+        :class:`GenericOrder` replaces the automatic choice entirely.
+    sampler : str, default "emcee"
+        Key into ``SAMPLER_REGISTRY``; ``"emcee"`` is the only sampler.
+    backend : {"auto", "jax", "pool"}, default "auto"
+        How the batched log-posterior is evaluated each step; see Notes.
+    n_walkers : int, optional
+        Ensemble size. Default ``max(32, 2 * n_params + 2)``.
+    n_steps : int or "auto", default 2000
+        Total sampler steps including burn-in, or ``"auto"`` for the windowed
+        convergence controller (see Notes).
+    burn : int, default 500
+        Steps discarded from the start of a fixed-length run. Ignored with
+        ``n_steps="auto"``, where the burn-in is set to twice the measured
+        autocorrelation time.
+    seed : int, default 0
+        Seeds the initial ensemble and the conditional continuum draws (see Notes
+        on reproducibility).
+    convergence : ConvergenceConfig, optional
+        Stopping rule for ``n_steps="auto"``; default ``ConvergenceConfig()``.
+    init_y : array, shape ``(n_walkers, n_params)``, optional
+        Starting ensemble in the unconstrained sampling space, e.g. a previous
+        result's ``final_y`` to continue that chain. Takes precedence over
+        ``init_from_pipeline``. ``burn`` still applies; pass ``burn=0`` to keep
+        every step of a continued fixed-length run.
+    init_y_names : sequence of str, optional
+        Parameter names ``init_y`` was saved for (a previous result's
+        ``free_param_names``). If given and not identical, in order, to this
+        problem's names, a ``ValueError`` is raised instead of silently
+        scrambling the walkers.
+    convergence_prefix : dict, optional
+        For a continued chain with ``n_steps="auto"`` only: the earlier segments'
+        post-burn samples, ``{name: (n_walkers, n_stored)}`` on the sampling axis,
+        keyed by exactly this problem's parameter names. After every window the
+        controller judges prefix + this run's post-burn chain with its own
+        criteria and stops as soon as the MERGED chain is converged.
+    init_from_pipeline : bool, default True
+        With no ``init_y``: True starts the walkers in a Gaussian ball around the
+        pipeline's current values (projected strictly inside the box and any
+        ordering or derived-broadening support); False centres the ball on
+        ``y = 0``, the middle of every unordered parameter's box.
+    init_jitter : float, default 0.3
+        Standard deviation of that ball in the unconstrained (logit) coordinates.
+    moves : {"de", "stretch"}, None, or emcee moves, default "de"
+        ``"de"`` is a blend of 80% ``DEMove`` and 20% ``DESnookerMove``, which
+        mixes these curved, correlated posteriors ~1.5x faster (min-ESS per
+        second) than the stretch move; ``"stretch"`` or ``None`` gives emcee's
+        default ``StretchMove``; any other value is passed to emcee unchanged.
+    sample_continuum_loc : bool, default True
+        Sample free continuum knot locations (one ordered group per piece, on the
+        physical wavelength axis). False holds them at their pipeline values.
+    marginalize_continuum : bool, default False
+        Integrate the continuum knot coefficients out analytically instead of
+        sampling them; see Notes. Requires a pipeline with a continuum.
+    continuum_prior : ContinuumPrior, optional
+        Gaussian prior on the coefficients when ``marginalize_continuum=True``.
+        Default ``ContinuumPrior()``. Ignored otherwise.
+    continuum_draws : int, default 200
+        Number of exact conditional-posterior draws of the marginalized
+        coefficients attached as ``MCMCResult.continuum_samples`` (one forward
+        model evaluation each, at randomly chosen post-burn samples). 0 skips
+        them.
+    main_absorber_indices : sequence of int, default (0,)
+        Absorbers the plotting helpers treat as the system of interest (e.g. the
+        default corner-plot parameters). Stored on the result; does not affect
+        sampling.
+    filter_fn : pytree of bool, optional
+        Equinox filter selecting the trainable leaves of ``pipeline``. Default:
+        every inexact array leaf, minus each absorber's frozen parameters. It must
+        agree with the pipeline's parameter registry.
+    progress : bool, default True
+        Show emcee's progress bar and the controller's per-window lines.
+    store_log_prob : bool, default False
+        Keep the post-burn log-posterior of every sample as
+        ``MCMCResult.log_prob``, shape ``(n_walkers, n_post)``.
+    n_processes : int, optional
+        Pool size for ``backend="pool"`` (default: all cores). With
+        ``backend="jax"`` and a value > 1, the legacy experimental pool of JAX
+        worker processes is used instead (slower than a single process;
+        single-dataset pipelines only).
+    checkpoint_fn : callable, optional
+        With ``n_steps="auto"`` only: called after every window as
+        ``checkpoint_fn(samples_physical, samples_raw, final_y, param_names,
+        entry)``, with the post-burn chain so far converted exactly as the final
+        result, the ensemble's current state and the window's controller record.
+        A failing checkpoint is reported and does not stop the run.
 
-    ``moves`` selects the emcee proposal: ``"de"`` (default) is a
-    differential-evolution blend that mixes these curved, correlated posteriors
-    ~1.5x faster (min-ESS/sec) than the affine-invariant stretch move on the
-    smooth y-space; pass ``"stretch"`` (or ``None``) to recover emcee's default
-    StretchMove for reproducing older runs, or a raw emcee moves object/list.
+    Returns
+    -------
+    MCMCResult
+        Post-burn samples on the sampling axis and in the pipeline's raw space,
+        convergence diagnostics, the sampling box, and the final ensemble state.
 
-    ``backend`` selects how the per-step batched log-posterior is evaluated:
+    Notes
+    -----
+    **Backends.** ``"jax"`` evaluates ``jit(vmap(log_posterior))`` in one process
+    (walkers effectively serialized on CPU; sharded with ``pmap`` across several
+    JAX devices if present). ``"pool"`` freezes the model into a NumPy twin
+    (``tahr.fastlike``) and fans each half-ensemble out to a fork pool of
+    single-threaded workers, the measured route to using all cores (~10-25x the
+    steps per second for large ensembles). The twin covers every continuum shape
+    (marginalized or sampled coefficients, frozen or sampled knot locations) and
+    raises only if a sampled parameter is not represented; it is checked against
+    the JAX log-posterior when it is built. ``"auto"`` picks ``"pool"`` when the
+    ensemble is large enough to amortize the inter-process traffic
+    (``n_walkers >= 96``) and the model is twin-compatible, else ``"jax"``, with a
+    warning that names the reason when it falls back.
 
-    - ``"jax"`` — single-process ``jit(vmap(...))`` (walkers effectively
-      serialized on CPU; the old default).
-    - ``"pool"`` — a fork pool of single-threaded NumPy twin workers
-      (``tahr.fastlike``), the measured route to using all cores (~10-25x
-      steps/s at production ensembles). ``n_processes`` sets the pool size
-      (default: all cores). The twin covers every continuum shape (marginalized
-      or sampled coefficients, frozen or sampled knot locations); it raises only
-      if a sampled parameter is not represented.
-    - ``"auto"`` (default) — ``"pool"`` when the ensemble is large enough to
-      amortize IPC (``n_walkers >= 96``) and the model is twin-compatible,
-      else ``"jax"`` (with a warning naming the reason when it falls back).
+    **Convergence.** With ``n_steps="auto"`` the sampler runs in windows; after
+    each it estimates the autocorrelation time τ, discards ``2·τ`` as burn-in and
+    stops when max R̂ ≤ ``rhat_target`` (over ``rhat_params`` if set), min bulk
+    ESS ≥ ``ess_target`` and the chain is longer than ``tau_factor·τ``, or at the
+    ``max_steps`` / ``max_wall_s`` budget with ``converged=False``. The full
+    record is in ``diagnostics["controller"]``; R̂ and ESS of the returned chain
+    are always in ``diagnostics``. Walkers of one ensemble are correlated, so R̂
+    alone is optimistic, which is why the τ criterion is also required.
 
-    The legacy experimental ``n_processes``-with-``backend="jax"`` spawn pool
-    of JAX workers still exists but is measured SLOWER than single-process
-    (see [private notes]); prefer ``"pool"``.
+    **Continuum marginalization.** With ``marginalize_continuum=True`` the
+    coefficients leave the sampled space and are integrated out exactly under the
+    Gaussian ``continuum_prior`` (see :mod:`tahr.linear_marginal`); this replaces
+    the flat coefficient box of the sampled case, so it is a different prior,
+    which is why it is opt-in. Exact draws of ``c | data, θ`` are attached for
+    plots and summaries (``continuum_draws``).
 
-    ``n_steps="auto"`` replaces the fixed step count with the windowed
-    convergence controller (``tahr.mcmc.controller``): sample in windows, stop
-    when max R̂ ≤ target AND min ESS ≥ target AND the chain exceeds
-    ``tau_factor``·τ, or at the ``max_steps`` budget with an honest
-    ``converged=False`` in ``diagnostics["controller"]``. ``burn`` is then
-    auto-set to 2·τ (the passed value is ignored); tune via
-    ``convergence=ConvergenceConfig(...)``.
+    **Joint pipelines.** For a :class:`tahr.JointPipeline` pass a sequence of
+    spectra and a sequence of window sets (one per dataset): the log-likelihood is
+    the sum over datasets, and both backends support it (the pool freezes one
+    NumPy twin per dataset view).
 
-    ``marginalize_continuum=True`` (opt-in) integrates the continuum knot
-    COEFFICIENTS out of the posterior exactly under a Gaussian prior
-    (``continuum_prior``, a :class:`tahr.ContinuumPrior`) — they leave the
-    sampled space entirely (see ``tahr.linear_marginal``). ``continuum_draws``
-    exact conditional-posterior draws of the coefficients are attached as
-    ``MCMCResult.continuum_samples`` for plots/summaries. NOTE this replaces the
-    old sigmoid-box coefficient prior with the Gaussian — a real prior change,
-    which is why it is opt-in.
-
-    ``convergence_prefix`` (with ``n_steps="auto"``, for a CONTINUED chain): the earlier
-    segments' post-burn physical samples, ``{name: (n_walkers, n_stored)}``. After every
-    window the controller judges prefix + this run's post-burn chain with its own criteria
-    (``controller.judge_merged``) and stops as soon as the MERGED chain is converged.
-
-    For a :class:`tahr.JointPipeline` pass a sequence of spectra and a sequence of
-    window sets (one per dataset): the log-likelihood is the sum over datasets, and
-    both backends support it (the pool freezes one NumPy twin per dataset view).
+    **Reproducibility.** ``seed`` fixes the initial ensemble and the continuum
+    draws, but emcee copies NumPy's *global* random state when the sampler is
+    built and draws its proposals from that copy. Call ``np.random.seed(...)``
+    before ``mcmc_fit`` as well for a bit-reproducible chain.
     """
     if isinstance(ordering, str):
         if ordering != "auto":
@@ -132,8 +232,9 @@ def mcmc_fit(pipeline, spectrum, windows, *,
     # Chain conversions y -> axis -> pipeline raw, traced ONCE per run at a fixed chunk
     # shape. The controller converts the growing post-burn chain after every window; a
     # fresh jax.vmap / jax.jit per window compiled a new executable each time and leaked
-    # LLVM code mappings until vm.max_map_count ran out (J2339, 2026-10-24: 78 windows).
-    # "eager" reproduces the un-jitted jax.vmap these sites always used, bit for bit.
+    # LLVM code mappings until vm.max_map_count ran out (on a 136-parameter chain, after
+    # 78 windows).
+    # "eager" reproduces an un-jitted jax.vmap at these sites, bit for bit.
     y_to_x_rows = RowMap(problem.y_to_x_full, n, mode="eager")
     _lo = jnp.asarray(problem.extras["pipe_lo"])
     _hi = jnp.asarray(problem.extras["pipe_hi"])

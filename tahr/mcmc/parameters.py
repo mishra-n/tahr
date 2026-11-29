@@ -54,12 +54,14 @@ class LocGroup:
 
 @dataclass(frozen=True)
 class ParamEntry:
+    """One pipeline parameter in the registry (see :class:`tahr._params.ParamSpec`)."""
+
     name: str
     lo: float           # physical lower bound (overridable via PriorSpec)
     hi: float           # physical upper bound
     uses_log: bool      # True -> sampling axis is log10(value) (N, T)
-    kind: str           # "absorber" | "continuum_loc" | "continuum_coef"
-    logical_kind: str   # coarse kind for PriorSpec.by_kind: N/v/T/b/coef/loc
+    kind: str           # "absorber" | "continuum_loc" | "continuum_coef" | "wave_offset"
+    logical_kind: str   # coarse kind for PriorSpec.by_kind: N/v/T/b/fturb/coef/loc/dv
 
 
 def _absorber_index(name: str) -> int | None:
@@ -87,26 +89,32 @@ class ParamRegistry:
 
     @property
     def names(self) -> tuple[str, ...]:
+        """Sampled parameter names, in sampled order."""
         return tuple(self.entries[i].name for i in self.sampled)
 
     @property
     def n_sampled(self) -> int:
+        """Number of sampled parameters."""
         return len(self.sampled)
 
     @property
     def lo_phys(self) -> np.ndarray:
+        """Pipeline hard lower bounds of the sampled parameters (physical units)."""
         return np.array([self.entries[i].lo for i in self.sampled], float)
 
     @property
     def hi_phys(self) -> np.ndarray:
+        """Pipeline hard upper bounds of the sampled parameters (physical units)."""
         return np.array([self.entries[i].hi for i in self.sampled], float)
 
     @property
     def uses_log(self) -> np.ndarray:
+        """True where a sampled parameter's axis is log10 (N, T)."""
         return np.array([self.entries[i].uses_log for i in self.sampled], bool)
 
     @property
     def kinds(self) -> tuple[str, ...]:
+        """Logical kind of each sampled parameter (the keys of ``PriorSpec.by_kind``)."""
         return tuple(self.entries[i].logical_kind for i in self.sampled)
 
     def sampled_index_of(self, name: str) -> int:
@@ -117,6 +125,7 @@ class ParamRegistry:
         return names.index(name)
 
     def absorber_index(self, name: str) -> int | None:
+        """Absorber index parsed from an ``absorber_{i}_...`` name, else None."""
         return _absorber_index(name)
 
 
