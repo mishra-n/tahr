@@ -91,9 +91,7 @@ from .pipeline import AbsorptionPipeline
 from .joint import JointPipeline, make_joint_pipeline
 from .waveoffset import WaveOffset, build_wave_offset
 from .plotting import (plot_corner, plot_ion_panels, plot_joint_line_panels,
-                       plot_nuts_diagnostics)
-
-plot_mcmc_diagnostics = plot_nuts_diagnostics  # going-forward name (alias)
+                       plot_mcmc_diagnostics, plot_nuts_diagnostics)
 from .quicklook import quicklook
 from .spectrum import Spectrum, air_to_vacuum, fit_polynomial_continuum, vacuum_to_air
 from .windows import Exclude, LineWindow, LineWindowSet

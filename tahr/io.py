@@ -187,10 +187,10 @@ def save_mcmc_result(mcmc_result, out_dir: str, *, prefix: str = "tahr") -> dict
 
     # Plots are best-effort: corner/arviz are optional MCMC extras.
     try:
-        from .plotting import plot_corner, plot_nuts_diagnostics
+        from .plotting import plot_corner, plot_mcmc_diagnostics
 
         plot_corner(mcmc_result, save_path=os.path.join(out_dir, f"{prefix}_corner.png"))
-        plot_nuts_diagnostics(
+        plot_mcmc_diagnostics(
             mcmc_result, save_path=os.path.join(out_dir, f"{prefix}_mcmc_diagnostics.png")
         )
     except Exception as exc:  # pragma: no cover - depends on optional deps

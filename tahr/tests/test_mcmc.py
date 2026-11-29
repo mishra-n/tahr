@@ -31,6 +31,7 @@ from tahr import (
     physical_samples_summary,
     plot_corner,
     plot_mcmc_diagnostics,
+    plot_nuts_diagnostics,
 )
 
 _HI_BOUNDS = {"N_HI": (1e12, 1e18), "v": (-200., 200.), "T": (1e3, 1e6), "b_other": (1., 80.)}
@@ -291,9 +292,13 @@ def test_plot_corner_and_diagnostics_save_files():
         p1 = os.path.join(d, "corner.png")
         p2 = os.path.join(d, "diag.png")
         plot_corner(mc, save_path=p1)
-        plot_mcmc_diagnostics(mc, save_path=p2)
+        fig = plot_mcmc_diagnostics(mc, save_path=p2)
         assert os.path.getsize(p1) > 1000
         assert os.path.getsize(p2) > 1000
+    assert fig._suptitle.get_text() == "MCMC diagnostics"
+    with pytest.warns(DeprecationWarning, match="plot_mcmc_diagnostics"):
+        fig_old = plot_nuts_diagnostics(mc)
+    assert fig_old._suptitle.get_text() == "MCMC diagnostics"
 
 
 def test_controller_wall_budget_stops_cleanly_and_returns_chain():

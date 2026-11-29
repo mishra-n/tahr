@@ -1,10 +1,10 @@
 """Convergence diagnostics for ensemble chains (walkers treated as chains).
 
 Builds the ``diagnostics`` dict that :class:`~tahr.mcmc.MCMCResult` carries and that
-``tahr.plotting.plot_nuts_diagnostics`` reads. That plotter predates the emcee
-sampler and was written for a Hamiltonian sampler, so the keys that only make sense
-there (``step_size``, ``mean_tree_depth``, ``n_divergences``) are still emitted, filled
-with sentinels (NaN, NaN, 0).
+``tahr.plotting.plot_mcmc_diagnostics`` reads. That plotter was first written for a
+Hamiltonian sampler, so the keys that only make sense there (``step_size``,
+``mean_tree_depth``, ``n_divergences``) are still emitted, filled with sentinels
+(NaN, NaN, 0).
 """
 
 from __future__ import annotations

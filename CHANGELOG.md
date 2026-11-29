@@ -31,6 +31,12 @@ First public release preparation.
   the earlier scheme the Greek names `LyD` and `LyG` were swapped (`LyD` was 972 Å); as
   aliases they now follow the standard convention (`LyG` = `HI_972`, `LyD` = `HI_949`).
 - Site-specific paths are no longer built into the package; see the configuration above.
+- The MCMC diagnostics figure is titled "MCMC diagnostics" (it said "NUTS diagnostics").
+
+### Deprecated
+
+- `plot_nuts_diagnostics`: use `plot_mcmc_diagnostics`. The old name still works and emits a
+  `DeprecationWarning`.
 
 ## 0.1.0
 

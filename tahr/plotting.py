@@ -4,10 +4,10 @@ This module provides:
 
 * :func:`plot_ion_panels` — multi-panel velocity-space view of every (line, z)
   in a fit, with main-absorber ions on top and contaminants below.
-* :func:`plot_corner` — corner plot of NUTS posterior samples (requires
+* :func:`plot_corner` — corner plot of MCMC posterior samples (requires
   :mod:`corner`).
-* :func:`plot_nuts_diagnostics` — R-hat, ESS, trace, and sampler stats from a
-  :class:`tahr.nuts.NUTSResult`.
+* :func:`plot_mcmc_diagnostics` — R-hat, ESS, trace, and sampler stats from a
+  :class:`tahr.MCMCResult`. :func:`plot_nuts_diagnostics` is a deprecated alias.
 
 The plotting functions are intentionally pure-Python (numpy / matplotlib);
 JAX-side work is done by the callers.
@@ -16,6 +16,7 @@ JAX-side work is done by the callers.
 from __future__ import annotations
 
 import math
+import warnings
 from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
@@ -33,12 +34,10 @@ from .spectrum import Spectrum
 from .windows import LineWindowSet
 
 if TYPE_CHECKING:  # pragma: no cover
-    # MCMCResult carries the same fields the plotters read (samples_physical,
-    # samples_raw, free_param_names, diagnostics, ...); aliased for the hints.
-    from .mcmc.result import MCMCResult as NUTSResult
+    from .mcmc.result import MCMCResult
 
 __all__ = ["plot_ion_panels", "plot_joint_line_panels", "plot_corner",
-           "plot_nuts_diagnostics"]
+           "plot_mcmc_diagnostics", "plot_nuts_diagnostics"]
 
 # Component-overlay colours for plot_ion_panels, chosen to stay distinct from
 # the total-model curve (red) and the data (black).
@@ -471,7 +470,7 @@ def plot_ion_panels(
 
 
 # ----------------------------------------------------------------------------
-# NUTS corner + diagnostics — implementation lives here, but it imports
+# MCMC corner + diagnostics — implementation lives here, but it imports
 # corner / arviz lazily so the rest of the package is usable without them.
 # ----------------------------------------------------------------------------
 
@@ -590,12 +589,12 @@ def _lazy_arviz():
         return az
     except ImportError as exc:  # pragma: no cover
         raise ImportError(
-            "plot_nuts_diagnostics requires `arviz`. "
+            "plot_mcmc_diagnostics requires `arviz`. "
             "Install with `pip install arviz`."
         ) from exc
 
 
-def _default_corner_params(nuts_result: "NUTSResult") -> list[str]:
+def _default_corner_params(nuts_result: "MCMCResult") -> list[str]:
     """Default: keep main-absorber params, drop continuum and contaminant absorbers."""
     keep: list[str] = []
     main_idx = set(nuts_result.main_absorber_indices)
@@ -615,19 +614,19 @@ def _default_corner_params(nuts_result: "NUTSResult") -> list[str]:
 
 
 def plot_corner(
-    nuts_result: "NUTSResult",
+    nuts_result: "MCMCResult",
     *,
     params: Sequence[str] | None = None,
     physical: bool = True,
     save_path: "str | Sequence[str] | None" = None,
     **corner_kwargs,
 ) -> plt.Figure:
-    """Corner plot of NUTS posterior samples.
+    """Corner plot of MCMC posterior samples.
 
     Parameters
     ----------
-    nuts_result : NUTSResult
-        Output of :func:`tahr.nuts.nuts_fit`.
+    nuts_result : MCMCResult
+        Output of :func:`tahr.mcmc_fit` (the argument name is historical).
     params : sequence of str, optional
         Parameter names to include. Default: all parameters from the absorbers
         listed in ``nuts_result.main_absorber_indices``, excluding continuum
@@ -698,8 +697,8 @@ def _pretty_label(name: str, *, physical: bool) -> str:
     return name
 
 
-def plot_nuts_diagnostics(
-    nuts_result: "NUTSResult",
+def plot_mcmc_diagnostics(
+    nuts_result: "MCMCResult",
     *,
     save_path: "str | Sequence[str] | None" = None,
     max_params_in_trace: int = 12,
@@ -709,14 +708,18 @@ def plot_nuts_diagnostics(
     Layout (4 panels):
       1. R-hat bar chart (dashed line at 1.01)
       2. ESS-bulk bar chart (log y; dashed line at 400)
-      3. Sampler stats text panel (accept rate, divergences, step size, tree depth)
+      3. Sampler stats text panel (acceptance fraction, burn-in steps, max R̂, min
+         ESS; the divergence / step-size / tree-depth rows are Hamiltonian-sampler
+         fields that :func:`tahr.mcmc_fit` fills with sentinels: 0, NaN, NaN)
       4. Trace plots — one mini-axes per parameter (up to ``max_params_in_trace``),
          each chain a separate line vs. iteration
 
     Parameters
     ----------
-    nuts_result : NUTSResult
-    save_path : str, optional
+    nuts_result : MCMCResult
+        Output of :func:`tahr.mcmc_fit` (the argument name is historical).
+    save_path : str or sequence of str, optional
+        File path(s) to save the figure to; one file per path.
     max_params_in_trace : int, default 12
         Cap on number of parameters included in the trace grid (the most-varying
         ones by raw-space σ are picked).
@@ -808,10 +811,25 @@ def plot_nuts_diagnostics(
         if r == trace_rows - 1:
             ax_t.set_xlabel("sample", fontsize=8)
 
-    fig.suptitle("NUTS diagnostics", fontsize=12, y=0.995)
+    fig.suptitle("MCMC diagnostics", fontsize=12, y=0.995)
     if save_path:
         # One figure, one render, N files: matplotlib picks the writer off each
         # extension, so passing ("x.pdf", "x.png") emits both without replotting.
         for _p in ([save_path] if isinstance(save_path, str) else save_path):
             fig.savefig(_p, dpi=140, bbox_inches="tight")
     return fig
+
+
+def plot_nuts_diagnostics(*args, **kwargs) -> plt.Figure:
+    """Deprecated alias of :func:`plot_mcmc_diagnostics`.
+
+    .. deprecated::
+        tahr samples with emcee, not NUTS; call :func:`plot_mcmc_diagnostics`.
+        This alias emits a :class:`DeprecationWarning` and will be removed in a
+        future release.
+    """
+    warnings.warn(
+        "plot_nuts_diagnostics is deprecated; use plot_mcmc_diagnostics",
+        DeprecationWarning, stacklevel=2,
+    )
+    return plot_mcmc_diagnostics(*args, **kwargs)
