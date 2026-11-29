@@ -85,6 +85,8 @@ def fit_polynomial_continuum(
         coef = np.polyfit(x[keep], flux[keep], degree)
         resid = flux - np.polyval(coef, x)
         scatter = float(np.std(resid[keep]))
+        if not scatter > 0.0:       # an exact fit leaves nothing to clip (and |r| < 0 would drop every pixel)
+            break
         keep &= np.abs(resid) < reject_sigma * scatter
 
     if keep.sum() < degree + 1:
