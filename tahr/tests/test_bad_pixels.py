@@ -38,7 +38,7 @@ from tahr.windows import LineWindow
 
 C_KMS = 299792.458
 WAVE = np.linspace(1208.0, 1223.0, 700)
-WINDOWS = LineWindowSet.uniform(tempnames=["LyA"], z=0.0, vmin=-400.0, vmax=400.0)
+WINDOWS = LineWindowSet.uniform(tempnames=["HI_1215"], z=0.0, vmin=-400.0, vmax=400.0)
 _BOUNDS = {"N_HI": (1e12, 1e17), "v": (-200.0, 200.0), "b_HI": (2.0, 60.0)}
 
 # (pixel velocity in km/s, bad sigma, flux the loader left there). Core + both wings,
@@ -50,7 +50,7 @@ BAD = ((-180.0, np.inf, 0.0), (-25.0, np.nan, 7.0), (5.0, 0.0, np.nan),
 
 def _absorber(v, logN, b):
     return build_voigt_absorber(
-        line_tempnames=["LyA"], z=0.0,
+        line_tempnames=["HI_1215"], z=0.0,
         broadening_spec={"kind": "per_ion_total", "b_initial": {"HI": b}},
         N_initial={"HI": 10.0 ** logN}, v_initial=v, bounds=_BOUNDS)
 
@@ -75,7 +75,7 @@ def _case(lsf_kind, marginal):
     sigma = np.full_like(WAVE, 0.02)
     flux = clean + np.random.default_rng(5).normal(0.0, sigma)
 
-    lam0 = float(WINDOWS.catalog.lookup("LyA").lam0_aa)
+    lam0 = float(WINDOWS.catalog.lookup("HI_1215").lam0_aa)
     v_pix = (WAVE / lam0 - 1.0) * C_KMS
     idx = np.array([int(np.argmin(np.abs(v_pix - v))) for v, _, _ in BAD])
     flux_bad, sigma_bad = flux.copy(), sigma.copy()
@@ -87,7 +87,7 @@ def _case(lsf_kind, marginal):
     # the same window with a +-1 km/s hole at each bad pixel (pixels are ~5 km/s apart)
     edges = [-400.0] + [x for i in sorted(idx) for x in (v_pix[i] - 1.0, v_pix[i] + 1.0)] + [400.0]
     carved = LineWindowSet(windows=(LineWindow(
-        tempname="LyA", z=0.0,
+        tempname="HI_1215", z=0.0,
         velocity_ranges_kms=tuple(zip(edges[0::2], edges[1::2]))),))
     keep = np.asarray(WINDOWS.to_pixel_mask(WAVE), bool)
     keep[idx] = False

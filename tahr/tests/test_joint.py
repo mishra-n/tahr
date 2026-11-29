@@ -39,7 +39,7 @@ _BOUNDS = {"N": (1e10, 1e18), "v": (-80.0, 80.0), "T": (1e3, 1e6), "b_other": (0
 
 def _absorber(v=0.0, logN_HI=14.3, logN_OVI=13.9):
     return build_voigt_absorber(
-        line_tempnames=["LyA", "LyB", "OVI_1"], z=0.0,
+        line_tempnames=["HI_1215", "HI_1025", "OVI_1031"], z=0.0,
         broadening_spec={"kind": "thermal", "T_initial": 2e4, "b_other_initial": 12.0},
         N_initial={"HI": 10.0 ** logN_HI, "OVI": 10.0 ** logN_OVI}, v_initial=v,
         bounds=_BOUNDS)
@@ -54,11 +54,11 @@ def _chan_wave(phase=0.0):
 
 
 def _win_ref():
-    return LineWindowSet.uniform(tempnames=["LyA"], z=0.0, vmin=-500.0, vmax=500.0)
+    return LineWindowSet.uniform(tempnames=["HI_1215"], z=0.0, vmin=-500.0, vmax=500.0)
 
 
 def _win_chan():
-    return LineWindowSet.uniform(tempnames=["LyB", "OVI_1"], z=0.0, vmin=-500.0, vmax=500.0)
+    return LineWindowSet.uniform(tempnames=["HI_1025", "OVI_1031"], z=0.0, vmin=-500.0, vmax=500.0)
 
 
 def _piece(wave, rest, coefs, vdom=(-600.0, 600.0)):
@@ -83,7 +83,7 @@ def _observe(view, wave, noise, seed):
 
 
 def _three_dataset_truth(dv_a=12.0, dv_b=-20.0, shared=False, lsf=True):
-    """ref (LyA, no offset) + two overlapping channels A, B (LyB + O VI)."""
+    """ref (HI_1215, no offset) + two overlapping channels A, B (HI_1025 + O VI)."""
     wr, wa, wb = _ref_wave(), _chan_wave(0.0), _chan_wave(0.5)
     if lsf:
         lsfs = (build_gaussian_lsf(wr, _win_ref(), fwhm_kms=16.0),
@@ -210,7 +210,7 @@ def test_disjoint_split_reproduces_single_spectrum():
     w_all = np.concatenate([wc, wr])
     cont_ref = ContinuumMosaic(pieces=(_piece(wr, _LYA, (1.02, 0.99, 1.01, 0.98, 1.0)),))
     cont_ch = ContinuumMosaic(pieces=(_piece(wc, _LYB, (1.03, 0.98, 1.02, 0.99, 1.01)),))
-    win_ch = LineWindowSet.uniform(tempnames=["LyB"], z=0.0, vmin=-500.0, vmax=500.0)
+    win_ch = LineWindowSet.uniform(tempnames=["HI_1025"], z=0.0, vmin=-500.0, vmax=500.0)
     single = AbsorptionPipeline(
         absorbers=(_absorber(),),
         continuum=ContinuumMosaic(pieces=cont_ch.pieces + cont_ref.pieces), lsf=IdentityLSF())
@@ -378,10 +378,10 @@ def test_plot_joint_line_panels_overlays_every_covering_dataset(tmp_path):
     from tahr import plot_joint_line_panels
 
     truth, spectra, windows = _three_dataset_truth()
-    fig = plot_joint_line_panels(truth, spectra, windows, tempnames=["LyA", "LyB", "OVI_1"],
+    fig = plot_joint_line_panels(truth, spectra, windows, tempnames=["HI_1215", "HI_1025", "OVI_1031"],
                                  z=0.0, bin_by=3, save_path=str(tmp_path / "j.png"))
     axes = fig.axes
-    # LyA: ref only; LyB and O VI: both channels
+    # HI_1215: ref only; HI_1025 and O VI: both channels
     assert [len(ax.get_legend().get_texts()) for ax in axes[:3]] == [1, 2, 2]
     assert (tmp_path / "j.png").exists()
 

@@ -216,8 +216,8 @@ def test_fit_polynomial_continuum_too_few_points_raises():
 
 def test_normalize_around_lines_line_driven():
     z = 0.0
-    c1 = CATALOG.lookup("NaI_1").lam0_aa
-    c2 = CATALOG.lookup("NaI_2").lam0_aa
+    c1 = CATALOG.lookup("NaI_5891").lam0_aa
+    c2 = CATALOG.lookup("NaI_5897").lam0_aa
     wave = np.linspace(min(c1, c2) - 10.0, max(c1, c2) + 10.0, 4000)
     level = 1000.0 + 0.5 * (wave - wave.mean())
 
@@ -228,9 +228,9 @@ def test_normalize_around_lines_line_driven():
     flux = level * absorb(c1) * absorb(c2)
     sp = Spectrum.from_arrays(wave, flux, np.full_like(wave, 10.0))
     norm = sp.normalize_around_lines(
-        ["NaI_1", "NaI_2"], z=z, pad_kms=300.0, exclude_half_kms=120.0, degree=2
+        ["NaI_5891", "NaI_5897"], z=z, pad_kms=300.0, exclude_half_kms=120.0, degree=2
     )
-    # continuum ≈ 1 away from the cores (+250 km/s off NaI_1, outside ±120)
+    # continuum ≈ 1 away from the cores (+250 km/s off NaI_5891, outside ±120)
     tl = c1 * (1.0 + 250.0 / C_KMS)
     i = int(np.argmin(np.abs(norm.wave_aa - tl)))
     assert abs(norm.flux[i] - 1.0) < 0.02
@@ -241,12 +241,12 @@ def test_normalize_around_lines_line_driven():
 
 def test_normalize_around_lines_no_continuum_pixels_raises():
     z = 0.0
-    c = CATALOG.lookup("NaI_1").lam0_aa
+    c = CATALOG.lookup("NaI_5891").lam0_aa
     wave = np.linspace(c - 5.0, c + 5.0, 2000)
     sp = Spectrum.from_arrays(wave, np.full_like(wave, 1000.0), np.full_like(wave, 5.0))
     # exclude_half >= pad -> no line-free pixels left
     with pytest.raises(ValueError, match="continuum"):
-        sp.normalize_around_lines(["NaI_1"], z=z, pad_kms=100.0, exclude_half_kms=200.0)
+        sp.normalize_around_lines(["NaI_5891"], z=z, pad_kms=100.0, exclude_half_kms=200.0)
 
 
 # --- Spectrum.from_fits_table -------------------------------------------------

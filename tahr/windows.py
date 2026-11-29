@@ -140,8 +140,8 @@ class LineWindowSet:
 
             {'redshifts': [
                 {'label': 'Main', 'z': 0.5717,
-                 'lines': ['LyA', 'LyB', ...],
-                 'vrange': {'LyA': [(-500*u.km/u.s, 500*u.km/u.s)], ...}},
+                 'lines': ['HI_1215', 'HI_1025', ...],
+                 'vrange': {'HI_1215': [(-500*u.km/u.s, 500*u.km/u.s)], ...}},
                 ...
             ]}
 

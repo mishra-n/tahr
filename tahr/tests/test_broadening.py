@@ -32,7 +32,7 @@ from tahr.bijectors import bounded
 from tahr.fit import _apply_absorber_freezes, _flatten_trainable
 
 T0, B_OTHER0 = 1.8e4, 9.0
-LINES = ["LyA", "CIV_1", "OVI_1"]          # masses ~1, 12, 16 amu
+LINES = ["HI_1215", "CIV_1548", "OVI_1031"]          # masses ~1, 12, 16 amu
 N_INIT = {"HI": 1e14, "CIV": 1e13, "OVI": 1e13}
 
 
@@ -129,7 +129,7 @@ def test_turbfrac_freeze_b_freezes_both():
 
 def test_turbfrac_explicit_init_form():
     a = build_voigt_absorber(
-        line_tempnames=["LyA"], z=0.0,
+        line_tempnames=["HI_1215"], z=0.0,
         broadening_spec={"kind": "turb_frac", "b_ref_initial": 22.0,
                          "f_turb_initial": 0.4, "ref_mass_amu": 1.008},
         N_initial={"HI": 1e14}, bounds={"b_ref": (1.0, 80.0)})
@@ -146,7 +146,7 @@ def _thermal_pipe(specs, bounds=None):
     """(T, b_other, v) triples -> a 3-ion pipeline using ThermalBroadening."""
     from tahr import AbsorptionPipeline, IdentityLSF, build_voigt_absorber
     bounds = bounds or {"T": (1e3, 1e6), "b_other": (0.0, 30.0), "v": (-100.0, 100.0)}
-    lines = ["LyA", "OI_1", "FeII_15", "NaI_1"]
+    lines = ["HI_1215", "OI_1355", "FeII_1144", "NaI_5891"]
     n_init = {"HI": 1e18, "OI": 1e14, "FeII": 1e14, "NaI": 1e11}
     absorbers = tuple(
         build_voigt_absorber(
@@ -215,7 +215,7 @@ def test_pipeline_to_turbfrac_refuses_a_frozen_broadening():
     from tahr import AbsorptionPipeline, IdentityLSF, build_voigt_absorber
     from tahr.broadening import pipeline_to_turbfrac
     a = build_voigt_absorber(
-        line_tempnames=["LyA", "OI_1"], z=0.0,
+        line_tempnames=["HI_1215", "OI_1355"], z=0.0,
         broadening_spec={"kind": "thermal", "T_initial": 1e4, "b_other_initial": 10.0},
         N_initial={"HI": 1e18, "OI": 1e14}, v_initial=0.0,
         bounds={"T": (1e3, 1e6), "b_other": (0.0, 30.0)}, freeze=("T",))
@@ -228,7 +228,7 @@ def test_pipeline_to_turbfrac_passes_through_turbfrac_absorbers():
     from tahr import AbsorptionPipeline, IdentityLSF, build_voigt_absorber
     from tahr.broadening import pipeline_to_turbfrac
     a = build_voigt_absorber(
-        line_tempnames=["LyA", "OI_1"], z=0.0,
+        line_tempnames=["HI_1215", "OI_1355"], z=0.0,
         broadening_spec={"kind": "turb_frac", "b_ref_initial": 15.0, "f_turb_initial": 0.3},
         N_initial={"HI": 1e18, "OI": 1e14}, v_initial=0.0)
     pipe = AbsorptionPipeline(absorbers=(a,), continuum=None, lsf=IdentityLSF())

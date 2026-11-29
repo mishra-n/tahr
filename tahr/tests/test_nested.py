@@ -28,7 +28,7 @@ _BOUNDS = {"N_HI": (1e12, 1e16), "v": (-150.0, 150.0), "b_ref": (2.0, 50.0)}
 
 def _mk(logN, v, freeze=("v",)):
     return build_voigt_absorber(
-        line_tempnames=["LyA"], z=0.0,
+        line_tempnames=["HI_1215"], z=0.0,
         broadening_spec={"kind": "turb_frac", "b_ref_initial": 14.0,
                          "f_turb_initial": 0.7},
         N_initial={"HI": 10.0 ** logN}, v_initial=v, bounds=_BOUNDS,
@@ -45,7 +45,7 @@ def _problem(n_absorbers=1):
     sigma = np.full_like(wave, 0.02)
     flux = np.asarray(truth(jnp.asarray(wave))) + rng.normal(0, sigma)
     spectrum = Spectrum.from_arrays(wave, flux, sigma)
-    windows = LineWindowSet.uniform(tempnames=["LyA"], z=0.0, vmin=-350.0, vmax=350.0)
+    windows = LineWindowSet.uniform(tempnames=["HI_1215"], z=0.0, vmin=-350.0, vmax=350.0)
     return truth, spectrum, windows
 
 

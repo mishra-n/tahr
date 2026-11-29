@@ -21,11 +21,11 @@ jax.config.update("jax_enable_x64", True)
 
 WAVE = np.linspace(1208.0, 1223.0, 900)
 SIGMA = 0.02
-WIN = LineWindowSet.uniform(tempnames=["LyA"], z=0.0, vmin=-300.0, vmax=300.0)
+WIN = LineWindowSet.uniform(tempnames=["HI_1215"], z=0.0, vmin=-300.0, vmax=300.0)
 
 
 def _pipe(N):
-    a = build_voigt_absorber(line_tempnames=["LyA"], z=0.0, broadening_spec={"kind": "frozen", "b_kms": 20.0},
+    a = build_voigt_absorber(line_tempnames=["HI_1215"], z=0.0, broadening_spec={"kind": "frozen", "b_kms": 20.0},
                              N_initial={"HI": float(N)}, v_initial=0.0,
                              bounds={"N_HI": (1e8, 1e17), "v": (-50.0, 50.0)}, freeze=("v",))
     lsf = build_gaussian_lsf(WAVE, WIN, fwhm_kms=18.0, pad_mode="constant")

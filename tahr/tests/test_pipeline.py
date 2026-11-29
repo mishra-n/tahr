@@ -32,7 +32,7 @@ def test_empty_pipeline_returns_ones():
 
 def test_absorber_only_pipeline():
     absorber = build_voigt_absorber(
-        line_tempnames=["LyA"],
+        line_tempnames=["HI_1215"],
         z=0.0,
         broadening_spec={"kind": "thermal", "T_initial": 1e4, "b_other_initial": 10.0},
         N_initial={"HI": 1e14},
@@ -68,7 +68,7 @@ def test_continuum_only_pipeline():
 def test_full_pipeline_combination():
     spec = _spectrum()
     absorber = build_voigt_absorber(
-        line_tempnames=["LyA"],
+        line_tempnames=["HI_1215"],
         z=0.0,
         broadening_spec={"kind": "thermal", "T_initial": 1e4, "b_other_initial": 10.0},
         N_initial={"HI": 1e14},
@@ -82,7 +82,7 @@ def test_full_pipeline_combination():
         anchor_edges=True,
         init="unity",
     )
-    windows = LineWindowSet.uniform(tempnames=["LyA"], z=0.0, vmin=-300.0, vmax=300.0)
+    windows = LineWindowSet.uniform(tempnames=["HI_1215"], z=0.0, vmin=-300.0, vmax=300.0)
     lsf = build_instrument_lsf(spec.wave_aa, windows)
     pipeline = AbsorptionPipeline(
         absorbers=(absorber,), continuum=ContinuumMosaic(pieces=(piece,)), lsf=lsf
@@ -96,7 +96,7 @@ def test_full_pipeline_combination():
 
 def test_pipeline_differentiable():
     absorber = build_voigt_absorber(
-        line_tempnames=["LyA"],
+        line_tempnames=["HI_1215"],
         z=0.0,
         broadening_spec={"kind": "thermal", "T_initial": 1e4, "b_other_initial": 10.0},
         N_initial={"HI": 1e14},
@@ -116,7 +116,7 @@ def test_pipeline_differentiable():
 
 def test_pipeline_jit_matches_eager():
     absorber = build_voigt_absorber(
-        line_tempnames=["LyA"],
+        line_tempnames=["HI_1215"],
         z=0.0,
         broadening_spec={"kind": "thermal", "T_initial": 1e4, "b_other_initial": 10.0},
         N_initial={"HI": 1e14},
@@ -130,14 +130,14 @@ def test_pipeline_jit_matches_eager():
 
 def test_multiple_absorbers_sum_tau():
     a1 = build_voigt_absorber(
-        line_tempnames=["LyA"],
+        line_tempnames=["HI_1215"],
         z=0.0,
         broadening_spec={"kind": "thermal", "T_initial": 1e4, "b_other_initial": 15.0},
         N_initial={"HI": 5e13},
         v_initial=-30.0,
     )
     a2 = build_voigt_absorber(
-        line_tempnames=["LyA"],
+        line_tempnames=["HI_1215"],
         z=0.0,
         broadening_spec={"kind": "thermal", "T_initial": 1e4, "b_other_initial": 20.0},
         N_initial={"HI": 1e14},

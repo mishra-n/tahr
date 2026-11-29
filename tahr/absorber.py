@@ -390,7 +390,7 @@ def build_voigt_absorber(
     Parameters
     ----------
     line_tempnames : sequence of str
-        Tempnames (e.g. ``["LyA", "LyB", "OVI_1"]``) to include in this absorber. All
+        Tempnames (e.g. ``["HI_1215", "HI_1025", "OVI_1031"]``) to include in this absorber. All
         must be present in ``catalog``.
     z : float
         Absorber redshift. Static — not a fitted parameter (use ``v`` for offsets).

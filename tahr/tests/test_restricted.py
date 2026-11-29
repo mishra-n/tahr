@@ -136,8 +136,8 @@ def test_likelihood_pixels_outside_every_chunk(pad):
     """The LSF built from a SUBSET of the fit windows: likelihood pixels in no chunk
     pass through as 1.0 (0 in a column), exactly as on the full grid."""
     wave = _lya_wave()
-    w_all = LineWindowSet.uniform(tempnames=["LyA"], z=0.0, vmin=-500.0, vmax=500.0)
-    w_lsf = LineWindowSet.uniform(tempnames=["LyA"], z=0.0, vmin=-150.0, vmax=150.0)
+    w_all = LineWindowSet.uniform(tempnames=["HI_1215"], z=0.0, vmin=-500.0, vmax=500.0)
+    w_lsf = LineWindowSet.uniform(tempnames=["HI_1215"], z=0.0, vmin=-150.0, vmax=150.0)
     lsf = build_gaussian_lsf(wave, w_lsf, fwhm_kms=25.0, grouping_delta_aa=0.2,
                              pad_mode=pad)
     cont = _piece(wave, (1.03, 0.98, 1.02, 0.99, 1.01))
@@ -158,7 +158,7 @@ def test_likelihood_pixels_outside_every_chunk(pad):
 
 def test_wave_offsets_shift_tau_only():
     wave = _lya_wave()
-    win = LineWindowSet.uniform(tempnames=["LyA"], z=0.0, vmin=-500.0, vmax=500.0)
+    win = LineWindowSet.uniform(tempnames=["HI_1215"], z=0.0, vmin=-500.0, vmax=500.0)
     lsf = build_gaussian_lsf(wave, win, fwhm_kms=20.0)
     off = build_wave_offset("blue_dv", 1200.0, 1215.0, dv_init=7.0)
     from tahr import ContinuumMosaic
@@ -177,7 +177,7 @@ def test_wave_offsets_shift_tau_only():
 
 def test_plan_declines_what_it_does_not_cover(monkeypatch):
     wave = _lya_wave()
-    win = LineWindowSet.uniform(tempnames=["LyA"], z=0.0, vmin=-500.0, vmax=500.0)
+    win = LineWindowSet.uniform(tempnames=["HI_1215"], z=0.0, vmin=-500.0, vmax=500.0)
     lsf = build_gaussian_lsf(wave, win, fwhm_kms=20.0)
     sel = np.flatnonzero(win.to_pixel_mask(wave))
     assert build_restricted_plan(lsf, wave, sel) is not None

@@ -18,9 +18,9 @@ from tahr import (
 
 
 def _synthetic_lya(N=1e14, b_other=12.0, v=-20.0, T=1e4, n=2000, noise=0.02, seed=0):
-    """Generate a synthetic LyA absorption spectrum on a 1212-1220 Å grid."""
+    """Generate a synthetic HI_1215 absorption spectrum on a 1212-1220 Å grid."""
     true_absorber = build_voigt_absorber(
-        line_tempnames=["LyA"],
+        line_tempnames=["HI_1215"],
         z=0.0,
         broadening_spec={"kind": "thermal", "T_initial": T, "b_other_initial": b_other},
         N_initial={"HI": N},
@@ -39,14 +39,14 @@ def test_simple_lya_fit_converges():
     spectrum, true_abs = _synthetic_lya(N=1e14, b_other=15.0, v=-25.0, noise=0.02)
     # Init at noticeably off guesses
     init_absorber = build_voigt_absorber(
-        line_tempnames=["LyA"],
+        line_tempnames=["HI_1215"],
         z=0.0,
         broadening_spec={"kind": "thermal", "T_initial": 1e4, "b_other_initial": 10.0},
         N_initial={"HI": 1e13},
         v_initial=0.0,
     )
     pipeline = AbsorptionPipeline(absorbers=(init_absorber,), continuum=None, lsf=IdentityLSF())
-    windows = LineWindowSet.uniform(tempnames=["LyA"], z=0.0, vmin=-300.0, vmax=300.0)
+    windows = LineWindowSet.uniform(tempnames=["HI_1215"], z=0.0, vmin=-300.0, vmax=300.0)
     result = least_squares_fit(pipeline, spectrum, windows, max_steps=200)
     assert result.converged or result.n_steps > 0  # at least made progress
     from tahr.bijectors import log_bounded
@@ -65,7 +65,7 @@ def test_fit_recovers_velocity_offset_within_3sigma():
     np.random.seed(1)
     spectrum, _ = _synthetic_lya(N=5e14, b_other=15.0, v=-40.0, noise=0.01, n=3000)
     init_absorber = build_voigt_absorber(
-        line_tempnames=["LyA"],
+        line_tempnames=["HI_1215"],
         z=0.0,
         broadening_spec={"kind": "thermal", "T_initial": 1e4, "b_other_initial": 15.0},
         N_initial={"HI": 1e14},
@@ -73,7 +73,7 @@ def test_fit_recovers_velocity_offset_within_3sigma():
         bounds={"v": (-200.0, 200.0)},
     )
     pipeline = AbsorptionPipeline(absorbers=(init_absorber,), continuum=None, lsf=IdentityLSF())
-    windows = LineWindowSet.uniform(tempnames=["LyA"], z=0.0, vmin=-300.0, vmax=300.0)
+    windows = LineWindowSet.uniform(tempnames=["HI_1215"], z=0.0, vmin=-300.0, vmax=300.0)
     result = least_squares_fit(pipeline, spectrum, windows, max_steps=200)
     summary = physical_summary(result)
     v_entry = summary["absorber_0_v"]
@@ -85,14 +85,14 @@ def test_fit_runs_under_time_budget():
     """5000-pixel, ~5-parameter problem should complete in <5 s on CPU (spec §6.11)."""
     spectrum, _ = _synthetic_lya(N=1e14, b_other=15.0, v=-20.0, noise=0.02, n=5000)
     init_absorber = build_voigt_absorber(
-        line_tempnames=["LyA"],
+        line_tempnames=["HI_1215"],
         z=0.0,
         broadening_spec={"kind": "thermal", "T_initial": 1e4, "b_other_initial": 10.0},
         N_initial={"HI": 1e13},
         v_initial=0.0,
     )
     pipeline = AbsorptionPipeline(absorbers=(init_absorber,), continuum=None, lsf=IdentityLSF())
-    windows = LineWindowSet.uniform(tempnames=["LyA"], z=0.0, vmin=-300.0, vmax=300.0)
+    windows = LineWindowSet.uniform(tempnames=["HI_1215"], z=0.0, vmin=-300.0, vmax=300.0)
     t0 = time.time()
     result = least_squares_fit(pipeline, spectrum, windows, max_steps=100)
     elapsed = time.time() - t0
@@ -104,13 +104,13 @@ def test_fit_runs_under_time_budget():
 def test_physical_summary_has_expected_keys():
     spectrum, _ = _synthetic_lya()
     init_absorber = build_voigt_absorber(
-        line_tempnames=["LyA"],
+        line_tempnames=["HI_1215"],
         z=0.0,
         broadening_spec={"kind": "thermal", "T_initial": 1e4, "b_other_initial": 12.0},
         N_initial={"HI": 1e14},
     )
     pipeline = AbsorptionPipeline(absorbers=(init_absorber,), continuum=None, lsf=IdentityLSF())
-    windows = LineWindowSet.uniform(tempnames=["LyA"], z=0.0, vmin=-300.0, vmax=300.0)
+    windows = LineWindowSet.uniform(tempnames=["HI_1215"], z=0.0, vmin=-300.0, vmax=300.0)
     result = least_squares_fit(pipeline, spectrum, windows, max_steps=50)
     summary = physical_summary(result)
     assert "absorber_0_N_HI" in summary
@@ -128,14 +128,14 @@ def test_freezing_v_via_filter_fn():
 
     spectrum, _ = _synthetic_lya(N=1e14, v=-30.0, noise=0.02)
     init_absorber = build_voigt_absorber(
-        line_tempnames=["LyA"],
+        line_tempnames=["HI_1215"],
         z=0.0,
         broadening_spec={"kind": "thermal", "T_initial": 1e4, "b_other_initial": 12.0},
         N_initial={"HI": 1e14},
         v_initial=0.0,  # frozen at 0; truth was -30
     )
     pipeline = AbsorptionPipeline(absorbers=(init_absorber,), continuum=None, lsf=IdentityLSF())
-    windows = LineWindowSet.uniform(tempnames=["LyA"], z=0.0, vmin=-300.0, vmax=300.0)
+    windows = LineWindowSet.uniform(tempnames=["HI_1215"], z=0.0, vmin=-300.0, vmax=300.0)
 
     # Build a filter that marks v_raw as static (not trainable)
     filter_spec = jax.tree_util.tree_map(eqx.is_inexact_array, pipeline)
@@ -165,9 +165,9 @@ def test_straight_line_continuum_piece_fits():
     from tahr import ContinuumPrior, mosaic_from_windows
 
     spectrum, _ = _synthetic_lya(N=1e14, b_other=15.0, v=-25.0, noise=0.02)
-    windows = LineWindowSet.uniform(tempnames=["LyA"], z=0.0, vmin=-300.0, vmax=300.0)
+    windows = LineWindowSet.uniform(tempnames=["HI_1215"], z=0.0, vmin=-300.0, vmax=300.0)
     absorber = build_voigt_absorber(
-        line_tempnames=["LyA"], z=0.0,
+        line_tempnames=["HI_1215"], z=0.0,
         broadening_spec={"kind": "thermal", "T_initial": 1e4, "b_other_initial": 10.0},
         N_initial={"HI": 1e13}, v_initial=0.0,
     )
@@ -201,21 +201,21 @@ import tahr.restricted as _R  # noqa: E402
 
 
 def _chunked_case(marg, offset=True, identity=False):
-    """Two absorbers (LyA + O VI), a chunked Gaussian LSF, an optional wave offset on
+    """Two absorbers (HI_1215 + O VI), a chunked Gaussian LSF, an optional wave offset on
     the O VI window and a continuum piece per window with free knot locations."""
     from tahr import ContinuumMosaic, build_gaussian_lsf
     from tahr.tests.test_fastlike import _piece_at, _spectrum_for
     from tahr.waveoffset import build_wave_offset
     wave = np.concatenate([np.linspace(1024.0, 1040.0, 900), np.linspace(1206.0, 1225.0, 1100)])
-    windows = LineWindowSet.uniform(tempnames=["LyA", "OVI_1"], z=0.0, vmin=-400.0, vmax=400.0)
+    windows = LineWindowSet.uniform(tempnames=["HI_1215", "OVI_1031"], z=0.0, vmin=-400.0, vmax=400.0)
     lsf = IdentityLSF() if identity else build_gaussian_lsf(wave, windows, fwhm_kms=18.0)
     bounds = {"N_HI": (1e12, 1e17), "N_OVI": (1e12, 1e16), "v": (-200.0, 200.0),
               "b_ref": (2.0, 60.0)}
     tf = lambda b: {"kind": "turb_frac", "b_ref_initial": b, "f_turb_initial": 0.6}  # noqa: E731
-    a0 = build_voigt_absorber(line_tempnames=["LyA", "OVI_1"], z=0.0, broadening_spec=tf(18.0),
+    a0 = build_voigt_absorber(line_tempnames=["HI_1215", "OVI_1031"], z=0.0, broadening_spec=tf(18.0),
                               N_initial={"HI": 10 ** 14.2, "OVI": 10 ** 13.8}, v_initial=-25.0,
                               bounds=bounds)
-    a1 = build_voigt_absorber(line_tempnames=["LyA"], z=0.0, broadening_spec=tf(25.0),
+    a1 = build_voigt_absorber(line_tempnames=["HI_1215"], z=0.0, broadening_spec=tf(25.0),
                               N_initial={"HI": 10 ** 13.7}, v_initial=40.0, bounds=bounds)
     cont = ContinuumMosaic(pieces=(
         _piece_at(wave, (1.02, 0.99, 1.01, 0.98, 1.02), 1215.6701, 0.0, vdom=(-400.0, 400.0)),
@@ -429,7 +429,7 @@ def test_lm_program_frozen_value(bake, monkeypatch):
 
     def frozen_v(v1):
         a1 = build_voigt_absorber(
-            line_tempnames=["LyA"], z=0.0,
+            line_tempnames=["HI_1215"], z=0.0,
             broadening_spec={"kind": "turb_frac", "b_ref_initial": 25.0,
                              "f_turb_initial": 0.6},
             N_initial={"HI": 10 ** 13.7}, v_initial=v1, bounds=_BOUNDS, freeze=("v",))
@@ -453,7 +453,7 @@ def test_lm_program_structure_changes_build_new_programs(monkeypatch):
     least_squares_fit(pipe, spec, win, **_kw(True, max_steps=3))
     least_squares_fit(pipe, spec, win, **_kw(True, max_steps=3))
     assert len(_F._PROGRAMS) == 1
-    narrower = LineWindowSet.uniform(tempnames=["LyA", "OVI_1"], z=0.0, vmin=-300.0,
+    narrower = LineWindowSet.uniform(tempnames=["HI_1215", "OVI_1031"], z=0.0, vmin=-300.0,
                                      vmax=300.0)
     changes = [lambda: least_squares_fit(pipe, spec, narrower, **_kw(True, max_steps=3)),
                lambda: least_squares_fit(pipe, spec, win, **_kw(False, max_steps=3)),

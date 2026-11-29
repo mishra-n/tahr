@@ -41,7 +41,7 @@ def test_catalog_lyman_wavelengths():
 
 
 def test_catalog_greek_aliases_resolve():
-    """LyA ... LyO are aliases with the standard Greek meaning (LyG = Ly-gamma = 972.54)."""
+    """LyA ... LyO are aliases with the standard Greek meaning (Ly-gamma is HI_972)."""
     assert CATALOG.lookup("LyA").tempname == "HI_1215"
     assert CATALOG.lookup("LyB").tempname == "HI_1025"
     assert CATALOG.lookup("LyE").tempname == "HI_937"

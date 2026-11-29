@@ -38,7 +38,7 @@ _HI_BOUNDS = {"N_HI": (1e12, 1e18), "v": (-200., 200.), "T": (1e3, 1e6), "b_othe
 
 def _mk(z, logN, v, T, b):
     return build_voigt_absorber(
-        line_tempnames=["LyA"], z=z,
+        line_tempnames=["HI_1215"], z=z,
         broadening_spec={"kind": "thermal", "T_initial": T, "b_other_initial": b},
         N_initial={"HI": 10.0 ** logN}, v_initial=v, bounds=_HI_BOUNDS,
     )
@@ -53,7 +53,7 @@ def _one_absorber(seed=11):
     flux = np.asarray(truth(jnp.asarray(wave))) + rng.normal(0.0, sigma)
     spectrum = Spectrum.from_arrays(wave, flux, sigma)
     init = AbsorptionPipeline(absorbers=(_mk(0., 14.0, 0., 1e4, 12.),), continuum=None, lsf=IdentityLSF())
-    windows = LineWindowSet.uniform(tempnames=["LyA"], z=0.0, vmin=-400., vmax=400.)
+    windows = LineWindowSet.uniform(tempnames=["HI_1215"], z=0.0, vmin=-400., vmax=400.)
     return init, spectrum, windows
 
 
@@ -69,7 +69,7 @@ def _two_absorbers(v0, v1, logN0, logN1, seed=7):
     init = AbsorptionPipeline(
         absorbers=(_mk(0., 14.0, v0 - 5, 2.5e4, 13.), _mk(0., 14.0, v1 + 5, 2.5e4, 13.)),
         continuum=None, lsf=IdentityLSF())
-    windows = LineWindowSet(windows=(LineWindow("LyA", 0.0, ((-400., 400.),), "a"),))
+    windows = LineWindowSet(windows=(LineWindow("HI_1215", 0.0, ((-400., 400.),), "a"),))
     return init, spectrum, windows
 
 
@@ -145,7 +145,7 @@ def test_velocity_ordering_specific_subset():
     init = AbsorptionPipeline(
         absorbers=(_mk(0., 14.0, -55., 2.5e4, 13.), _mk(0., 14.0, 5., 2.5e4, 13.),
                    _mk(0., 14.0, 55., 2.5e4, 13.)), continuum=None, lsf=IdentityLSF())
-    windows = LineWindowSet(windows=(LineWindow("LyA", 0.0, ((-400., 400.),), "a"),))
+    windows = LineWindowSet(windows=(LineWindow("HI_1215", 0.0, ((-400., 400.),), "a"),))
     mc = mcmc_fit(init, spectrum, windows, ordering=[VelocityOrder([0, 2])],
                   n_walkers=28, n_steps=300, burn=80, seed=0, progress=False)
     v0 = mc.samples_physical["absorber_0_v"].reshape(-1)
@@ -187,7 +187,7 @@ def test_auto_velocity_ordering_grouping_rules():
 
     # frozen v is excluded
     frozen = build_voigt_absorber(
-        line_tempnames=["LyA"], z=0.,
+        line_tempnames=["HI_1215"], z=0.,
         broadening_spec={"kind": "thermal", "T_initial": 2e4, "b_other_initial": 12.},
         N_initial={"HI": 1e14}, bounds=_HI_BOUNDS, freeze=("v",))
     p3 = AbsorptionPipeline(absorbers=(a0, frozen), continuum=None, lsf=_ILSF())
@@ -204,7 +204,7 @@ def test_column_ordering_enforced():
 
 
 def _one_absorber_identified(seed=19):
-    """Single LyA absorber with T frozen: every sampled param is data-identified
+    """Single HI_1215 absorber with T frozen: every sampled param is data-identified
     (the free single-ion T is a non-identifiable ridge — wrong for controller
     tests, which need a problem that genuinely converges)."""
     rng = np.random.default_rng(seed)
@@ -212,7 +212,7 @@ def _one_absorber_identified(seed=19):
 
     def mk(logN, v, b):
         return build_voigt_absorber(
-            line_tempnames=["LyA"], z=0.,
+            line_tempnames=["HI_1215"], z=0.,
             broadening_spec={"kind": "thermal", "T_initial": 1.5e4, "b_other_initial": b},
             N_initial={"HI": 10.0 ** logN}, v_initial=v, bounds=_HI_BOUNDS,
             freeze=("T",))
@@ -224,7 +224,7 @@ def _one_absorber_identified(seed=19):
     spectrum = Spectrum.from_arrays(wave, flux, sigma)
     init = AbsorptionPipeline(absorbers=(mk(14.0, -10., 12.),), continuum=None,
                               lsf=IdentityLSF())
-    windows = LineWindowSet.uniform(tempnames=["LyA"], z=0.0, vmin=-400., vmax=400.)
+    windows = LineWindowSet.uniform(tempnames=["HI_1215"], z=0.0, vmin=-400., vmax=400.)
     return init, spectrum, windows
 
 

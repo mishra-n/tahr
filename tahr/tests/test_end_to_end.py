@@ -28,27 +28,27 @@ def _generate_synthetic_spectrum(seed=42):
     z = 0.5
 
     abs1 = build_voigt_absorber(
-        line_tempnames=["LyA", "LyB"],
+        line_tempnames=["HI_1215", "HI_1025"],
         z=z,
         broadening_spec={"kind": "thermal", "T_initial": 1e4, "b_other_initial": 15.0},
         N_initial={"HI": 1e14},
         v_initial=-30.0,
     )
     abs2 = build_voigt_absorber(
-        line_tempnames=["LyA", "LyB"],
+        line_tempnames=["HI_1215", "HI_1025"],
         z=z,
         broadening_spec={"kind": "thermal", "T_initial": 1e4, "b_other_initial": 20.0},
         N_initial={"HI": 5e13},
         v_initial=20.0,
     )
 
-    # Wavelength grid covering both LyA (z=0.5 → 1823 Å) and LyB (z=0.5 → 1538.6 Å)
+    # Wavelength grid covering both HI_1215 (z=0.5 → 1823 Å) and HI_1025 (z=0.5 → 1538.6 Å)
     wave = np.linspace(1500.0, 1850.0, 6000)
     sigma = 0.02 * np.ones_like(wave)
 
-    # Continuum: mild slope across LyA at z=0.5 (observed center ≈ 1823 Å)
+    # Continuum: mild slope across HI_1215 at z=0.5 (observed center ≈ 1823 Å)
     cont_signal = 1.0 + 0.02 * (wave - 1675.0) / 100.0
-    # Add a small bump near LyA
+    # Add a small bump near HI_1215
     cont_signal += 0.01 * np.exp(-((wave - 1823.0) / 200.0) ** 2)
 
     # Generate model
@@ -57,7 +57,7 @@ def _generate_synthetic_spectrum(seed=42):
         continuum=None,
         lsf=build_instrument_lsf(
             wave,
-            LineWindowSet.uniform(tempnames=["LyA", "LyB"], z=z, vmin=-500.0, vmax=500.0),
+            LineWindowSet.uniform(tempnames=["HI_1215", "HI_1025"], z=z, vmin=-500.0, vmax=500.0),
             cos_lifetime_position=4,
         ),
     )
@@ -74,7 +74,7 @@ def test_end_to_end_two_component_lya_lyb_fit():
 
     # Build the fit model with reasonable initial guesses (within 1 dex of N, 50% of b, ±10 km/s of v)
     init_abs1 = build_voigt_absorber(
-        line_tempnames=["LyA", "LyB"],
+        line_tempnames=["HI_1215", "HI_1025"],
         z=z,
         broadening_spec={"kind": "thermal", "T_initial": 1e4, "b_other_initial": 12.0},
         N_initial={"HI": 5e13},  # truth: 1e14
@@ -87,7 +87,7 @@ def test_end_to_end_two_component_lya_lyb_fit():
         },
     )
     init_abs2 = build_voigt_absorber(
-        line_tempnames=["LyA", "LyB"],
+        line_tempnames=["HI_1215", "HI_1025"],
         z=z,
         broadening_spec={"kind": "thermal", "T_initial": 1e4, "b_other_initial": 15.0},
         N_initial={"HI": 8e13},  # truth: 5e13
@@ -100,7 +100,7 @@ def test_end_to_end_two_component_lya_lyb_fit():
         },
     )
 
-    # Continuum piece around LyA. Domain matches the fit-mask extent so the cubic
+    # Continuum piece around HI_1215. Domain matches the fit-mask extent so the cubic
     # spline knots are all anchored by data. Fit mask is widened to include
     # continuum pixels in the line wings — those pin down the continuum and prevent
     # the N/continuum degeneracy from biasing toward a low-continuum local minimum.
@@ -114,7 +114,7 @@ def test_end_to_end_two_component_lya_lyb_fit():
         anchor_edges=True,
         init="local_upper",
     )
-    windows = LineWindowSet.uniform(tempnames=["LyA", "LyB"], z=z, vmin=-600.0, vmax=600.0)
+    windows = LineWindowSet.uniform(tempnames=["HI_1215", "HI_1025"], z=z, vmin=-600.0, vmax=600.0)
     lsf = build_instrument_lsf(spectrum.wave_aa, windows, cos_lifetime_position=4)
     pipeline = AbsorptionPipeline(
         absorbers=(init_abs1, init_abs2),
