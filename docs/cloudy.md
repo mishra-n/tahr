@@ -257,79 +257,95 @@ with contours at the observed columns and cloud-size contours), `plot_grid_map_p
 
 ## Abundance patterns: the extension point
 
-An element-dependent abundance pattern (for example, a dust-depletion pattern, or any other
-non-solar abundance model) attaches to a phase as `Phase(abundance_pattern=pattern)`. A
-pattern can shift the interpolated columns of each element, add its own sampled
-parameters, priors and derived quantities, and change the reference element of the phase.
-tahr ships no patterns; the hook is a protocol (`tahr.cloudy.patterns.AbundancePattern`),
-so any object with the right methods works:
+An element-dependent abundance pattern attaches to a phase as
+`Phase(abundance_pattern=pattern)`. Examples are a group of elements whose abundances move
+together, a nucleosynthetic template, or a depletion sequence whose amplitude is fitted. A
+pattern can shift the interpolated columns of each element, add its own sampled parameters,
+prior terms and derived quantities, and change the reference element of the phase. tahr
+ships no patterns. The hook is two protocols in `tahr.cloudy.patterns` (`AbundancePattern`
+and `BoundPattern`, also exported from `tahr.cloudy`); any object with the right attributes
+and methods works, and nothing needs to inherit from them.
+
+The pattern itself is attached to the phase. Make it immutable (a frozen dataclass works
+well): a `Phase` is frozen and can be shared between models.
 
 | Member | Called | Returns |
 |---|---|---|
-| `reference` | when the phase is built | an element that replaces `Phase.reference`, or `None` |
-| `validate(phase)` | when the phase is built | raises `ValueError` for an inconsistent phase |
-| `offset_name(label, element)` | naming free offsets | a parameter name, or `None` for the default `{label}_[X/ref]` |
-| `spec_entries()` | `Phase.to_dict()` | a dict merged into the saved phase specification |
-| `bind(phase, interp, *, offset_index, first_index)` | when the `CloudModel` is built | a bound pattern, below |
+| `reference` | first, when the `Phase` is built | an element that replaces `Phase.reference`, or `None` |
+| `validate(phase)` | next, before the phase's own checks | raises `ValueError` for an inconsistent phase |
+| `offset_name(label, element)` | when naming the phase's free offsets | a parameter name, or `None` for the default `{label}_[X/ref]` |
+| `spec_entries()` | in `Phase.to_dict()` | JSON-serialisable entries merged into the saved phase specification |
+| `bind(phase, interp, *, offset_index, first_index)` | when the `CloudModel` is built | a bound pattern |
 
-The bound pattern is compiled against one phase. `full` is the model's `(B, n_full)`
-parameter matrix and the pattern's own parameters are its columns from `first_index` on,
-in `param_names` order.
+The bound pattern is compiled against one phase and one interpolator (species order, solar
+scale). `full` is always the model's full `(B, n_full)` parameter matrix with ties applied;
+`offset_index` maps each element with a free offset to its column, and the pattern's own
+parameters are the columns from `first_index` on.
 
-| Member | Role |
+| Member | Role, and where it runs |
 |---|---|
-| `param_names`, `param_bounds` | the pattern's parameters, sampled as `{label}_{name}` after the phase's axes and offsets |
-| `apply(logN, full)` | returns the shifted columns; applied before the free and fixed offsets |
-| `log_prior_terms(full)` | yields `(B,)` arrays added to the log prior, in order |
-| `derived(full, logZ)` | a dict of derived quantities that replaces the default `[X/H]` block, or `None` to keep it |
-| `prior_notes()` | `{parameter name: text}` appended to `prior_spec()` |
+| `param_names`, `param_bounds` | the pattern's parameters, sampled as `{label}_{name}` right after the phase's axes and free offsets; may be empty |
+| `apply(vals, full)` | in `predict`: returns new columns from the interpolated `vals` `(B, n_species)`, before the phase's free and fixed offsets are added and before phases are summed |
+| `log_prior_terms(full)` | in `log_prior`: yields `(B,)` arrays, added after the box, inequality, offset and log U priors and before the length priors |
+| `derived(full, logZ)` | in `derived` (grids with a `logZ` axis): an ordered dict that takes the place of the phase's default `[X/H]` entries, or `None` to keep them |
+| `prior_notes()` | in `prior_spec()`: `{full parameter name: note}`, appended to that parameter's entry (start the note with `" x "`) |
 
-<!-- illustrative -->
+Saved results store `spec_entries()` as plain data; tahr never rebuilds a pattern from a
+saved result, so code that needs the pattern again must construct it.
+
+A pattern that shifts a group of elements by one sampled amount, with a Gaussian prior:
+
 ```python
-import numpy as np
-from tahr.cloudy import Phase
+from dataclasses import dataclass
+
+from tahr.cloudy import AbundancePattern, Phase
 from tahr.cloudy.species import element_of
 
-class SharedOffset:
-    """One sampled offset `[g/ref]` shared by a group of elements."""
-    reference = None
-
-    def __init__(self, elements, bounds=(-1.0, 1.0)):
-        self.elements, self.bounds = tuple(elements), bounds
+@dataclass(frozen=True)
+class SharedShift:
+    """One sampled dex shift `{label}_shift` shared by `elements`, with a Gaussian prior."""
+    elements: tuple = ("C", "O")
+    bounds: tuple = (-1.0, 1.0)
+    mu: float = 0.0
+    sigma: float = 0.5
+    reference: str | None = None
 
     def validate(self, phase):
-        if any(el in phase.offsets for el in self.elements):
-            raise ValueError("an element of the group also has its own free offset")
+        if any(el in phase.offsets or el in phase.fixed_offsets for el in self.elements):
+            raise ValueError("an element of the group also has its own offset")
 
     def offset_name(self, label, element):
         return None
 
     def spec_entries(self):
-        return {"shared_offset": {"elements": list(self.elements), "bounds": list(self.bounds)}}
+        return {"shared_shift": {"elements": list(self.elements), "bounds": list(self.bounds)}}
 
     def bind(self, phase, interp, *, offset_index, first_index):
-        mask = np.array([element_of(ion) in self.elements for ion in interp.species], float)
-        return _BoundShared(mask, first_index, self.bounds)
+        return _BoundSharedShift(self, phase.label, interp, first_index)
 
-class _BoundShared:
-    param_names = ("[g/ref]",)
+class _BoundSharedShift:
+    param_names = ("shift",)
 
-    def __init__(self, mask, col, bounds):
-        self.mask, self.col, self.param_bounds = mask, col, (tuple(bounds),)
+    def __init__(self, pattern, label, interp, column):
+        self.pattern, self.label, self.j = pattern, label, column
+        self.param_bounds = (pattern.bounds,)
+        self.mask = np.array([float(element_of(ion) in pattern.elements) for ion in interp.species])
 
-    def apply(self, logN, full):
-        return logN + full[:, self.col, None] * self.mask
+    def apply(self, vals, full):
+        return vals + full[:, self.j][:, None] * self.mask[None, :]
 
     def log_prior_terms(self, full):
-        return ()
+        yield -0.5 * ((full[:, self.j] - self.pattern.mu) / self.pattern.sigma) ** 2
 
     def derived(self, full, logZ):
-        return None
+        return None                                  # keep the default [X/H] entries
 
     def prior_notes(self):
-        return {}
+        return {f"{self.label}_shift": f" x Normal({self.pattern.mu:g}, {self.pattern.sigma:g})"}
 
-phase = Phase("c0", abundance_pattern=SharedOffset(("C", "O")))
+shifted = CloudModel(interp, [Phase("c0", abundance_pattern=SharedShift())], obs=obs)
+print(isinstance(SharedShift(), AbundancePattern), shifted.param_names)
+print(shifted.prior_spec()["c0_shift"])
 ```
 
 A pattern with its own data or parameters can live in a separate module; `tahr.cloudy`
