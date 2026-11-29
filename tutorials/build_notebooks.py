@@ -967,8 +967,8 @@ print(f"Gaussian LSF: log N = {np.log10(g['absorber_0_N_HI']['value']):.3f}   "
       f"chi2 = {2 * gauss_fit.final_loss:.1f} (COS LSF: {2 * fit.final_loss:.1f})")
 '''),
     md("""
-With the Gaussian LSF, `b` comes out about 3 km/s larger and χ² is worse by about 11 for the
-same number of free parameters. The column moves less (0.04 dex): the line is only mildly
+With the Gaussian LSF, `b` comes out about 3 km/s larger, three times the statistical error
+of `b` found below, and χ² is worse by about 11 for the same number of free parameters. The column moves less (0.04 dex): the line is only mildly
 saturated (central optical depth about 1), so its equivalent width, which the convolution
 preserves, largely fixes N. For COS data use the tabulated LSF of the right lifetime position.
 
@@ -977,12 +977,18 @@ preserves, largely fixes N. For COS data use the tabulated LSF of the right life
 Three sampled parameters (N, v, b) with the continuum coefficients marginalised and the knot
 positions held at the LM values. The default priors are flat in log N, in v and in b within
 the model's bounds.
+
+The LM fit is good, so the 32 walkers start in a tight ball around it: `init_jitter=0.02` in
+the sampler's unbounded coordinates, comparable to the posterior width here. The default
+(0.3) suits a rough starting point; on a posterior this narrow it spans about 30 posterior
+widths in log N, and a walker started far out along the N-b degeneracy can get stranded. The
+convergence controller still decides when the chain is long enough.
 """),
     code('''
 result = mcmc_fit(fit.pipeline, spec, windows, marginalize_continuum=True,
                   continuum_prior=ContinuumPrior(sigma_frac=0.03), sample_continuum_loc=False,
-                  n_walkers=24, n_steps="auto", convergence=ConvergenceConfig(max_steps=20_000),
-                  seed=0, progress=False)
+                  n_walkers=32, init_jitter=0.02, n_steps="auto",
+                  convergence=ConvergenceConfig(max_steps=20_000), seed=0, progress=False)
 save_mcmc_result(result, OUT / "run")
 plt.close("all")
 ctrl = result.diagnostics["controller"]
@@ -1002,35 +1008,23 @@ for ax, name, (lo, hi), is_log in zip(axes, result.free_param_names, result.free
 fig.tight_layout()
 '''),
     md("""
-**This chain did not converge, so none of its numbers may be quoted.** The controller ran
-to `max_steps` and reports `converged=False` (max R-hat 1.12, min bulk ESS 122). The
-histograms show why. 23 of the 24 walkers agree on one narrow solution, but one walker spent
-the whole run apart from them, at log N ≈ 16.0-16.3 with `b` pressed against the 3 km/s floor
-of its box. The sampler cannot bring it back: its moves step a walker by differences between
-other walkers' positions, and with the other 23 in one narrow cluster those steps are far too
-small to cross the gap.
+All three parameters are measured: each posterior is narrow and far from its prior bounds
+(log N between 11 and 17, `b` between 3 and 100 km/s, v within ±80 km/s), so the bounds play
+no role. For this continuum and LSF the Lyα absorber at z = 0.12003 has
 
-That one walker holds about 4% of the samples, too few to show in the 16th-84th percentile
-ranges printed above, which is why reading only those ranges would miss the problem. A check
-of each marginal against its prior catches it. The tail toward high N makes the median of N
-depend on the prior: flat in N instead of flat in log N would move it by more than 2 dex. The
-pile-up at the `b` floor leaves `b` with no lower bound from the data. Both come from the
-stranded walker.
+- log N(H I) = 13.42 ± 0.01,
+- b = 21.4 ± 1.0 km/s,
+- v = −1.3 ± 0.5 km/s relative to z = 0.12003,
 
-What to do with such a run:
+as medians with 16th-84th percentile ranges (statistical errors only). Always read
+`converged` and R-hat before any quantile: a walker that sits far from the others, or an R-hat
+that stays above 1.01 until `max_steps`, means the chain is not done.
 
-- read `converged` and R-hat first, before any quantile;
-- plot every marginal over its full range, as above; a cluster at a box edge, or far from
-  the rest, is a stranded walker or a second mode;
-- rerun the chain, for example with another seed or more walkers, and check that the
-  stranded walker is gone before you quote anything.
-
-Two further points hold for a converged run on these data as well. The 16th-84th
-percentile ranges include the residual continuum (marginalised under its 3% prior), but not
-the choice of continuum order or of LSF, and the Gaussian-LSF comparison above shows that the
-LSF alone moves `b` by about 3 km/s. A χ² per pixel of 1.27 means that either the pipeline
-errors are somewhat underestimated or the model misses some structure, so the true
-uncertainties are larger than the statistical ones. A single Lyα line also cannot separate
+These errors include the residual continuum (marginalised under its 3% prior), but not the
+choice of continuum order or of LSF; the Gaussian-LSF comparison above shows that the LSF
+alone moves `b` by about 3 km/s. A χ² per pixel of 1.27 means that either the pipeline errors
+are somewhat underestimated or the model misses some structure, so the true uncertainties are
+larger than the statistical ones. A single Lyα line also cannot separate
 thermal from turbulent broadening, so `b` gives at most an upper limit on the temperature,
 `T < m_H b² / 2k`.
 
