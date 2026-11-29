@@ -23,6 +23,7 @@ import sys
 import tempfile
 import time
 import traceback
+import types
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -54,7 +55,10 @@ def run_blocks(files) -> int:
         blocks = list(code_blocks(path))
         if not blocks:
             continue
-        ns: dict = {"__name__": "__docs__"}
+        # a registered module, so code that looks itself up in sys.modules (dataclasses) works
+        module = types.ModuleType("__docs__")
+        sys.modules["__docs__"] = module
+        ns = module.__dict__
         with tempfile.TemporaryDirectory() as tmp:
             os.chdir(tmp)
             try:

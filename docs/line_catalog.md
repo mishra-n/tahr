@@ -13,7 +13,6 @@ them, again truncated: `NI_1200.7` and `NI_1200.2`, `HI_915.8` and `HI_915.3`. O
 published a name does not change: a line added later that collides with an existing one
 takes the decimals, and the existing name stays.
 
-<!-- illustrative -->
 ```python
 from tahr import CATALOG
 
@@ -42,17 +41,21 @@ The Greek names of the H I Lyman series are accepted as aliases everywhere a nam
 | `LyE` (ε) | `HI_937` | `LyK` (κ) | `HI_919` | `LyO` (ο) | `HI_915.3` |
 
 Code and saved configurations should use the canonical names; results always report them.
+`CATALOG.aliases` lists every alias with its canonical name. The aliases come from the
+tables in `tahr/data/aliases/` (columns `alias,tempname,status,note`).
 
 ## Adding transitions
 
-<!-- illustrative -->
 ```python
 CATALOG.extend([{"tempname": "ArI_1048", "ion": "ArI", "element_symbol": "Ar",
                  "lam0_aa": 1048.2199, "gamma_hz": 4.94e8, "f": 0.263, "mass_amu": 39.948}])
 ```
 
-`LineCatalog.extend(rows)` adds your own transitions, with the same columns as
-`lines.csv`; follow the naming rule above. `build_voigt_absorber`, `LineWindowSet` and the
+`LineCatalog.extend(rows)` adds your own transitions to the catalog in place; `rows` is a
+DataFrame or a list of mappings with the columns of `lines.csv`. Follow the naming rule
+above. A row that repeats an existing transition under its own name is skipped, and a name
+that already denotes a different transition is an error. Everything built from `CATALOG`
+afterwards sees the new lines. `build_voigt_absorber`, `LineWindowSet` and the
 LSF builders take a `catalog=` argument when you keep a separate catalog. The catalog's
 atomic data (wavelengths, oscillator strengths, damping constants) are those of the bundled
 table; check the values that matter for your analysis against your preferred compilation.
