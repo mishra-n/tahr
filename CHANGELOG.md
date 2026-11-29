@@ -1,0 +1,38 @@
+# Changelog
+
+tahr follows semantic versioning in spirit: while the version is 0.x, interfaces can change
+between minor versions. Changes that break existing scripts are listed under "Changed".
+
+## 0.2.0 (unreleased)
+
+First public release preparation.
+
+### Added
+
+- Site configuration (`tahr.config`): the Cloudy executable and data directory, the grid
+  store, protected directories and the COS NUV LSF table are resolved from function
+  arguments, environment variables or `~/.config/tahr/config.ini`, with errors that name
+  every way to set a missing value.
+- Bundled package data: the line catalog, alias tables, and the COS FUV (lifetime positions
+  1-4), STIS E230M/G230M and FUSE LSF kernels ship with the package. Optical-echelle LSFs
+  (MIKE, HIRES, X-shooter) and the COS NUV LSF read user-supplied tables (`table=`).
+- Line aliases: Greek Lyman names (`LyA`, `LyB`, `LyG`, `LyD`, ...) resolve to canonical
+  names; `LineCatalog.canonical` and `LineCatalog.extend`.
+- Cloudy abundance-pattern extension point: `Phase(abundance_pattern=...)` with the
+  `tahr.cloudy.patterns.AbundancePattern` protocol.
+- Packaging extras: `mcmc`, `nested`, `fast`, `cloudy`, `notebooks`, `all`, `dev`.
+- Documentation (`docs/`), executed tutorials (`tutorials/`), and agent files (`AGENTS.md`,
+  `CLAUDE.md`, `skills/`).
+
+### Changed
+
+- Line names are now `<Ion>_<wavelength>` everywhere (`HI_1215`, `CIV_1548`, `NI_1200.7`),
+  replacing the earlier mixed scheme; see [docs/line_catalog.md](docs/line_catalog.md). In
+  the earlier scheme the Greek names `LyD` and `LyG` were swapped (`LyD` was 972 Å); as
+  aliases they now follow the standard convention (`LyG` = `HI_972`, `LyD` = `HI_949`).
+- Site-specific paths are no longer built into the package; see the configuration above.
+
+## 0.1.0
+
+Internal development version: JAX Voigt forward model, Levenberg-Marquardt fitting, emcee
+sampling, nested sampling, profile likelihoods and the Cloudy layer.
