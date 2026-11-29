@@ -536,13 +536,13 @@ Reading the figure against the priors:
 - **Measured**: both columns, both velocities and both `b_ref`. Each posterior is narrow and
   sits far from both edges of its box, so moving an edge would not change it. These may be
   quoted as median and 16th-84th percentile range: log N(H I) = 14.17 ± 0.01 and
-  13.59 ± 0.01, `b_ref` = 24.2 ± 0.5 and 18.1 ± 0.8 km/s, v = −30.1 ± 0.4 and
+  13.59 ± 0.01, `b_ref` = 24.2 ± 0.5 and 18.1 ± 0.8 km/s, v = −30.2 ± 0.4 and
   +29.7 ± 0.6 km/s (input values 14.2 and 13.6, 23.5 and 18.6 km/s, −30 and +30 km/s). A
   rerun gives slightly different last digits: the sampler is seeded, but floating-point
   reductions on several threads are not bit-reproducible.
 - **Unconstrained**: both `f_turb`. The posterior fills its whole box [0, 1] with the shape of
   the flat prior. Lyα and Lyβ of one ion fix the total Doppler parameter but cannot split it
-  into thermal and turbulent parts; the quantiles printed above (about 0.17-0.83) describe the
+  into thermal and turbulent parts; the quantiles printed above (about 0.16-0.82) describe the
   prior, not the gas, and must not be quoted.
 
 This is the general pattern: whenever a combination of parameters is constrained and the
@@ -766,7 +766,7 @@ ax.legend(fontsize=8);
 '''),
     md("""
 Under the log prior the posterior runs flat down to the floor, and its 95.45th percentile
-moves from 10.87 to 11.10 when the floor is raised from 10⁸ to 10¹⁰ cm⁻²: it is a property of
+moves from 10.84 to 11.08 when the floor is raised from 10⁸ to 10¹⁰ cm⁻²: it is a property of
 the box, not of the data. The linear-prior limit (11.24) is not; moving its floor changes
 nothing because a half-Gaussian starting at zero has no mass to lose there. The log-prior
 numbers also come out *lower* than the honest limit: the log prior piles mass at small
@@ -1333,12 +1333,17 @@ print(obs.describe())
 ## 4. The ionization model
 
 One `Phase` samples `logZ`, `lognH` and `logNHI` inside the grid box, which is therefore the
-prior: flat in each, over the grid's range.
+prior: flat in each, over the grid's range. `fit_cloudy` first locates the best point of the
+box (a Sobol scan refined by a local optimisation) and starts the walkers in a small ball
+around it (`init_jitter=0.05` in the sampler's unbounded coordinates). A wide starting ball
+can strand a walker in a low-probability pocket of the piecewise-linear interpolated surface;
+the differential-evolution moves then cannot bring it back, and the convergence controller
+reports `converged=False`. Always read that flag.
 """),
     code('''
 interp = GridInterpolator(grid, species=obs.ions(), fixed={"z": z})
 model = CloudModel(interp, [Phase("c0")], obs=obs)
-res = fit_cloudy(model, obs, n_steps="auto", seed=0, progress=False)
+res = fit_cloudy(model, obs, n_steps="auto", init_jitter=0.05, seed=0, progress=False)
 save_cloudy_result(res, OUT / "cloudy", obs=obs)
 print(f"converged={res.converged}, {res.n_walkers} walkers x {res.n_steps} steps; prior boxes:")
 for name, (lo, hi) in zip(res.free_param_names, res.free_param_bounds):
