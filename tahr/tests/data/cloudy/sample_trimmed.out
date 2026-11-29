@@ -1,0 +1,73 @@
+                                                          Cloudy 22.02
+                                                         www.nublado.org
+
+                                                  PRNG seed: 0xf243b2d44a02d2e2
+
+                       **************************************22Oct14**************************************
+                       *                                                                                 *
+                       * title CGM                                                                       *
+                       * cmb redshift 0.1163                                                             *
+                       * table HM12 redshift 0.1163                                                      *
+NOTE: using modified data in hm12_galaxy.ascii.
+                       * #<<  HM12 GALAXY model    6 read.         z =          0.10                 >>> *
+                       * #<<  HM12 GALAXY model    7 read.         z =          0.12                 >>> *
+                       * #<< FINAL:       z =          0.12                                          >>> *
+                       * metals 0.1 log                                                                  *
+                       * hden -2.25 log                                                                  *
+                       * radius 30.0                                                                     *
+                       * set temperature floor 3.7                                                       *
+                       * stop column 15.5 log                                                            *
+                       * double optical depths                                                           *
+                       * set trim -20                                                                    *
+                       * save species column density last "z=0.1163Z=0.1nh=-2.25NH=15.5.col" all         *
+                       * save averages, "z=0.1163Z=0.1nh=-2.25NH=15.5.avr" last no clobber               *
+                       * save heating "z=0.1163Z=0.1nh=-2.25NH=15.5.heat" last                           *
+                       * save cooling "z=0.1163Z=0.1nh=-2.25NH=15.5.cool" last                           *
+                       * iterate to convergence                                                          *
+                       *                                                                                 *
+                       ***********************************************************************************
+
+
+
+ NOTE Setcon: continuum has zero intensity starting at  7.6615e+04 Ryd.
+   152 cells in the incident continuum have zero intensity.  Problems???
+
+           9244CellPeak1.00E+00   Lo 3.04e-09=  29.98m   Hi-Con:7.13E+06 Ryd   E(hi):7.35E+06Ryd     E(hi):     100.00 MeV
+           I(nu>1ryd):  -5.1778   Average nu:1.361E+01   I( X-ray):  -5.3256   I(BalC):  -4.1429     Phi(BalmrC):   6.9252
+           phi(1.0-1.8): 4.2219   phi(1.8-4.0):  3.629   phi(4.0-20):  2.916   phi(20--):  2.798     Ion pht flx:2.238E+04
+           I(gam ray):  -5.9661   phi(gam r):   0.4981   I(Infred):  -1.7100   Alf(ox):  -1.8523     Total inten:  -1.7082
+           U(1.0----):1.327E-04   U(4.0----):8.614E-06   T(En-Den):3.048E+00   T(Comp):2.355E+04     nuJnu(912A):9.775E-07
+           Occ(FarIR):6.327E+03   Occ(H n=6):9.606E-17   Occ(1Ryd):4.529E-23   Occ(4R):1.895E-26     Occ (Nu-hi):0.000E+00
+           Tbr(FarIR):3.042E+00   Tbr(H n=6):4.207E-13   Tbr(1Ryd):7.149E-18   Tbr(4R):1.199E-20     Tbr (Nu-hi):0.000E+00
+  
+                                                  Gas Phase Chemical Composition
+        H :  0.0000  He: -1.0000  Li: -8.5904  Be:-10.4800  B : -9.1097  C : -3.5108  N : -3.9701  O : -3.2098  F : -7.4200
+        Ne: -3.9000  Na: -5.5696  Mg: -4.3597  Al: -5.4302  Si: -4.3597  P : -6.3949  S : -4.6352  Cl: -6.6190  Ar: -5.5003
+        K : -6.7794  Ca: -5.5402  Sc: -8.7297  Ti: -6.8788  V : -7.9000  Cr: -6.2298  Mn: -6.4406  Fe: -4.4498  Co: -6.9799
+                                               Ni: -5.6496  Cu: -7.6905  Zn: -7.3001
+ 
+ ####  1  Te:5.029E+03 Hden:5.623E-03 Ne:5.817E-03 R:1.000E+30 R-R0:1.406E+16 dR:2.812E+16 NTR:  6 Htot:1.434E-28 T912: 5.88e-05###
+ Hydrogen      5.86e-02 9.41e-01 H+o/Hden 1.00e+00 6.62e-10 H-    H2 9.60e-10 2.45e-10 H2+ HeH+ 4.54e-09 Ho+ ColD 9.27e+12 1.49e+14
+ Helium        1.48e-01 8.34e-01 1.83e-02 HeI 2s3S 1.33e-11 Comp H,C 1.20e-33 2.57e-34 Fill Fac 1.00e+00 Gam1/tot 1.00e+00
+ He singlet n  1.48e-01 1.77e-18 2.48e-24 9.42e-25 1.63e-24 1.98e-24 He tripl 1.33e-11 1.19e-22 2.62e-24 2.37e-23 5.55e-24
+ Pressure      NgasTgas 6.04e+01 P(total) 8.34e-15 P( gas ) 8.34e-15 P(Radtn) 0.00e+00 Rad accl 8.61e-11 ForceMul 4.57e+02
+ Texc(La)      2.54e+03 T(I con) 3.05e+00 T(D con) 2.13e-02 T(U tot) 3.05e+00 nT (c+d) 7.42e+05 Prad/Gas 0.00e+00 Pmag/Gas 0.00e+00
+ Molecules     CH/Ctot: 1.20e-12 CH+/Ctot 1.65e-11 CO/Ctot: 2.34e-14 CO+/Ctot 3.29e-15 H2O/Otot 5.47e-22 OH/Ototl 2.53e-11
+ Lithium       4.96e-04 9.99e-01 7.62e-04 1.30e-06 Berylliu 6.02e-03 5.41e-01 4.51e-01 1.35e-03 7.09e-08 sec ion: 5.99e-19
+ Boron         4.72e-04 7.92e-01 2.01e-01 7.25e-03 1.17e-06 7.08e-12
+ Carbon        3.41e-03 7.60e-01 2.36e-01 2.21e-04 2.00e-05 2.24e-10 7.17e-16 H2O+/O   1.81e-21 OH+/Otot 1.61e-10 Hex(tot) 0.00e+00
+ Nitrogen      3.33e-02 9.24e-01 4.26e-02 1.32e-04 2.20e-06 1.62e-09 9.72e-15 1.82e-20 O2/Ototl 3.65e-15 O2+/Otot 6.12e-16
+ Oxygen        6.91e-02 8.90e-01 4.07e-02 7.32e-05 2.35e-06 7.48e-10 1.44e-11 5.06e-17 0.00e+00
+   [... trimmed for the tahr test fixture ...]
+CGM  
+
+---------------Convergence statistics---------------
+      1.44 mean iterations/state convergence
+      1.99 mean cx acceleration loops/iteration
+       1.3 mean iso convergence loops/ion solve
+         1 mean steps/chemistry solve
+         1 mean step length searches/chemistry step
+----------------------------------------------------
+
+ Cloudy ends: 33 zones, 3 iterations. (single thread) ExecTime(s) 52.73
+ [Stop in cdMain at maincl.cpp:593, Cloudy exited OK]

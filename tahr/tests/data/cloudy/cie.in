@@ -1,0 +1,15 @@
+title CGM CIE
+coronal 4.0 log
+metals -4.0 log
+hden -5.5 log
+radius 30.0
+stop column 18.0 log
+double optical depths
+set trim -20
+save species column density last "z=0.5717Z=-4nh=-5.5NH=18T=4.col" all
+save averages, "z=0.5717Z=-4nh=-5.5NH=18T=4.avr" last no clobber
+temperature, hydrogen 1 over volume
+end of averages
+save heating "z=0.5717Z=-4nh=-5.5NH=18T=4.heat" last
+save cooling "z=0.5717Z=-4nh=-5.5NH=18T=4.cool" last
+iterate to convergence

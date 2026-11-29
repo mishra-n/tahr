@@ -1,0 +1,12 @@
+title CGM
+cmb redshift 0.55
+table HM12 redshift 0.5717
+metals -0.3 log
+hden -0.2 log
+radius 30.0
+set temperature floor 3.7
+stop neutral column 14.3 log
+double optical depths
+set trim -20
+save species column density last "z=0.55Z=-0.3nh=-0.2NHI=14.3.col" all
+iterate to convergence
