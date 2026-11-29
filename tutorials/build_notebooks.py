@@ -536,13 +536,13 @@ Reading the figure against the priors:
 - **Measured**: both columns, both velocities and both `b_ref`. Each posterior is narrow and
   sits far from both edges of its box, so moving an edge would not change it. These may be
   quoted as median and 16th-84th percentile range: log N(H I) = 14.17 ± 0.01 and
-  13.59 ± 0.01, `b_ref` = 24.2 ± 0.5 and 18.1 ± 0.8 km/s, v = −30.2 ± 0.4 and
-  +29.7 ± 0.6 km/s (input values 14.2 and 13.6, 23.5 and 18.6 km/s, −30 and +30 km/s). A
-  rerun gives slightly different last digits: the sampler is seeded, but floating-point
-  reductions on several threads are not bit-reproducible.
+  13.59 ± 0.01, `b_ref` = 24.2 ± 0.5 and 18.1 ± 0.8 km/s, v = −30.1 ± 0.4 and
+  +29.7 ± 0.6 km/s (input values 14.2 and 13.6, 23.5 and 18.6 km/s, −30 and +30 km/s). The
+  chain is seeded (`seed=1`); another platform or library version can change the last
+  digits.
 - **Unconstrained**: both `f_turb`. The posterior fills its whole box [0, 1] with the shape of
   the flat prior. Lyα and Lyβ of one ion fix the total Doppler parameter but cannot split it
-  into thermal and turbulent parts; the quantiles printed above (about 0.16-0.82) describe the
+  into thermal and turbulent parts; the quantiles printed above (about 0.17-0.83) describe the
   prior, not the gas, and must not be quoted.
 
 This is the general pattern: whenever a combination of parameters is constrained and the
@@ -726,9 +726,9 @@ print(f"Si III: in-fit limit {upper_limit(res_lin, 'absorber_0_N_SiIII'):.2f} | 
       f"Fisher 2 sigma_N {np.log10(2 * sigma_N):.2f} | 2-sigma EW limit over +-60 km/s {np.log10(N_ew):.2f}")
 '''),
     md("""
-The in-fit limit, log N(Si III) < 11.24, agrees with the Fisher estimate 2σ_N to 0.01 dex:
-the sampler reproduces the half-Gaussian posterior the argument above predicts. The
-equivalent-width limit is weaker by about 0.25 dex because a box integration over ±60 km/s
+The in-fit limit, log N(Si III) < 11.23, agrees with the Fisher estimate 2σ_N (11.25) to
+0.02 dex: the sampler reproduces the half-Gaussian posterior the argument above predicts. The
+equivalent-width limit is weaker by 0.27 dex because a box integration over ±60 km/s
 weights every pixel equally, while the fit weights pixels by the line profile, a matched
 filter. Both limits are upper limits; neither gets a ±. Si II 1260 gives log N(Si II) < 11.61.
 
@@ -766,8 +766,8 @@ ax.legend(fontsize=8);
 '''),
     md("""
 Under the log prior the posterior runs flat down to the floor, and its 95.45th percentile
-moves from 10.84 to 11.08 when the floor is raised from 10⁸ to 10¹⁰ cm⁻²: it is a property of
-the box, not of the data. The linear-prior limit (11.24) is not; moving its floor changes
+moves from 10.86 to 11.08 when the floor is raised from 10⁸ to 10¹⁰ cm⁻²: it is a property of
+the box, not of the data. The linear-prior limit (11.23) is not; moving its floor changes
 nothing because a half-Gaussian starting at zero has no mass to lose there. The log-prior
 numbers also come out *lower* than the honest limit: the log prior piles mass at small
 columns and so understates what the data allow. Quote neither of them.
@@ -803,7 +803,7 @@ ax.legend(fontsize=8);
     md("""
 The profile is highest at the lowest column on the grid: the data prefer no Si III at all, and
 nothing bounds the column from below. Its one-sided 2σ crossing, log N < 11.16, agrees with the
-linear-prior 95.45th percentile (11.24) to within 0.1 dex; the small difference is the
+linear-prior 95.45th percentile (11.23) to within 0.1 dex; the small difference is the
 expected one between maximising over the other parameters and integrating over them. The
 95% crossing (11.00) is lower because it is a lower confidence level (1.64σ), not a
 different answer. Both methods give an upper limit, and neither depends on a box floor.
@@ -835,7 +835,7 @@ covers the steps a real spectrum adds to the synthetic tutorials:
 2. checking the COS lifetime position, which selects the LSF kernels;
 3. normalising the continuum around the line;
 4. fitting with the bundled COS LSF, and what a Gaussian LSF would have done instead;
-5. a posterior, and the check that the data set each number.
+5. a posterior: reading the convergence flag, and checking each marginal against its prior.
 
 The absorber is the well-known Lyα line at z ≈ 0.120 (observed at 1361.6 Å), isolated from
 Galactic lines. The spectrum (about 2 MB) is downloaded once into `mast_cache/`.
@@ -967,11 +967,10 @@ print(f"Gaussian LSF: log N = {np.log10(g['absorber_0_N_HI']['value']):.3f}   "
       f"chi2 = {2 * gauss_fit.final_loss:.1f} (COS LSF: {2 * fit.final_loss:.1f})")
 '''),
     md("""
-With the Gaussian LSF, `b` comes out about 3 km/s larger, three times the posterior width
-of `b` found below, and χ² is worse by about 11 for the same number of free parameters. The
-column moves less (0.04 dex): the line is only mildly saturated (central optical depth about
-1), so its equivalent width, which the convolution preserves, largely fixes N. For COS data use the tabulated
-LSF of the right lifetime position.
+With the Gaussian LSF, `b` comes out about 3 km/s larger and χ² is worse by about 11 for the
+same number of free parameters. The column moves less (0.04 dex): the line is only mildly
+saturated (central optical depth about 1), so its equivalent width, which the convolution
+preserves, largely fixes N. For COS data use the tabulated LSF of the right lifetime position.
 
 ## 5. Posterior
 
@@ -1003,21 +1002,36 @@ for ax, name, (lo, hi), is_log in zip(axes, result.free_param_names, result.free
 fig.tight_layout()
 '''),
     md("""
-All three parameters are measured: each posterior is narrow and far from its prior bounds
-(log N between 11 and 17, `b` between 3 and 100 km/s, v within ±80 km/s), so the bounds play
-no role. For this continuum and LSF the Lyα absorber at z = 0.12003 has
+**This chain did not converge, so none of its numbers may be quoted.** The controller ran
+to `max_steps` and reports `converged=False` (max R-hat 1.12, min bulk ESS 122). The
+histograms show why. 23 of the 24 walkers agree on one narrow solution, but one walker spent
+the whole run apart from them, at log N ≈ 16.0-16.3 with `b` pressed against the 3 km/s floor
+of its box. The sampler cannot bring it back: its moves step a walker by differences between
+other walkers' positions, and with the other 23 in one narrow cluster those steps are far too
+small to cross the gap.
 
-- log N(H I) = 13.42 ± 0.01,
-- b = 21.4 ± 1.0 km/s,
-- v = −1.3 ± 0.5 km/s relative to z = 0.12003,
+That one walker holds about 4% of the samples, too few to show in the 16th-84th percentile
+ranges printed above, which is why reading only those ranges would miss the problem. A check
+of each marginal against its prior catches it. The tail toward high N makes the median of N
+depend on the prior: flat in N instead of flat in log N would move it by more than 2 dex. The
+pile-up at the `b` floor leaves `b` with no lower bound from the data. Both come from the
+stranded walker.
 
-as medians with 16th-84th percentile ranges (a rerun changes the last digit). These are
-statistical uncertainties that include the residual continuum (marginalised under its 3%
-prior) but not the choice of continuum order or of LSF; the Gaussian-LSF comparison above
-shows that the LSF alone moves `b` by more than its statistical error. A χ² per pixel of
-1.27 means that either the pipeline errors are somewhat underestimated or the model misses
-some structure; either way the true uncertainties are somewhat larger. A single Lyα line cannot separate thermal
-from turbulent broadening, so no temperature follows from `b` beyond the upper limit
+What to do with such a run:
+
+- read `converged` and R-hat first, before any quantile;
+- plot every marginal over its full range, as above; a cluster at a box edge, or far from
+  the rest, is a stranded walker or a second mode;
+- rerun the chain, for example with another seed or more walkers, and check that the
+  stranded walker is gone before you quote anything.
+
+Two further points hold for a converged run on these data as well. The 16th-84th
+percentile ranges include the residual continuum (marginalised under its 3% prior), but not
+the choice of continuum order or of LSF, and the Gaussian-LSF comparison above shows that the
+LSF alone moves `b` by about 3 km/s. A χ² per pixel of 1.27 means that either the pipeline
+errors are somewhat underestimated or the model misses some structure, so the true
+uncertainties are larger than the statistical ones. A single Lyα line also cannot separate
+thermal from turbulent broadening, so `b` gives at most an upper limit on the temperature,
 `T < m_H b² / 2k`.
 
 Next: [06_cloudy_grids](06_cloudy_grids.ipynb). Reference for LSFs:
@@ -1378,9 +1392,9 @@ them are measured as well:
 | log n_H (cm⁻³) | −2.98 ± 0.02 | −3.0 |
 | log N(H I) (cm⁻²) | 14.95 ± 0.02 | 15.0 |
 | log U (derived) | −3.52 ± 0.02 | −3.5 |
-| log L (kpc, derived) | −0.97 ± 0.04 | |
+| log L (kpc, derived) | −0.97 ± 0.03 | |
 
-The metallicity comes out 0.07 dex (1.8σ) above its input value. It follows N(H I), which
+The metallicity comes out 0.07 dex (2.0σ) above its input value. It follows N(H I), which
 the Voigt fit measured 0.05 dex low in this noise realisation; the errors are statistical
 only. With a real grid, add the interpolation error (tutorial 06) and the systematic
 uncertainty of the ionizing background.
