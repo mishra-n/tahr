@@ -1,8 +1,8 @@
 """Fitting-mask windows.
 
-Replaces the legacy ``mask_dict`` schema with a typed, plain-float container. All
-velocity values are Python floats (km/s); the legacy dict form (with astropy Quantity
-velocities) is accepted in :meth:`LineWindowSet.from_mask_dict` for back-compat.
+A typed, plain-float container for the pixels a fit uses. All velocity values are
+Python floats (km/s); the ``mask_dict`` dictionary form (velocities as floats or astropy
+Quantities) is accepted by :meth:`LineWindowSet.from_mask_dict`.
 """
 
 from __future__ import annotations
@@ -134,7 +134,7 @@ class LineWindowSet:
 
     @classmethod
     def from_mask_dict(cls, mask_dict: Mapping, catalog: LineCatalog = CATALOG) -> "LineWindowSet":
-        """Convert the legacy ``mask_dict`` schema.
+        """Build a window set from a ``mask_dict`` dictionary.
 
         Expected shape::
 
@@ -145,7 +145,7 @@ class LineWindowSet:
                 ...
             ]}
 
-        Velocity tuples may be astropy Quantities (legacy) or plain floats (new). Line names
+        Velocity tuples may be astropy Quantities or plain floats. Line names
         in ``lines`` and in the ``vrange`` keys may be canonical names or aliases; an unknown
         name raises ``KeyError``. A line with no ``vrange`` entry gets ``(-500, 500)`` km/s.
         """

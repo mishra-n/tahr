@@ -9,7 +9,7 @@ values, centered on a rest wavelength and a velocity domain. The mosaic returns
     continuum(λ) = 1 + Σ_i piece_i.deviation(λ)
 
 so non-overlapping pieces compose additively and pieces outside their domain
-contribute zero. There is no global Const1D shim like in the legacy code.
+contribute zero.
 
 The cubic spline is implemented directly in JAX via the natural-cubic-spline
 tridiagonal system (Numerical Recipes §3.3), solved with ``jnp.linalg.solve``.
@@ -19,8 +19,7 @@ positive definite (every interior row is strictly diagonally dominant: diagonal
 strictly-increasing knot positions — and :func:`tahr.bijectors.monotone_increasing`
 guarantees that the LM optimizer always sees distinct knots.
 
-The legacy package used a cubic spline via Astropy. We deliberately avoid
-``interpax.CubicSpline`` because its construction uses ``lineax.linear_solve``
+``interpax.CubicSpline`` is deliberately not used: its construction uses ``lineax.linear_solve``
 whose backward pass produces NaN under LM at some intermediate iterates.
 """
 
@@ -70,8 +69,7 @@ def _cubic_spline_eval(
           h_{n-2} M_{n-2} + 2 h_{n-2} M_{n-1} = -6 (y_{n-1} - y_{n-2}) / h_{n-2}
 
       This matches ``scipy.interpolate.CubicSpline(..., bc_type='clamped')`` and
-      the legacy ``make_interp_spline(..., bc_type='clamped')`` (the legacy
-      Astropy continuum's choice).
+      ``scipy.interpolate.make_interp_spline(..., bc_type='clamped')``.
 
     The value in segment ``[x_i, x_{i+1}]`` with ``t = (x - x_i) / h_i`` is the
     de Boor form
@@ -215,7 +213,7 @@ class ContinuumPiece(eqx.Module):
 
     The ``bc_type`` static field selects the cubic-spline boundary condition:
     ``"natural"`` (zero second derivative at edges) or ``"clamped"`` (zero first
-    derivative at edges, matching the legacy Astropy continuum's default).
+    derivative at edges).
     """
 
     rest_wavelength_aa: float = eqx.field(static=True)

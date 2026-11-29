@@ -259,7 +259,7 @@ class JointSampleObs:
     (``n_components`` diagonal Gaussians by default), evaluated with a NumPy log-sum-exp. ``clamp`` maps a key to
     ``"upper"`` or ``"lower"``: on the free side of the training median the predicted value
     is replaced by the median, which turns a saturated or undetected ion into a flat
-    plateau (the legacy ``one_sided_mode="clamp"``). Pass ``gmm`` to reuse a fitted
+    plateau. Pass ``gmm`` to reuse a fitted
     ``sklearn.mixture.GaussianMixture``.
     """
 

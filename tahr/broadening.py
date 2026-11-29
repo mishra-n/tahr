@@ -1,6 +1,6 @@
 """Broadening models: total Doppler ``b`` per line, from thermal + non-thermal pieces.
 
-Five implementations (the first four cover the legacy package's modes):
+Five implementations:
 
 - :class:`ThermalBroadening` — shared ``T`` and ``b_other`` (the default mode).
 - :class:`GroupedThermalBroadening` — one ``T`` per named ion group, shared ``b_other``.

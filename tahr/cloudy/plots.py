@@ -174,8 +174,8 @@ def plot_grid_map(
     levels come from ``contours`` (ion -> level or levels) and/or from the observations of
     ``component`` in ``obs`` (detections as a filled 16-84% band, limits as dashed lines, flat
     ranges as a light band between dash-dotted edges).
-    ``offsets`` shifts the columns of an element by a constant dex (``{"O": +0.3}``), the
-    abundance-ratio rows of the legacy figure. Cloud-size contours ``log L/kpc`` use
+    ``offsets`` shifts the columns of an element by a constant dex (``{"O": +0.3}``), for
+    example to compare abundance ratios. Cloud-size contours ``log L/kpc`` use
     ``logNH_total``; ``length_hatch_kpc`` hatches the region where the cloud is larger.
     """
     g2 = _slice_to(grid, (x, y), fixed)
@@ -270,7 +270,7 @@ def plot_grid_map_panels(
     **kwargs,
 ):
     """Matrix of :func:`plot_grid_map` panels. ``cols=("logNHI", [15, 16, 17])`` walks an
-    axis; ``rows=("offset:O", [-0.5, 0, 0.5])`` walks an abundance offset (legacy [O/C] rows)."""
+    axis; ``rows=("offset:O", [-0.5, 0, 0.5])`` walks an abundance offset (rows of different [O/C])."""
     col_name, col_vals = cols
     row_name, row_vals = rows if rows is not None else ("", [None])
     nr, nc = len(row_vals), len(col_vals)
@@ -387,8 +387,7 @@ def plot_ratio_map(
     """Map of ``log N(num)/N(den)`` with the observed ratio as a contour.
 
     ``obs_ratio=(value, kind, sigma)`` with ``kind`` in ``det/upper/lower``; for limits
-    small arrows on the contour point towards the allowed side (the legacy
-    ``add_arrows_to_cs``). With a ``logT`` axis and a PIE grid, the PIE equilibrium
+    small arrows on the contour point towards the allowed side. With a ``logT`` axis and a PIE grid, the PIE equilibrium
     temperature track is overlaid.
     """
     g2 = _slice_to(grid, (x, y), fixed)
@@ -456,8 +455,8 @@ def plot_exclusion_map(
 
     ``x``/``y`` are parameter names of ``model`` (``"c0_lognH"``); ``fixed`` gives the other
     parameters (defaults to the centre of their boxes). Contours mark the 1/2/3-sigma
-    regions (2 d.o.f.: 2.30, 6.18, 11.83); the region beyond the last level is hatched --
-    the "ruled-out" area of the legacy plots. Cloud-size contours are overlaid from the
+    regions (2 d.o.f.: 2.30, 6.18, 11.83); the region beyond the last level is hatched as
+    ruled out. Cloud-size contours are overlaid from the
     model's derived ``{phase}_logL_kpc`` when ``phase`` is given (defaults to the first).
     """
     from .likelihood import LikelihoodTerms

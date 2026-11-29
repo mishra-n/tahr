@@ -148,7 +148,7 @@ def _read_rates(path: str | Path, kind: str) -> dict[str, float]:
     Both formats share their first four columns -- ``depth cm``, ``Temp K``, ``Htot
     erg/cm3/s``, ``Ctot erg/cm3/s`` -- and then diverge into a variable number of
     ``label fraction`` pairs, so only the leading four are read. The last zone is the one the
-    ionic columns are dominated by and the one the legacy ``full_grid.dat`` tables report.
+    ionic columns are dominated by and the one plain-text ``full_grid.dat`` tables report.
     """
     last = None
     with open(path, encoding="utf-8", errors="replace") as fh:

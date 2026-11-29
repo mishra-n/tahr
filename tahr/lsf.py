@@ -67,7 +67,7 @@ _log = logging.getLogger(__name__)
 # is unaffected -- convolution preserves it).
 COS_GRATING_SPLIT_AA = 1480.0
 
-# Legacy STIS grating rule, kept ONLY so configs written before ``stis_grating`` existed
+# Fallback STIS grating rule, kept ONLY so configs written before ``stis_grating`` existed
 # keep the code path they were validated against. It is wrong nearly everywhere it fires:
 # E230M (~1574-3111 A) and G230M (~1640-3100 A) OVERLAP, so no wavelength separates them
 # -- a STIS coadd is ONE grating, a property of the observation, not of lambda. Note that
@@ -444,7 +444,7 @@ def _build_chunks(
                 if not warned_stis_grating:
                     _log.warning(
                         "STIS chunk near %.1f A: no stis_grating given, falling back to "
-                        "the legacy '< %.0f A -> G230M' rule and picking %s. A STIS coadd "
+                        "the wavelength rule '< %.0f A -> G230M' and picking %s. A STIS coadd "
                         "is a single grating; pass stis_grating='E230M' or 'G230M'.",
                         central, STIS_GRATING_SPLIT_AA, grating,
                     )
@@ -469,8 +469,8 @@ def _build_chunks(
 
 def _merge_overlapping_chunks(chunks: list[_ChunkSpec]) -> list[_ChunkSpec]:
     """Merge chunks whose pixel ranges overlap. Overlapping chunks keep the kernel of
-    the first (lower-wavelength) one; this matches legacy behavior for the rare
-    multi-line-near-a-grating-boundary case.
+    the first (lower-wavelength) one, which matters only in the rare case of several
+    lines near a grating boundary.
     """
     if not chunks:
         return []
@@ -516,7 +516,7 @@ class InstrumentLSF(eqx.Module):
     max_chunk_len: int = eqx.field(static=True)
     chunk_indices_flat: tuple = eqx.field(static=True)
     # Over-read tail fill for the convolution. "constant" (default) fills 1.0 — correct
-    # for ≈1-normalized flux, matching legacy astropy.convolve_fft(fill_value=1). "edge"
+    # for ≈1-normalized flux, as in astropy.convolve_fft(fill_value=1). "edge"
     # replicates the last in-chunk pixel, so raw (un-normalized) flux stays at the right
     # scale at chunk edges. Both only affect chunk-edge pixels (≈2×grouping_delta from
     # any line), so the fit windows — and thus the loss — are unchanged either way.
@@ -562,8 +562,8 @@ class InstrumentLSF(eqx.Module):
             start = chunk_starts[idx]
             stop = chunk_stops[idx]
             # Static-size slice; mask out the over-read tail so the convolution at the
-            # chunk's right edge sees the continuum. "constant" -> 1.0 (legacy
-            # convolve_fft fill); "edge" -> the last in-chunk pixel value (scale-correct
+            # chunk's right edge sees the continuum. "constant" -> 1.0 (as
+            # convolve_fft(fill_value=1)); "edge" -> the last in-chunk pixel value (scale-correct
             # for raw flux).
             chunk = lax.dynamic_slice(carry_flux, (start,), (max_chunk_len,))
             chunk_len = stop - start
@@ -605,8 +605,7 @@ def _assemble_instrument_lsf(
     **CRITICAL**: kernels are padded SYMMETRICALLY so the peak stays at the
     array centre. ``jax.scipy.signal.convolve(..., mode="same")`` treats the
     kernel as centred at index ``max_klen // 2``; an asymmetric pad would shift
-    the convolved flux by ``(max_klen - L) // 2`` pixels (a real bug, found when
-    comparing against the predecessor code).
+    the convolved flux by ``(max_klen - L) // 2`` pixels.
     """
     chunks = _merge_overlapping_chunks(chunks)
     if not chunks:
@@ -683,7 +682,7 @@ def build_instrument_lsf(
         grating is read, and a mismatch raises in :func:`_load_stis_kernel`.
     stis_grating : {"E230M", "G230M"}, optional
         Which STIS grating the data was taken with. ``None`` (default) falls back to the
-        legacy ``STIS_GRATING_SPLIT_AA`` rule and logs a warning. Unlike
+        ``STIS_GRATING_SPLIT_AA`` wavelength rule and logs a warning. Unlike
         ``cos_grating_split_aa`` this is NOT a wavelength: a STIS coadd is a single
         grating, so there is nothing to split, and the two gratings' ranges overlap.
         Getting it wrong on an E230M coadd sampled at 0.0326 A/px costs ~14% in kernel
@@ -701,9 +700,8 @@ def build_instrument_lsf(
         Catalog for tempname → rest wavelength lookup. Defaults to module ``CATALOG``.
     stis_observed_wave_aa : ndarray, optional
         STIS-only observed wavelengths in Å, used to compute the pixel-scale ratio
-        that stretches STIS LSF kernels onto the observed pixel grid. This is the
-        equivalent of the legacy ``STIS_DATA_FILE`` — the *pure* STIS observation,
-        not a merged COS+STIS grid (the COS/STIS gap in a merged grid produces a
+        that stretches STIS LSF kernels onto the observed pixel grid. Pass the
+        wavelengths of the STIS observation alone, not a merged COS+STIS grid (the COS/STIS gap in a merged grid produces a
         spurious 100+ Å pixel-diff that corrupts the ratio).
 
         If ``None`` (default) and any STIS chunks are needed, the routine subsets

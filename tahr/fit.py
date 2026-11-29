@@ -366,10 +366,9 @@ def least_squares_fit(
 
     def _weights_for(spec_, wins_):
         pixel_mask = wins_.to_pixel_mask(spec_.wave_aa)
-        # Match legacy semantics: pixels with σ ≤ 0 (or NaN / inf) get weight 0,
-        # *not* a huge weight from flooring σ. Legacy uses
-        #   np.nan_to_num(1 / σ, nan=0, posinf=0, neginf=0); we use the equivalent
-        # but more direct formulation.
+        # Pixels with σ ≤ 0 (or NaN / inf) get weight 0, *not* a huge weight from
+        # flooring σ. Equivalent to np.nan_to_num(1 / σ, nan=0, posinf=0, neginf=0),
+        # written directly.
         safe_sigma = np.where(
             np.isfinite(spec_.sigma) & (spec_.sigma > 0),
             spec_.sigma,

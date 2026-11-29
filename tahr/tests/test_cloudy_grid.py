@@ -1,4 +1,4 @@
-"""IonGrid container: validation, IO, slicing, redshift selection, legacy loader."""
+"""IonGrid container: validation, IO, slicing, redshift selection, full_grid.dat loader."""
 
 from __future__ import annotations
 

@@ -3,11 +3,11 @@
 A :class:`GridSpec` is the complete, serialisable description of a Cloudy grid: the axes
 (redshift, ``log Z``, ``log n_H``, the stopping column and optionally ``log T``) plus the
 physics switches in :class:`CloudySpec`. :func:`render_input` turns one grid point into the
-text of a Cloudy input file. The text matches, byte for byte, the template of the
-predecessor grid runner, so grids made with that runner can be re-rendered and diffed
-against their stored inputs (the "golden inputs" gate).
+text of a Cloudy input file. Rendering is deterministic, so the inputs of a stored grid
+can be re-rendered and diffed byte for byte against the files on disk (the "golden
+inputs" check).
 
-Formatting rules inherited from the legacy runner (``cloudy_grid_runner.py``):
+Formatting rules:
 
 * file prefixes use ``f"{v:.4f}".rstrip("0").rstrip(".")`` -> ``NH=15``, ``nh=-2``, ``Z=-0.2``;
 * the input body uses plain ``str(float)`` -> ``stop column 15.0 log``, ``hden -2.25 log``;
@@ -53,7 +53,7 @@ _PREFIX_RE = re.compile(
 
 
 def custom_arange(start: float, stop: float, step: float, *, decimals: int = 6) -> np.ndarray:
-    """Verbatim port of the legacy axis constructor (inclusive end point, clean rounding)."""
+    """Grid axis from ``start`` to ``stop`` in steps of ``step`` (inclusive end point, clean rounding)."""
     if step <= 0:
         raise ValueError("step must be positive in custom_arange")
     values = [float(start)]
@@ -71,7 +71,7 @@ def custom_arange(start: float, stop: float, step: float, *, decimals: int = 6) 
 
 
 def format_prefix_value(value: float, digits: int = 4) -> str:
-    """Legacy prefix number format: ``15.0 -> "15"``, ``-2.25 -> "-2.25"``, ``0.1 -> "0.1"``."""
+    """Number format of file prefixes: ``15.0 -> "15"``, ``-2.25 -> "-2.25"``, ``0.1 -> "0.1"``."""
     text = f"{float(value):.{digits}f}".rstrip("0").rstrip(".")
     return "0" if text in ("", "-0") else text
 
@@ -157,8 +157,8 @@ class CloudySpec:
     """Physics and output switches shared by every point of a grid.
 
     ``uvb`` is the Cloudy ``table`` name (``"HM12"``, ``"HM05"``, ``"KS19"``) or ``None`` for
-    no background (CIE grids); ``uvb_z`` overrides the redshift passed to the table (the legacy
-    ``uvb_reference_redshift``), otherwise the point's own ``z`` is used; ``uvb_command`` is a
+    no background (CIE grids); ``uvb_z`` overrides the redshift passed to the table,
+    otherwise the point's own ``z`` is used; ``uvb_command`` is a
     verbatim replacement for the table line (``"{z}"`` is substituted) for custom SEDs.
     ``stop_column_guard_log`` adds a second ``stop column`` criterion that caps the total
     hydrogen column (and therefore the run time) of ``stop neutral column`` grids.
@@ -286,7 +286,7 @@ class GridSpec:
 
 
 def point_prefix(point: Mapping[str, float], stop: str) -> str:
-    """``z=0.1Z=0.1nh=-2.25NH=15.5[T=4.5]`` -- the legacy file prefix for one grid point."""
+    """``z=0.1Z=0.1nh=-2.25NH=15.5[T=4.5]`` -- the file prefix for one grid point."""
     label = STOP_LABEL[stop]
     axis = "logNHI" if stop == "neutral" else "logNH"
     parts = [

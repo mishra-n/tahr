@@ -219,8 +219,8 @@ def test_natural_spline_matches_scipy_for_known_curve():
 
 def test_clamped_spline_matches_scipy_for_known_curve():
     """Compare against scipy.interpolate.CubicSpline(bc_type='clamped') — i.e., zero slope
-    at both endpoints. This is the boundary condition the legacy Astropy continuum
-    uses (via make_interp_spline(bc_type='clamped'))."""
+    at both endpoints, the same boundary condition as
+    make_interp_spline(bc_type='clamped')."""
     x = jnp.linspace(0.0, 10.0, 7)
     y = jnp.sin(x)
     x_query = jnp.linspace(0.5, 9.5, 200)
@@ -718,12 +718,12 @@ def test_local_level_high_snr_unchanged():
     lo, hi = default._domain_aa()
     f90 = float(np.percentile(flux[(wave >= lo) & (wave <= hi)], 90.0))
     assert default.coef_bounds == (0.7 * f90, 1.3 * f90)
-    legacy = piece_from_spectrum(
+    explicit = piece_from_spectrum(
         spec, rest_wavelength_aa=default.rest_wavelength_aa, z=0.0,
         velocity_domain_kms=default.velocity_domain_kms, n_interior_knots=3,
         coef_bounds=(0.7 * f90, 1.3 * f90), init="local_upper", init_fallback=f90)
     np.testing.assert_array_equal(np.asarray(default.knot_coef_raw),
-                                  np.asarray(legacy.knot_coef_raw))
+                                  np.asarray(explicit.knot_coef_raw))
 
     auto = mosaic_from_windows(spec, win, scale="local", level="auto").pieces[0]
     assert auto.coef_bounds == default.coef_bounds

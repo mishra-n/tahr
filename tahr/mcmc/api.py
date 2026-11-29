@@ -150,7 +150,7 @@ def mcmc_fit(pipeline, spectrum, windows, *,
         ``MCMCResult.log_prob``, shape ``(n_walkers, n_post)``.
     n_processes : int, optional
         Pool size for ``backend="pool"`` (default: all cores). With
-        ``backend="jax"`` and a value > 1, the legacy experimental pool of JAX
+        ``backend="jax"`` and a value > 1, an experimental pool of JAX
         worker processes is used instead (slower than a single process;
         single-dataset pipelines only).
     checkpoint_fn : callable, optional

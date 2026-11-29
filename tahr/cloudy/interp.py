@@ -3,8 +3,8 @@
 :class:`MultilinearInterpolator` is a small NumPy kernel (searchsorted per axis plus the
 2^d corner weights, corner offsets precomputed once) that evaluates every species for a
 batch of points in one call; it reproduces ``scipy.interpolate.RegularGridInterpolator``
-(``method="linear"``) inside the grid and, unlike the predecessor code's interpolator
-(``fill_value=None``), never extrapolates: points outside the box come back as NaN with
+(``method="linear"``) inside the grid and, unlike ``RegularGridInterpolator`` with
+``fill_value=None``, never extrapolates: points outside the box come back as NaN with
 ``inside=False`` so the likelihood turns them into ``-inf``. A NaN corner (a cell that was
 never computed) poisons the cells around it, which is the conservative choice.
 

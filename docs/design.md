@@ -155,7 +155,7 @@ tahr core, so they run in plain processes. Inference reuses the MCMC layer's mov
 default walker count, convergence controller and diagnostics, and its box transform is the
 NumPy twin of the one used for Voigt fits.
 
-Grid inputs are rendered so that a grid produced by the predecessor code's runner can be
+Grid inputs are rendered deterministically, so the inputs of a stored grid can be
 re-rendered and compared file by file (prefix formatting, axis construction, template line
 order). Grid files store log columns floored at −30 for trimmed species, NaN for points not
 computed, and the solar scale parsed from the runs. Interpolation is multilinear in log

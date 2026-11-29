@@ -281,7 +281,7 @@ def _coerce_broadening(
         # (b_ref, f_turb): total b of the reference (default: lightest) ion mass +
         # turbulent variance fraction. Geometry-friendly twin of "thermal" — see
         # TurbFractionBroadening. Init accepts either {b_ref_initial, f_turb_initial}
-        # or the legacy {T_initial, b_other_initial} (converted exactly).
+        # or the thermal-mode {T_initial, b_other_initial} (converted exactly).
         ref_mass = spec.get("ref_mass_amu")
         if ref_mass is None:
             if not line_mass_amu:
@@ -330,7 +330,7 @@ def _coerce_broadening(
             f_init = b_other * b_other / (b_other * b_other + b_th2)
         else:
             b_ref_init, f_init = 15.0, 0.8
-        # A derived box can be much narrower than the defaults, and the legacy
+        # A derived box can be much narrower than the defaults, and the
         # {T_initial, b_other_initial} path above computes an init with no
         # knowledge of it; clip so bounded_inv never sees an out-of-range value.
         b_ref_init = min(max(b_ref_init, b_lo), b_hi)
@@ -427,11 +427,8 @@ def build_voigt_absorber(
         * ``"T"`` — all temperatures in the broadening module
         * ``"b"`` — all Doppler parameters in the broadening module
 
-        Example::
-
-            build_voigt_absorber(..., freeze=("v", "b"))
-
-        is the tahr-equivalent of the legacy ``fix_v=True, fix_b=True``.
+        Example: ``build_voigt_absorber(..., freeze=("v", "b"))`` fixes the velocity and
+        every Doppler parameter.
     """
     if not line_tempnames:
         raise ValueError("line_tempnames is empty")
@@ -522,8 +519,7 @@ def build_absorber_components(
 
     Returns one :class:`VoigtAbsorber` per entry in ``v_initials``; all share the same
     ``line_tempnames``, ``z``, broadening spec, and bounds, differing only in starting
-    velocity. This is the multi-component idiom of a single absorber system (the legacy
-    "N velocity components of one cloud"). The components are independent absorbers, so
+    velocity. This is the multi-component idiom of a single absorber system. The components are independent absorbers, so
     the returned tuple drops straight into ``AbsorptionPipeline(absorbers=...)``.
 
     To model **different line sets** (e.g. a low-ion phase and a high-ion phase), call

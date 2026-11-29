@@ -1,7 +1,7 @@
 """GridSpec: axis construction, prefixes and byte-exact Cloudy input rendering.
 
-The ``.in`` fixtures under ``tahr/tests/data/cloudy`` are verbatim copies of files the
-predecessor grid runner produced, so these tests are the golden-input gate in miniature.
+The ``.in`` fixtures under ``tahr/tests/data/cloudy`` are reference Cloudy input files, so
+these tests are the golden-input check in miniature.
 """
 
 from __future__ import annotations
@@ -26,13 +26,13 @@ from tahr.cloudy.spec import (
 FIX = Path(__file__).parent / "data" / "cloudy"
 
 
-def test_custom_arange_reproduces_legacy_axes():
+def test_custom_arange_reproduces_reference_axes():
     Z = custom_arange(-4.1, 1.2, 0.3)
     assert len(Z) == 19 and Z[-2] == 1.0 and Z[-1] == 1.2  # end point appended, last step 0.2
     assert len(custom_arange(-8, -2, 0.25)) == 25
     assert len(custom_arange(15, 25, 0.5)) == 21
     fine = custom_arange(-3, 1.3, 0.1)
-    assert len(fine) == 44 and fine[-1] == 1.3  # inclusive end point (legacy behaviour)
+    assert len(fine) == 44 and fine[-1] == 1.3  # inclusive end point
     assert not any(np.signbit(v) and v == 0 for v in fine)  # -0.0 is normalised to 0.0
     assert list(custom_arange(13.0, 19.0, 0.25)) == pytest.approx(list(np.arange(13.0, 19.01, 0.25)))
     with pytest.raises(ValueError):
@@ -69,27 +69,27 @@ def _lowz_spec(**cloudy):
     return GridSpec("lowz_test", axes, CloudySpec(**cloudy), stop="total")
 
 
-def test_render_matches_legacy_stop_column_file():
+def test_render_matches_reference_stop_column_file():
     spec = _lowz_spec(uvb="HM12", save_averages=True, save_heating_cooling=True)
     point = {"z": 0.1163, "logZ": 0.1, "lognH": -2.25, "logNH": 15.5}
     assert render_input(spec, point) == (FIX / "pie_stopcolumn.in").read_text()
 
 
-def test_render_matches_legacy_stop_neutral_file():
+def test_render_matches_reference_stop_neutral_file():
     axes = GridAxes(z=[0.55], logZ=[-0.3], lognH=[-0.2], logNHI=[14.3])
     spec = GridSpec("midz_test", axes, CloudySpec(uvb="HM12", uvb_z=0.5717, save_averages=False), stop="neutral")
     point = {"z": 0.55, "logZ": -0.3, "lognH": -0.2, "logNHI": 14.3}
     assert render_input(spec, point) == (FIX / "pie_stopneutral.in").read_text()
 
 
-def test_render_matches_legacy_constant_temperature_file():
+def test_render_matches_reference_constant_temperature_file():
     axes = GridAxes(z=[0.5717], logZ=[-0.3], lognH=[-2.1], logNHI=[13.4], logT=[4.5])
     spec = GridSpec("midz_T", axes, CloudySpec(uvb="HM12", save_averages=True), stop="neutral")
     point = {"z": 0.5717, "logZ": -0.3, "lognH": -2.1, "logNHI": 13.4, "logT": 4.5}
     assert render_input(spec, point) == (FIX / "pie_constantT.in").read_text()
 
 
-def test_render_matches_legacy_cie_file():
+def test_render_matches_reference_cie_file():
     axes = GridAxes(z=[0.5717], logZ=[-4.0], lognH=[-5.5], logNH=[18.0], logT=[4.0])
     cloudy = CloudySpec(uvb=None, include_cmb=False, cie=True, title="CGM CIE",
                         save_averages=True, save_heating_cooling=True)

@@ -109,7 +109,7 @@ def _log_tcool(ctot: float, htot: float, lognH: float, T_K: float) -> float:
 
     Net rather than gross cooling, so the zero of ``C - H`` is the photoionization equilibrium
     temperature: below it the gas is heated and a cooling time is not defined. Same convention
-    as the legacy ``log_tcool`` column.
+    as the ``log_tcool`` column of plain-text ``full_grid.dat`` tables.
     """
     net = ctot - htot
     if not (net > 0) or not (T_K > 0):
@@ -180,7 +180,7 @@ def assemble_grid(
         "stop_ok": np.zeros(shape, dtype=bool),
     }
     # Cooling/heating are optional: only grids run with save_heating_cooling have them. The
-    # names match the log_* columns of the legacy plain-text full_grid.dat tables, which
+    # names match the log_* columns of plain-text full_grid.dat tables, which
     # IonGrid.from_legacy_dat already passes through, so both kinds of grid carry the same
     # extras and downstream code need not know which it has.
     if spec.cloudy.save_heating_cooling:

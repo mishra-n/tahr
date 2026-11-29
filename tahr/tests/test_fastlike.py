@@ -1048,7 +1048,7 @@ def test_sel_lsf_matches_jax_operator(case):
                                   "dla_knots3_edge", "cgm_knots0_edge", "chunk_tail_edge"])
 def test_sel_lsf_operator_paths(case, eval_set):
     """The operator vs the full chunked LSF on the marginal spec AND on the same spec with
-    the continuum dropped (Q = every eval pixel), on both eval sets (the legacy one keeps
+    the continuum dropped (Q = every eval pixel), on both eval sets ("hull" keeps
     whole windows of overrunning chunks). "chunk_tail_edge" has likelihood rows within the
     kernel half-width of a chunk's end in "edge" mode: the fill term T_c(i) d[stop - 1]
     is nonzero there (everywhere else the windows sit well inside their chunks)."""

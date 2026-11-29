@@ -8,7 +8,7 @@ from tahr.atomic import CATALOG
 from tahr.windows import Exclude, LineWindow, LineWindowSet, _resolve_window_spec
 
 
-def test_from_mask_dict_legacy_quantity_format():
+def test_from_mask_dict_quantity_format():
     mask_dict = {
         "redshifts": [
             {

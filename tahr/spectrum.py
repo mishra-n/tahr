@@ -1,8 +1,8 @@
 """Spectrum container.
 
 A frozen dataclass holding wavelength, flux, sigma, and optional mask as plain numpy
-arrays. The flux is assumed continuum-normalized — the legacy ``createSpectrum_COS``
-pattern (``flux/continuum``, ``error/continuum``) is performed upstream by the user.
+arrays. The flux is assumed continuum-normalized: divide the flux and its error by the
+continuum (``flux/continuum``, ``error/continuum``) before building the spectrum.
 
 The two construction entry points are:
 
@@ -316,7 +316,7 @@ class Spectrum:
     def concatenate(cls, *spectra: "Spectrum") -> "Spectrum":
         """Merge several spectra onto one sorted, strictly-increasing grid.
 
-        This is the tahr equivalent of the legacy ``mergeSpectrums``: it pools
+        This pools
         data from multiple instruments (e.g. a COS UV spectrum plus a MIKE
         optical spectrum) into a single :class:`Spectrum` so one absorber
         model can be fit jointly against all of it. Pixels are pooled, sorted

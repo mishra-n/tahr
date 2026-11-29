@@ -27,7 +27,7 @@ from .spec import AXIS_ORDER
 
 __all__ = ["IonGrid", "LEGACY_AXIS_COLUMNS"]
 
-#: Column name in a legacy ``full_grid.dat`` -> tahr axis name.
+#: Column name in a plain-text ``full_grid.dat`` table -> tahr axis name.
 LEGACY_AXIS_COLUMNS: Mapping[str, str] = {
     "z": "z", "Z": "logZ", "n_H": "lognH", "NH": "logNH", "NHI": "logNHI", "T": "logT",
 }
@@ -215,8 +215,8 @@ class IonGrid:
 
     def select_z(self, z: float, *, tol: float = 0.005) -> "IonGrid":
         """Fix the redshift: interpolate inside the ``z`` axis, or accept a single-redshift
-        grid within ``tol`` of ``z``. Raises otherwise -- the legacy code silently dropped a
-        length-1 z axis and never checked it against the system, which mis-scaled n_H."""
+        grid within ``tol`` of ``z``. Raises otherwise: dropping a length-1 z axis without checking
+        it against the system's redshift would mis-scale n_H."""
         if "z" not in self.axes:
             zg = self.meta.get("z")
             if zg is not None and abs(float(zg) - z) <= tol:
@@ -274,7 +274,7 @@ class IonGrid:
         floor_log: float = -30.0,
         axis_columns: Mapping[str, str] | None = None,
     ) -> "IonGrid":
-        """Load a grid from the legacy plain-text format (whitespace table, linear ion columns).
+        """Load a grid from the plain-text ``full_grid.dat`` format (whitespace table, linear ion columns).
 
         Column mapping: ``z Z n_H NH|NHI [T]`` are axes, ``N_<ion>`` are species (linear
         cm^-2), ``N_H_total`` -> ``logNH_total``, ``T_cloudy`` (K) -> ``logT``, and any

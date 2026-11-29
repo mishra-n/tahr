@@ -5,8 +5,7 @@ relative to the abundance set in force, so to turn a grid column density into an
 ionization fraction one needs *that* abundance set. Cloudy 22.02's default is its own
 ``data/abundances/default.abn`` mix (Grevesse & Sauval 2001 with Allende Prieto 2001/2002
 C and O and Holweger 2001 N, Ne, Mg, Si, Fe: C 8.39, N 7.93, O 8.69, Ne 8.00, Si 7.54,
-Fe 7.45) -- not GASS10 and not Asplund et al. (2009), which the predecessor scripts used
-for the same purpose. The assembler therefore parses the "Gas Phase Chemical Composition"
+Fe 7.45) -- not GASS10 and not Asplund et al. (2009). The assembler therefore parses the "Gas Phase Chemical Composition"
 block that every ``.out`` file prints and stores the recovered solar table in the grid
 metadata; the tables below are fallbacks and references only.
 """

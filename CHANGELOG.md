@@ -49,5 +49,5 @@ First public release preparation.
 
 ## 0.1.0
 
-Internal development version: JAX Voigt forward model, Levenberg-Marquardt fitting, emcee
+Development version, not released: JAX Voigt forward model, Levenberg-Marquardt fitting, emcee
 sampling, nested sampling, profile likelihoods and the Cloudy layer.

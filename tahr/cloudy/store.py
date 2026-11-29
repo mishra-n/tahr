@@ -3,8 +3,8 @@
 Grids and raw Cloudy output are large. The store root is ``$TAHR_CLOUDY_GRIDS`` or the
 ``[cloudy] grids`` entry of the config file (see :mod:`tahr.config`); a grid ``<name>`` is the
 directory ``<root>/<name>/`` holding ``spec.yaml``, ``input_files/``, ``output_files/``,
-``status.jsonl`` and the assembled ``grid.npz``. Converted legacy grids sit under
-``<root>/legacy/<name>.npz``.
+``status.jsonl`` and the assembled ``grid.npz``. Grids converted from plain-text
+``full_grid.dat`` tables sit under ``<root>/legacy/<name>.npz``.
 
 The Cloudy executable and data directory are found the same way (``$CLOUDY_EXE``,
 ``$CLOUDY_DATA_PATH``, or ``[cloudy] exe`` / ``data``). ``[cloudy] protect`` (or

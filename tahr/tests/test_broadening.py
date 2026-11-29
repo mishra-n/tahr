@@ -44,7 +44,7 @@ def _thermal_abs(**kw):
 
 
 def _turbfrac_abs(**kw):
-    # legacy-init form: exact conversion from (T, b_other)
+    # thermal-mode init form: exact conversion from (T, b_other)
     return build_voigt_absorber(
         line_tempnames=LINES, z=0.0,
         broadening_spec={"kind": "turb_frac", "T_initial": T0, "b_other_initial": B_OTHER0},

@@ -831,7 +831,7 @@ class NumpyLogPosterior:
         * ``p`` in no chunk: 0. The LSF passes such a pixel through, but JAX
           scatters the column input only at chunk pixels (``model_affine_parts`` with
           ``chunk_idx = lsf.chunk_indices_flat``), so it is 0 there; twin eval pixels
-          outside every chunk (only the legacy ``eval_set="hull"`` rule's whole-window
+          outside every chunk (only the ``eval_set="hull"`` rule's whole-window
           keep for an overrunning chunk creates them) must not leak into M, and here
           they cannot.
 

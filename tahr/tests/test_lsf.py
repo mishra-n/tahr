@@ -537,11 +537,12 @@ def test_chunk_at_end_of_grid_is_convolved():
 
 
 def test_stis_grating_override_selects_e230m():
-    """``stis_grating`` must override the legacy '< 2800 A -> G230M' rule.
+    """``stis_grating`` must override the fallback '< 2800 A -> G230M' rule.
 
     That rule can never select E230M below 2800 A, yet tahr's own pixel-scale reference
-    (data/lsf/stis/of8g59020_x1d.fits) IS an E230M x1d spanning 1984.8-2820.3 A, and
-    E230M is common for near-UV STIS coadds. ``None`` must still reproduce the legacy rule
+    (data/lsf/stis/stis_e230m_pixel_scale.npz) is an E230M spectrum spanning
+    1984.8-2820.3 A, and E230M is common for near-UV STIS coadds. ``None`` must still
+    reproduce the fallback rule
     bit-for-bit so
     configs written before this keyword stay on their validated path.
     """
@@ -554,7 +555,7 @@ def test_stis_grating_override_selects_e230m():
     forced_g = build_instrument_lsf(wave, windows, stis_grating="G230M", **kw)
     forced_e = build_instrument_lsf(wave, windows, stis_grating="E230M", **kw)
 
-    # None == the legacy rule, exactly.
+    # None == the fallback rule, exactly.
     np.testing.assert_allclose(np.asarray(default.kernels), np.asarray(forced_g.kernels))
     # E230M is a genuinely different, narrower kernel (R ~ 30000 against ~ 27000 here).
     assert forced_e.kernel_lengths != forced_g.kernel_lengths

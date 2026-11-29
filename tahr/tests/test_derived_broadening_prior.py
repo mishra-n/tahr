@@ -183,7 +183,7 @@ def test_build_voigt_absorber_accepts_physical_bounds():
     f = float(bounded(br.f_turb_raw, br.f_turb_lo, br.f_turb_hi))
     assert float(turbfrac_to_T(b, f, br.ref_mass_amu)) == pytest.approx(9.547e3, rel=1e-3)
 
-    # "T" alone stays LEGACY-INERT for turb_frac: one bounds dict is routinely
+    # "T" alone stays inert for turb_frac: one bounds dict is routinely
     # shared across broadening kinds, where "T" belongs to ThermalBroadening.
     br = mk(T=(1e3, 1e6)).broadening
     assert (br.b_ref_lo, br.b_ref_hi) == (0.1, 500.0)

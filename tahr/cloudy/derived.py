@@ -1,11 +1,10 @@
 """Derived cloud quantities from (log N_H, log n_H, log T) and small cosmology helpers.
 
-All inputs and outputs are log10 unless stated; arrays broadcast. Conventions follow the
-predecessor code so results stay comparable with earlier work:
+All inputs and outputs are log10 unless stated; arrays broadcast. Conventions:
 
 * cloud length ``L = N_H / n_H`` (plane-parallel slab, in kpc);
 * cloud mass ``M = m_p N_H^3 / n_H^2`` (a cube of side ``L`` at density ``n_H``; no helium,
-  no geometric factors -- the legacy definition);
+  no geometric factors);
 * Jeans length ``L_J = sqrt(15 k_B T / (4 pi G mu m_p^2 n_H))`` with ``mu = 0.6``;
 * thermal pressure ``P/k = n_H T`` (hydrogen only; the electron/helium contribution is a
   factor ~2 that cancels in comparisons between phases);
@@ -47,7 +46,7 @@ def log_length_kpc(logNH: np.ndarray, lognH: np.ndarray) -> np.ndarray:
 
 
 def log_mass_msun(logNH: np.ndarray, lognH: np.ndarray) -> np.ndarray:
-    """``log10(M / M_sun)`` for ``M = m_p N_H^3 / n_H^2`` (the predecessor code's convention)."""
+    """``log10(M / M_sun)`` for ``M = m_p N_H^3 / n_H^2``."""
     return 3.0 * np.asarray(logNH) - 2.0 * np.asarray(lognH) + _LOG_MP_OVER_MSUN
 
 

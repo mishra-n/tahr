@@ -11,7 +11,7 @@ Differentiable Voigt-profile fitting of quasar absorption lines, with MCMC sampl
 
 ## Status
 
-Status: pre-release (0.x). Interfaces can change between versions.
+tahr is pre-release software (version 0.x). Interfaces may change between versions.
 
 ## What it does
 
@@ -58,8 +58,8 @@ pip install -e ".[mcmc]"
 | `all` | `mcmc`, `nested`, `fast` and `cloudy` |
 | `dev` | everything, plus pytest, ruff, black, isort |
 
-tahr needs Python 3.10 or newer. A CPU is all it needs. `import tahr` switches JAX to
-float64, which the Voigt evaluation and the fitter require. Details:
+tahr requires Python 3.10 or newer and runs on a CPU; no GPU is needed. `import tahr`
+switches JAX to float64, which the Voigt evaluation and the fitter require. Details:
 [docs/installation.md](docs/installation.md).
 
 ## Quickstart
@@ -127,9 +127,9 @@ Executed notebooks in [tutorials/](tutorials/), each a few minutes on a laptop C
 - [Design notes](docs/design.md)
 - [Development](docs/development.md)
 
-## Using it with Claude or other agents
+## Using tahr with AI coding agents
 
-The repository carries files that help an AI coding agent use tahr well:
+The repository includes files for AI coding agents:
 [AGENTS.md](AGENTS.md) (repository map, commands and the conventions an agent must follow;
 [CLAUDE.md](CLAUDE.md) imports it for Claude Code) and two skills in [skills/](skills/),
 `tahr-voigt-fit` (fitting absorption lines) and `tahr-cloudy` (grids and ionization
@@ -141,8 +141,8 @@ mkdir -p ~/.claude/skills
 ln -s "$PWD/skills/tahr-voigt-fit" "$PWD/skills/tahr-cloudy" ~/.claude/skills/
 ```
 
-Everything in tahr works the same without an agent: the documentation, the tutorials and
-the Python API are complete on their own.
+These files are optional. The documentation, tutorials and Python API are complete
+without them.
 
 ## Citation
 
@@ -151,12 +151,10 @@ If you use tahr, please cite Mishra et al. (2024) and Mishra et al. (2026, in pr
 - Mishra, N., Johnson, S. D., Rudie, G. C., et al. 2024, ApJ, 976, 149. "The Cosmic Ultraviolet Baryon Survey (CUBS). IX. The enriched circumgalactic and intergalactic medium around star-forming field dwarf galaxies traced by O VI absorption." [doi:10.3847/1538-4357/ad7b0a](https://doi.org/10.3847/1538-4357/ad7b0a), [arXiv:2408.11151](https://arxiv.org/abs/2408.11151)
 - Mishra, N., et al. 2026, in prep.
 
-tahr continues the VAPORS fitting code. Citation metadata is in [CITATION.cff](CITATION.cff).
+Citation metadata is in [CITATION.cff](CITATION.cff).
 
 ## Related
 
 tahr fits absorption lines in quasar spectra; [markhor](https://github.com/mishra-n/markhor) fits the galaxies around those sightlines.
 
 ## License
-
-No license has been chosen yet, so all rights are reserved for now. Contact the author if you want to use or adapt the code.
