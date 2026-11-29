@@ -85,8 +85,6 @@ def _resolve_moves(moves):
     return moves
 
 
-@dataclass(frozen=True)
-
 def _emcee_seed(seed) -> int:
     """32-bit seed for emcee's proposal generator, derived from ``mcmc_fit``'s ``seed``.
 
@@ -95,6 +93,8 @@ def _emcee_seed(seed) -> int:
     """
     return int(np.random.SeedSequence([int(seed), 0x7A4]).generate_state(1)[0])
 
+
+@dataclass(frozen=True)
 class SamplerOutput:
     """What a sampler driver returns to :func:`tahr.mcmc_fit` (y-space chain plus
     bookkeeping); converted there into an :class:`~tahr.mcmc.MCMCResult`."""
