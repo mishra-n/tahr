@@ -6,12 +6,12 @@ import jax.numpy as jnp
 import numpy as np
 
 from .axis import axis_to_raw
-from .diagnostics import compute_diagnostics
+from .diagnostics import compute_diagnostics, gate_diagnostics
 from .ordering import VelocityOrder
 from .problem import build_problem
 from .result import MCMCResult
 from .rowmap import RowMap
-from .sampler import SAMPLER_REGISTRY, default_n_walkers
+from .sampler import SAMPLER_REGISTRY, default_n_walkers, moves_label
 
 __all__ = ["mcmc_fit"]
 
@@ -77,7 +77,7 @@ def mcmc_fit(pipeline, spectrum, windows, *,
         :class:`GenericOrder` replaces the automatic choice entirely.
     sampler : str, default "emcee"
         Key into ``SAMPLER_REGISTRY``; ``"emcee"`` is the only sampler.
-    backend : {"auto", "jax", "pool"}, default "auto"
+    backend : {"auto", "jax", "pool", "threads"}, default "auto"
         How the batched log-posterior is evaluated each step; see Notes.
     n_walkers : int, optional
         Ensemble size. Default ``max(32, 2 * n_params + 2)``.
@@ -116,11 +116,14 @@ def mcmc_fit(pipeline, spectrum, windows, *,
         ``y = 0``, the middle of every unordered parameter's box.
     init_jitter : float, default 0.3
         Standard deviation of that ball in the unconstrained (logit) coordinates.
-    moves : {"de", "stretch"}, None, or emcee moves, default "de"
-        ``"de"`` is a blend of 80% ``DEMove`` and 20% ``DESnookerMove``, which
-        mixes these curved, correlated posteriors ~1.5x faster (min-ESS per
-        second) than the stretch move; ``"stretch"`` or ``None`` gives emcee's
-        default ``StretchMove``; any other value is passed to emcee unchanged.
+    moves : {"de", "de-snooker316", "stretch"}, None, or emcee moves, default "de"
+        ``"de"`` is a blend of 80% ``DEMove`` (differential evolution) and 20%
+        ``StretchMove``, which leaves fewer walkers stuck than ``DEMove`` alone. ``"de-snooker316"``
+        is the blend with 20% ``DESnookerMove`` that ``"de"`` meant before 0.2.0;
+        the snooker move of emcee <= 3.1.6 biases posteriors too narrow, so use it
+        only to reproduce an old chain. ``"stretch"`` or ``None`` gives emcee's
+        default ``StretchMove``; any other value is passed to emcee unchanged. The
+        moves used are recorded in ``diagnostics["moves"]``.
     sample_continuum_loc : bool, default True
         Sample free continuum knot locations (one ordered group per piece, on the
         physical wavelength axis). False holds them at their pipeline values.
@@ -149,7 +152,8 @@ def mcmc_fit(pipeline, spectrum, windows, *,
         Keep the post-burn log-posterior of every sample as
         ``MCMCResult.log_prob``, shape ``(n_walkers, n_post)``.
     n_processes : int, optional
-        Pool size for ``backend="pool"`` (default: all cores). With
+        Pool size for ``backend="pool"``, or number of threads for
+        ``backend="threads"`` (default: all cores). With
         ``backend="jax"`` and a value > 1, an experimental pool of JAX
         worker processes is used instead (slower than a single process;
         single-dataset pipelines only).
@@ -179,7 +183,13 @@ def mcmc_fit(pipeline, spectrum, windows, *,
     the JAX log-posterior when it is built. ``"auto"`` picks ``"pool"`` when the
     ensemble is large enough to amortize the inter-process traffic
     (``n_walkers >= 96``) and the model is twin-compatible, else ``"jax"``, with a
-    warning that names the reason when it falls back.
+    warning that names the reason when it falls back. ``"threads"`` (opt-in) evaluates
+    the twin's formulas in one compiled call on threads, with a faster and more
+    accurate Voigt function (``TAHR_FASTLIKE_VOIGT=numba`` keeps the pool's one). It
+    repeats a random sample of its evaluations with the NumPy twin while the chain runs
+    and stops with an error if they ever differ by more than rounding; the record is in
+    ``diagnostics["likelihood_check"]``. Models it does not cover use the pool, with a
+    warning.
 
     **Convergence.** With ``n_steps="auto"`` the sampler runs in windows; after
     each it estimates the autocorrelation time τ, discards ``2·τ`` as burn-in and
@@ -272,14 +282,26 @@ def mcmc_fit(pipeline, spectrum, windows, *,
             x = y_to_x(chain_post.reshape(-1, n)).reshape(ns, nwk, n)
             merged = {k: np.concatenate([prefix[k], x[:, :, i].T], axis=1)
                       for i, k in enumerate(names)}
-            return judge_merged(merged, cc, _merged_diag)
+            return judge_merged(merged, cc, _merged_diag if cc.check_spacing is None else gate_diagnostics)
     if sampler not in SAMPLER_REGISTRY:
         raise ValueError(f"unknown sampler {sampler!r}; available: {list(SAMPLER_REGISTRY)}")
 
-    if backend not in ("auto", "jax", "pool"):
-        raise ValueError(f"backend must be 'auto', 'jax' or 'pool'; got {backend!r}")
+    if backend not in ("auto", "jax", "pool", "threads"):
+        raise ValueError(f"backend must be 'auto', 'jax', 'pool' or 'threads'; got {backend!r}")
     backend_obj = None
     backend_used = "jax"
+    threads_refused = None
+    if backend == "threads":
+        from .backends import make_thread_backend     # a wrong value at the start raises LikelihoodMismatch
+        try:
+            backend_obj = make_thread_backend(problem, pipeline, spectrum, windows,
+                                              n_threads=n_processes)
+            backend_used = f"fastlike-threads({backend_obj.n_processes},voigt={backend_obj.voigt})"
+        except NotImplementedError as exc:
+            import warnings as _warnings
+            _warnings.warn(f"backend='threads': using the process pool instead — {exc}")
+            backend = "pool"
+            threads_refused = f"{type(exc).__name__}: {exc}"
     if backend == "pool" or (backend == "auto" and nw >= 96):
         try:
             from .backends import make_pool_backend
@@ -304,6 +326,8 @@ def mcmc_fit(pipeline, spectrum, windows, *,
             fx = y_to_x_rows(np.transpose(chain_post, (1, 0, 2)).reshape(-1, n))
             fr = x_to_raw_rows(fx)
             sx, sr = fx.reshape(nwk, ns, n), fr.reshape(nwk, ns, n)
+            if hasattr(backend_obj, "report"):         # what the self-check has seen up to here
+                entry = {**entry, "likelihood_check": backend_obj.report()}
             checkpoint_fn({names[i]: sx[..., i] for i in range(n)}, sr, final_y,
                           tuple(names), entry)
 
@@ -334,6 +358,11 @@ def mcmc_fit(pipeline, spectrum, windows, *,
     if out.controller is not None:
         diagnostics["controller"] = out.controller
     diagnostics["backend"] = backend_used
+    if hasattr(backend_obj, "report"):
+        diagnostics["likelihood_check"] = backend_obj.report()
+    if threads_refused is not None:
+        diagnostics["threads_refused"] = threads_refused
+    diagnostics["moves"] = moves_label(moves)
 
     # Marginalized continuum: exact conditional-posterior draws c | data, θ over a
     # thinned subset of the chain (each draw costs one forward evaluation).

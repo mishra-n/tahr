@@ -96,6 +96,7 @@ include = ["tahr*"]
     "data/lsf/fuse/*.csv",
     "data/lsf/stis/*.txt",
     "data/lsf/stis/*.npz",
+    "fastlike/voigt_table.npz",
     "data/lsf/*/*_lsf.csv",
     "tests/data/cloudy/*",
 ]

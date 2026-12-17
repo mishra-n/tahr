@@ -79,6 +79,15 @@ class ConvergenceConfig:
     burn_frac_floor : float, default 0.25
         Fraction of the stored chain discarded as burn-in while τ cannot be
         estimated yet.
+    check_spacing : float or None, default None
+        None checks after every window. A number skips the check after a window until
+        the sampling time since the last check is this many times what that check
+        cost (20 keeps checking below about 5% of the run), and computes only the R̂
+        and bulk ESS the rule uses. The rule itself is unchanged and is only looked
+        at less often, so a run can stop later than with None, never earlier. The
+        last window of a budget is always checked.
+    checkpoint_every_s : float or None, default None
+        Seconds between checkpoints; None writes one at every check.
     """
 
     window: int = 500            # true sampler steps per window
@@ -106,6 +115,8 @@ class ConvergenceConfig:
     memory_budget_gb: float = 4.0
     thin_by: int | None = None   # None -> auto from memory budget
     burn_frac_floor: float = 0.25  # fallback burn when τ is not yet estimable
+    check_spacing: float | None = None       # None: check after every window
+    checkpoint_every_s: float | None = None  # None: checkpoint at every check
 
 
 def _auto_thin(cfg: ConvergenceConfig, n_walkers: int, n_params: int) -> int:
@@ -164,7 +175,8 @@ def run_windowed(sampler, p0, cfg: ConvergenceConfig, *, param_names,
     emcee's native layout and ``burn_stored`` is in stored-step units.
 
     ``checkpoint_fn(chain_post_burn, final_y, entry)``, if given, is called after EVERY
-    window with the post-burn chain so far (same layout as the return value), the
+    window (or every ``cfg.checkpoint_every_s`` seconds) with the post-burn chain so far
+    (same layout as the return value), the
     ensemble's current state (n_walkers, n_params; y-space) and that window's history
     entry, so a caller can save a resumable checkpoint and the run can be killed at any
     time losing at most one window. A failing checkpoint is reported, never fatal.
@@ -179,11 +191,44 @@ def run_windowed(sampler, p0, cfg: ConvergenceConfig, *, param_names,
     stored = 0
     converged = False
     t0 = time.perf_counter()
+    n_windows = 0                # windows sampled, checked or not
+    since_check = check_cost = 0.0
+    last_checkpoint = t0
+
+    def save(chain, entry):
+        nonlocal last_checkpoint
+        try:
+            checkpoint_fn(chain, np.asarray(sampler.get_last_sample().coords, dtype=float),
+                          dict(entry))
+        except Exception as exc:  # noqa: BLE001 -- a checkpoint must never kill a run
+            print(f"[controller] WARNING checkpoint failed: {exc!r}", flush=True)
+        last_checkpoint = time.perf_counter()
+
+    def checkpoint_due():
+        return (cfg.checkpoint_every_s is None
+                or time.perf_counter() - last_checkpoint >= cfg.checkpoint_every_s)
 
     while stored < max_stored:
         step_now = min(window_stored, max_stored - stored)
+        t_window = time.perf_counter()
         state = sampler.run_mcmc(state, step_now, thin_by=thin, progress=progress)
         stored += step_now
+        n_windows += 1
+        t_check = time.perf_counter()
+        since_check += t_check - t_window
+        over_budget = cfg.max_wall_s is not None and t_check - t0 >= cfg.max_wall_s
+        if (cfg.check_spacing is not None and history and not over_budget and stored < max_stored
+                and since_check < cfg.check_spacing * check_cost):
+            if checkpoint_fn is not None and cfg.checkpoint_every_s is not None and checkpoint_due():
+                # the last check's burn-in as the same FRACTION of the longer chain (never less than it
+                # dropped then); tau, R-hat and ESS in the entry are those of that check
+                h = history[-1]
+                burn = -(-h["burn_stored"] * stored // h["stored_steps"])
+                save(sampler.get_chain(discard=burn),
+                     {**h, "true_steps": stored * thin, "stored_steps": stored, "burn_stored": burn,
+                      "accept": float(np.mean(sampler.acceptance_fraction)),
+                      "wall_s": time.perf_counter() - t0})
+            continue
 
         tau = _tau_max(sampler)                          # stored units
         if np.isfinite(tau):
@@ -206,12 +251,14 @@ def run_windowed(sampler, p0, cfg: ConvergenceConfig, *, param_names,
                 raise ValueError(
                     f"ConvergenceConfig.rhat_params names parameters that are not sampled: "
                     f"{missing}. Known names: {sorted(samples_named)[:8]}...")
-            sub = compute_diagnostics_fn({k: samples_named[k] for k in sel})
-            gate_rhat = sub["max_rhat"]
             rest = [k for k in samples_named if k not in set(sel)]
+            per_name = diag.get("r_hat")         # R-hat is computed per parameter: no need to redo it
+            if per_name is None:
+                per_name = {k: compute_diagnostics_fn({k: v})["max_rhat"]
+                            for k, v in samples_named.items()}
+            gate_rhat = float(max(per_name[k] for k in sel))
             if rest:
-                excluded_rhat = compute_diagnostics_fn(
-                    {k: samples_named[k] for k in rest})["max_rhat"]
+                excluded_rhat = float(max(per_name[k] for k in rest))
 
         tau_ok = np.isfinite(tau) and (stored > cfg.tau_factor * tau)
         entry = {
@@ -236,12 +283,10 @@ def run_windowed(sampler, p0, cfg: ConvergenceConfig, *, param_names,
                   + (f"  [gate R̂={gate_rhat:.3f}, excluded max R̂="
                      f"{excluded_rhat:.3f}]" if cfg.rhat_params else ""), flush=True)
 
-        if checkpoint_fn is not None:
-            try:
-                checkpoint_fn(chain, np.asarray(sampler.get_last_sample().coords, dtype=float),
-                              dict(entry))
-            except Exception as exc:  # noqa: BLE001 -- a checkpoint must never kill a run
-                print(f"[controller] WARNING checkpoint failed: {exc!r}", flush=True)
+        t_saved = time.perf_counter()
+        if checkpoint_fn is not None and (checkpoint_due() or over_budget or stored >= max_stored):
+            save(chain, entry)
+        t_saved = time.perf_counter() - t_saved          # not part of the cost of checking
 
         if merged_check_fn is not None:
             m = merged_check_fn(chain)
@@ -256,7 +301,8 @@ def run_windowed(sampler, p0, cfg: ConvergenceConfig, *, param_names,
                 stop_reason = "converged_merged"
                 break
 
-        n_windows = len(history)
+        check_cost = time.perf_counter() - t_check - t_saved
+        since_check = 0.0
         if (n_windows >= cfg.min_windows
                 and gate_rhat <= cfg.rhat_target
                 and diag["min_ess_bulk"] >= cfg.ess_target
@@ -264,7 +310,7 @@ def run_windowed(sampler, p0, cfg: ConvergenceConfig, *, param_names,
             converged = True
             stop_reason = "converged"
             break
-        if cfg.max_wall_s is not None and entry["wall_s"] >= cfg.max_wall_s:
+        if over_budget or (cfg.max_wall_s is not None and entry["wall_s"] >= cfg.max_wall_s):
             stop_reason = "wall_budget"
             if progress:
                 print(f"[controller] wall budget {cfg.max_wall_s:.0f}s reached — "
@@ -285,6 +331,8 @@ def run_windowed(sampler, p0, cfg: ConvergenceConfig, *, param_names,
         "stored_steps": final["stored_steps"],
         "burn_stored": final["burn_stored"],
         "tau_max_stored": final["tau_max_stored"],
+        "n_windows": n_windows,
+        "n_checks": len(history),
         "history": history,
     }
     return chain_post, final["burn_stored"], report

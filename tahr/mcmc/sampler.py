@@ -68,21 +68,50 @@ def _resolve_moves(moves):
     The package samples on the *smooth, unconstrained* y-space (sigmoid box +
     ordered transforms, no hard boundaries), so differential-evolution moves mix
     these curved/correlated Voigt posteriors far better than the default stretch
-    move — without the boundary-pinning that would otherwise trouble DE. The
-    blend below benchmarked at ~1.5x min-ESS/sec (and markedly better R-hat) on a
-    24-param multi-component fit vs. pure stretch.
+    move — without the boundary-pinning that would otherwise trouble DE.
 
-    Accepts ``"de"`` (the blend, default), ``"stretch"`` / ``None`` (emcee's
-    default StretchMove, for reproducing older runs), or a raw emcee moves
-    object/list which is passed through unchanged.
+    ``"de"`` is 80% ``DEMove`` + 20% ``StretchMove``, both as emcee ships them. The stretch
+    move is there for walkers far from the others, which ``DEMove`` alone can leave stuck: after
+    10,000 steps on nine real problems 12 of 1440 walkers were stuck with ``DEMove`` alone and
+    4 with this blend; intervals and autocorrelation times are the same.
+
+    It used to be 80% ``DEMove`` + 20% ``DESnookerMove``, but the snooker move of every emcee
+    release up to 3.1.6 does not leave the target distribution invariant (it divides by the
+    square root of the distance and halves the exponent of the acceptance factor; corrected in emcee's
+    repository in January 2025, not yet released). On a unit Gaussian the blend returned
+    0.87 of the true variance in 12 dimensions and 0.73 in 48; the present one returns
+    1.00. ``tests/test_moves.py`` reports when the installed emcee has a correct snooker;
+    until the blend is restored here on purpose, upgrading emcee does not change ``"de"``.
+
+    Accepts ``"de"`` (default), ``"de-snooker316"`` (the old blend, only for reproducing
+    chains made with it), ``"stretch"`` / ``None`` (emcee's default StretchMove), or a raw
+    emcee moves object/list which is passed through unchanged.
     """
     import emcee
 
     if moves == "de":
+        return [(emcee.moves.DEMove(), 0.8), (emcee.moves.StretchMove(), 0.2)]
+    if moves == "de-snooker316":
         return [(emcee.moves.DEMove(), 0.8), (emcee.moves.DESnookerMove(), 0.2)]
     if moves in (None, "stretch"):
         return None
     return moves
+
+
+def moves_label(moves) -> str:
+    """Name of the proposal that ``moves`` resolves to, e.g. ``"DEMove"`` or
+    ``"0.8*DEMove+0.2*StretchMove"``. Stored with a chain so that a continuation can tell
+    whether earlier samples came from the same sampler."""
+    resolved = _resolve_moves(moves)
+    if resolved is None:
+        return "StretchMove"
+    if not isinstance(resolved, (list, tuple)):
+        return type(resolved).__name__
+    pairs = [m if isinstance(m, tuple) else (m, 1.0) for m in resolved]
+    total = float(sum(w for _, w in pairs))
+    if len(pairs) == 1:
+        return type(pairs[0][0]).__name__
+    return "+".join(f"{w / total:g}*{type(m).__name__}" for m, w in pairs)
 
 
 def _emcee_seed(seed) -> int:
@@ -196,7 +225,7 @@ class EmceeSampler:
             t0 = time.perf_counter()
             if n_steps == "auto":
                 from .controller import ConvergenceConfig, run_windowed
-                from .diagnostics import compute_diagnostics
+                from .diagnostics import compute_diagnostics, gate_diagnostics
                 cfg = convergence or ConvergenceConfig()
 
                 def _diag(samples_named):
@@ -208,7 +237,8 @@ class EmceeSampler:
 
                 chain_post, burn_stored, report = run_windowed(
                     sampler, p0, cfg, param_names=problem.param_names,
-                    compute_diagnostics_fn=_diag, progress=progress,
+                    compute_diagnostics_fn=_diag if cfg.check_spacing is None else gate_diagnostics,
+                    progress=progress,
                     merged_check_fn=merged_check_fn, checkpoint_fn=checkpoint_fn)
                 wall = time.perf_counter() - t0
                 thin = report["thin"]

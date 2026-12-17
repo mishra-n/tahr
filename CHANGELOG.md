@@ -21,6 +21,12 @@ First public release preparation.
 - Cloudy abundance-pattern extension point: `Phase(abundance_pattern=...)` with the
   `tahr.cloudy.patterns.AbundancePattern` protocol.
 - Packaging extras: `mcmc`, `nested`, `fast`, `cloudy`, `notebooks`, `all`, `dev`.
+- `mcmc_fit(backend="threads")` (opt-in): the same log-posterior as the process pool,
+  compiled with numba and evaluated on threads, with a Voigt function that is within 1e-12
+  of the exact one. A random sample of evaluations is repeated with the NumPy reference
+  while the chain runs; see `diagnostics["likelihood_check"]`.
+- `ConvergenceConfig(check_spacing=..., checkpoint_every_s=...)` (opt-in): look at
+  convergence less often on long chains, with the same stopping rule.
 - Documentation (`docs/`), executed tutorials (`tutorials/`), and agent files (`AGENTS.md`,
   `CLAUDE.md`, `skills/`).
 
@@ -40,6 +46,12 @@ First public release preparation.
   a walker far below the others and stall convergence.
 - `mcmc_fit(seed=...)` and `fit_cloudy(seed=...)` now also seed emcee's proposals, so a chain
   is reproducible from its seed. Prior bounds clipped to the model's hard bounds now warn.
+- `moves="de"` is now 80% `DEMove` + 20% `StretchMove`, in `mcmc_fit` and `fit_cloudy`. It was 80%
+  `DEMove` + 20% `DESnookerMove`, and the snooker move of every emcee release up to 3.1.6
+  does not preserve the target distribution: on a unit Gaussian the blend returns 0.87 of the
+  true variance in 12 dimensions and 0.73 in 48, so credible intervals came out too narrow.
+  `moves="de-snooker316"` reproduces the old behaviour. The moves are recorded in
+  `diagnostics["moves"]`.
 - The MCMC diagnostics figure is titled "MCMC diagnostics" (it said "NUTS diagnostics").
 
 ### Deprecated

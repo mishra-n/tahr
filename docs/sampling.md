@@ -51,8 +51,9 @@ print(result.diagnostics["max_rhat"], result.diagnostics["min_ess_bulk"])
 
 Start from a converged LM fit: by default walkers start around the input pipeline's values
 (`init_from_pipeline=True`, scattered by `init_jitter=0.3` in the sampler's unbounded
-coordinates). The sampler moves through emcee's differential-evolution moves
-(`moves="de"`; `"stretch"` restores emcee's default). `n_walkers` defaults to
+coordinates). The sampler moves through emcee's differential-evolution and stretch moves
+(`moves="de"`, 80% `DEMove` + 20% `StretchMove`; `"stretch"` restores emcee's default). emcee's
+`DESnookerMove` is not used: in releases up to 3.1.6 it makes posteriors too narrow. `n_walkers` defaults to
 `max(32, 2 n + 2)` for `n` sampled parameters.
 
 ### How the box is sampled
@@ -166,12 +167,30 @@ attached as `result.continuum_samples`.
 |---|---|---|
 | `"jax"` | `jit(vmap(log_posterior))` in one process | small ensembles; any model |
 | `"pool"` | a process pool of single-threaded NumPy copies of the log-posterior (`tahr.fastlike`), `n_processes` workers (default: all cores) | large ensembles on many cores |
+| `"threads"` | the same log-posterior compiled with numba, on `n_processes` threads of one process | opt-in; faster than the pool, see below |
 | `"auto"` (default) | `"pool"` when `n_walkers >= 96` and the model is supported, else `"jax"` with a warning naming the reason | |
 
 The NumPy twin is checked against the JAX log-posterior when the pool is built and refuses
 models it does not represent. The pool starts workers with `fork` and falls back to
 `spawn` if fork fails; with `spawn`, scripts need the usual `if __name__ == "__main__":`
 guard. See [performance.md](performance.md).
+
+`backend="threads"` evaluates the formulas of the NumPy twin, to rounding, with one exception:
+it uses its own Voigt function, which follows the exact function to better than 1e-12
+relative (the pool's is good to about 1e-6). It repeats a random sample of its evaluations with
+the twin (and the exact Voigt function) in a separate process while the chain runs, and raises
+`LikelihoodMismatch` if they ever differ by more than rounding allows, also at the starting point.
+`diagnostics["likelihood_check"]` holds how many evaluations were compared and the largest
+difference; its `passed` is None, not True, if nothing was compared or a difference was never settled. Models it does not cover (sampled continuum coefficients, no instrument LSF) go to
+the pool with a warning, and `diagnostics["threads_refused"]` says why.
+
+On long chains the convergence check itself takes time, because it looks at the whole chain
+after every window. `ConvergenceConfig(check_spacing=20)` skips a check until the sampling time
+since the last one is 20 times what that check cost. The stopping rule does not change, so a run
+can stop a little later, never earlier. `check_spacing=0` looks after every window but computes
+only the R-hat and bulk ESS the rule uses, so a run stops exactly where it would with `None`.
+Replayed on 55 saved chains, looking less often saved about 1% of the time and made some
+runs stop later. `checkpoint_every_s` sets the time between checkpoints.
 
 ## Checkpoints and resuming
 

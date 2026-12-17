@@ -46,7 +46,7 @@ from tahr.linear_marginal import (
     model_affine_parts,
 )
 from tahr.mcmc.problem import build_problem
-from tahr.mcmc.sampler import EmceeSampler
+from tahr.mcmc.sampler import EmceeSampler, _resolve_moves
 
 _HI_BOUNDS = {"N_HI": (1e12, 1e17), "v": (-200.0, 200.0),
               "T": (1e3, 1e6), "b_other": (1.0, 80.0)}
@@ -273,7 +273,7 @@ def test_marginalized_matches_joint_sampling():
         nw, n_th + n_c,
         lambda batch: np.asarray(lp_joint_batch(jnp.asarray(batch))),
         vectorize=True,
-        moves=[(emcee.moves.DEMove(), 0.8), (emcee.moves.DESnookerMove(), 0.2)])
+        moves=_resolve_moves("de"))
     joint.run_mcmc(p0, n_steps, progress=False)
     chain_j = joint.get_chain()[burn:, :, :n_th].reshape(-1, n_th)
     xs_j = np.asarray(jax.vmap(y2x)(jnp.asarray(chain_j)))

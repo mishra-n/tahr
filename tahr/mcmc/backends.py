@@ -33,7 +33,7 @@ from ..broadening import (
 from ..lsf import InstrumentLSF
 
 __all__ = ["JitVmapBackend", "freeze_model_spec", "freeze_joint_model_spec",
-           "make_pool_backend"]
+           "make_pool_backend", "make_thread_backend"]
 
 # wofz-vs-rewofz tolerance for the build-time parity check (measured ~0.1-0.2
 # on a 22-parameter multi-ion log-posterior; generous margin, still far below any
@@ -522,14 +522,34 @@ def freeze_joint_model_spec(problem, pipeline, spectra, windows_list, *, verify=
     return spec
 
 
+def _freeze_any(problem, pipeline, spectrum, windows, verify=True):
+    from ..joint import as_dataset_lists, is_joint
+    if is_joint(pipeline):
+        spectra, wins = as_dataset_lists(pipeline, spectrum, windows)
+        return freeze_joint_model_spec(problem, pipeline, spectra, wins, verify=verify)
+    return freeze_model_spec(problem, pipeline, spectrum, windows, verify=verify)
+
+
 def make_pool_backend(problem, pipeline, spectrum, windows, *,
                       n_processes=None, verify=True):
     """freeze + pool in one call; raises NotImplementedError for unsupported shapes."""
     from ..fastlike.pool import NumpyPoolBackend
-    from ..joint import as_dataset_lists, is_joint
-    if is_joint(pipeline):
-        spectra, wins = as_dataset_lists(pipeline, spectrum, windows)
-        spec = freeze_joint_model_spec(problem, pipeline, spectra, wins, verify=verify)
-    else:
-        spec = freeze_model_spec(problem, pipeline, spectrum, windows, verify=verify)
-    return NumpyPoolBackend(spec, n_processes=n_processes)
+    return NumpyPoolBackend(_freeze_any(problem, pipeline, spectrum, windows, verify),
+                            n_processes=n_processes)
+
+
+def make_thread_backend(problem, pipeline, spectrum, windows, *, n_threads=None, voigt=None,
+                        self_check=True):
+    """The compiled likelihood of :mod:`tahr.fastlike.batch` on threads, for one or several datasets.
+
+    It is compared with the NumPy twin at ``y_init`` and two points around it before it is returned
+    (``LikelihoodMismatch`` if they differ by more than rounding), and again at random points while it runs
+    (``self_check``). Raises ``NotImplementedError`` for models it does not cover."""
+    import os
+
+    from ..fastlike.selfcheck import ThreadBackend
+    spec = _freeze_any(problem, pipeline, spectrum, windows)
+    y0 = np.asarray(problem.y_init, np.float64)
+    near = y0 + 0.3 * np.random.default_rng(0).standard_normal((2, y0.size))
+    return ThreadBackend(spec, int(n_threads or os.cpu_count() or 1), voigt=voigt,
+                         y_check=np.concatenate([y0[None], near]), self_check=self_check)

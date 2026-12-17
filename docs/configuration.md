@@ -59,5 +59,5 @@ default for that instrument. The formats are in [models.md](models.md#gaussian-a
 | Variable | Effect |
 |---|---|
 | `TAHR_CPU_DEVICES=N` | read at `import tahr`: ask XLA for `N` host CPU devices, so the JAX MCMC backend shards walkers over them with `pmap`. Must be set before tahr (or JAX) is first imported; it is ignored if `XLA_FLAGS` already sets a device count |
-| `TAHR_FASTLIKE_VOIGT` | Voigt kernel of the NumPy likelihood used by the pool backend: `auto` (default: numba if installed and it passes a self-check against `scipy.special.wofz`, else wofz), `numba` (fail if unavailable), `wofz` |
+| `TAHR_FASTLIKE_VOIGT` | Voigt kernel of the NumPy likelihood used by the pool backend: `auto` (default: numba if installed and it passes a self-check against `scipy.special.wofz`, else wofz), `numba` (fail if unavailable), `wofz`. The threads backend uses its own, more accurate function (`table`) unless this is `numba`; with `wofz` it hands over to the pool |
 | `TAHR_CONFIG` | path of the config file |

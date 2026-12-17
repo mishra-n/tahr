@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import numpy as np
 
-__all__ = ["compute_diagnostics"]
+__all__ = ["compute_diagnostics", "gate_diagnostics"]
 
 
 def compute_diagnostics(samples_named, *, accept_prob, num_warmup, prior_spec,
@@ -61,3 +61,24 @@ def compute_diagnostics(samples_named, *, accept_prob, num_warmup, prior_spec,
         "max_rhat": float(max(r_hat.values())) if r_hat else float("nan"),
         "min_ess_bulk": float(min(ess_bulk.values())) if ess_bulk else float("nan"),
     }
+
+
+def gate_diagnostics(samples_named):
+    """Only what the stopping rule reads: ``r_hat`` and ``ess_bulk`` per parameter with their
+    ``max_rhat`` and ``min_ess_bulk``, equal to :func:`compute_diagnostics`' values.
+
+    Same ArviZ estimators, without the tail ESS and Monte Carlo errors that ``az.summary`` also
+    computes, rounded the way ``az.summary`` rounds them. R-hat is the larger of the rank-normalized
+    split R-hat of the values and of their distance from the median of ALL draws, as in
+    ``az.summary``; ``az.rhat`` itself takes the median after dropping the middle draw of an odd
+    number, which is not always the same number."""
+    import arviz as az
+
+    arrays = {n: np.asarray(v, dtype=float) for n, v in samples_named.items()}
+    r_hat = {n: float(np.round(max(az.rhat(v, method="z_scale"),
+                                   az.rhat(np.abs(v - np.median(v)), method="z_scale")), 2))
+             for n, v in arrays.items()}
+    ess_bulk = {n: float(np.round(az.ess(v, method="bulk"), 0)) for n, v in arrays.items()}
+    return {"r_hat": r_hat, "ess_bulk": ess_bulk,
+            "max_rhat": float(max(r_hat.values())) if r_hat else float("nan"),
+            "min_ess_bulk": float(min(ess_bulk.values())) if ess_bulk else float("nan")}

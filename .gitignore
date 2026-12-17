@@ -13,6 +13,7 @@
 # ...except the tables bundled with the package and the documentation figures
 !tahr/data/**/*.npy
 !tahr/data/**/*.npz
+!tahr/fastlike/voigt_table.npz
 !docs/**/*.png
 !tutorials/**/*.png
 

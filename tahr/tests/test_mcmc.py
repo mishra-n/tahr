@@ -96,11 +96,15 @@ def test_mcmc_fit_returns_expected_structure():
 def test_moves_option_resolution_and_runs():
     from tahr.mcmc.sampler import _resolve_moves
 
-    # string resolution: stretch/None -> emcee default; "de" -> the blend
+    # string resolution: stretch/None -> emcee default; "de" -> DEMove + StretchMove
     assert _resolve_moves("stretch") is None
     assert _resolve_moves(None) is None
     de = _resolve_moves("de")
-    assert isinstance(de, list) and len(de) == 2
+    assert [(type(m), w) for m, w in de] == [(emcee.moves.DEMove, 0.8),
+                                             (emcee.moves.StretchMove, 0.2)]
+    old = _resolve_moves("de-snooker316")
+    assert [(type(m), w) for m, w in old] == [(emcee.moves.DEMove, 0.8),
+                                              (emcee.moves.DESnookerMove, 0.2)]
     # a raw emcee moves spec passes through unchanged
     custom = [(emcee.moves.StretchMove(), 1.0)]
     assert _resolve_moves(custom) is custom
